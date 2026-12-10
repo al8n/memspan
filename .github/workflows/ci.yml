@@ -837,3 +837,103 @@ jobs:
             --test short_run_differential --test skip_until_or_non_ascii \
             --test coverage_gaps --test skip_class_macro 2>&1 | tee "$log"
           bash ci/require_tests.sh "$log"
+
+  # The cargo-fuzz targets in `fuzz/`: each checks a public scan against a plain
+  # scan written inside the target, on a haystack copied into a heap allocation
+  # that ends where the haystack does. cargo-fuzz builds them under
+  # AddressSanitizer, so a read past that end stops the run. One leg per tier a
+  # hosted x86 runner can be pinned to, and one at the runner's best; each runs
+  # the tier probe first, with the leg's pins under ASan, then every target for
+  # a bounded budget of 60 seconds or a million runs.
+  #
+  # The target is pinned to gnu: recent cargo-fuzz defaults to musl on Linux,
+  # where ASan does not work with the statically linked libc.
+  fuzz:
+    name: fuzz-${{ matrix.tier }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tier: scalar
+            cfgs: --cfg memspan_force_scalar
+          - tier: sse42
+            cfgs: --cfg memspan_disable_avx512 --cfg memspan_disable_avx2
+          - tier: avx2
+            cfgs: --cfg memspan_disable_avx512
+          - tier: best
+            cfgs: ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            fuzz/target
+          key: ${{ runner.os }}-fuzz-${{ matrix.tier }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-${{ matrix.tier }}-
+      - name: Install Rust nightly
+        run: |
+          rustup toolchain install nightly
+          rustup override set nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      # `best` is whatever this runner has; the pinned legs require theirs, so
+      # a runner without it fails here instead of reporting a lower tier.
+      - name: Resolve the tier this leg expects
+        shell: bash
+        env:
+          TIER: ${{ matrix.tier }}
+        run: |
+          if [ "$TIER" = best ]; then
+            if grep -qw avx512bw /proc/cpuinfo; then TIER=avx512
+            elif grep -qw avx2 /proc/cpuinfo; then TIER=avx2
+            elif grep -qw sse4_2 /proc/cpuinfo; then TIER=sse42
+            else TIER=scalar
+            fi
+          elif [ "$TIER" != scalar ]; then
+            flag=$([ "$TIER" = sse42 ] && echo sse4_2 || echo "$TIER")
+            if ! grep -qw "$flag" /proc/cpuinfo; then
+              echo "::error::this runner reports no $flag, so the $TIER leg cannot run"
+              exit 1
+            fi
+          fi
+          echo "EXPECT_TIER=$TIER" >> "$GITHUB_ENV"
+          echo "this leg expects $TIER"
+      - name: The tier probe, with this leg's pins under ASan
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memspan_tier_probe ${{ matrix.cfgs }}
+          ASAN_OPTIONS: detect_odr_violation=0 detect_leaks=0
+        run: bash ci/tier_probe.sh "$EXPECT_TIER" cargo test --target x86_64-unknown-linux-gnu
+      - name: Every fuzz target, for its budget
+        working-directory: fuzz
+        shell: bash
+        env:
+          # cargo-fuzz appends these to the flags it builds with.
+          RUSTFLAGS: -Dwarnings ${{ matrix.cfgs }}
+        run: |
+          set -euo pipefail
+          targets="$(cargo fuzz list)"
+          if [ -z "$targets" ]; then
+            echo "::error::cargo fuzz list printed no target"
+            exit 1
+          fi
+          for target in $targets; do
+            echo "::group::$target"
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- \
+              -max_total_time=60 -runs=1000000
+            echo "::endgroup::"
+          done
+      - name: Upload the crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts-${{ matrix.tier }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
