@@ -716,19 +716,22 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           rustup target add wasm32-wasip1
-      # `shell: bash` turns pipefail on (GitHub's unstated default is
-      # `bash -e {0}`, which does not have it): without it, `curl | bash`
-      # reports bash's exit status, not curl's, so a failed download still
-      # exits 0 and the install goes green. The `wasmtime --version` check
-      # backs that up by naming the actual binary the next step depends on,
-      # so a broken install fails here with its own cause instead of
-      # surfacing two steps later as the test step's runner exec error.
+      # The official setup action, with the action and wasmtime both pinned.
+      # `curl https://wasmtime.dev/install.sh | bash` installed whichever
+      # release it read as the latest, asking GitHub's API anonymously. On run
+      # 48479761301 that read yielded no version ("Installing latest version
+      # of Wasmtime ({)"), and the install failed. The action asks the API once,
+      # for the pinned tag, with the job's token, then verifies the binary with
+      # `wasmtime --version` and puts it on PATH.
+      #
+      # v48.0.10 (2026-11-19) is on the v48 line that the last passing run
+      # used (48.0.11), whose runner the steps below use unchanged
+      # (`wasmtime run --env NAME=VAL --`), and it is old enough for the
+      # two-week rule on pins.
       - name: Install wasmtime
-        shell: bash
-        run: |
-          curl https://wasmtime.dev/install.sh -sSf | bash
-          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
-          "$HOME/.wasmtime/bin/wasmtime" --version
+        uses: bytecodealliance/actions/wasmtime/setup@v1.1.3
+        with:
+          version: v48.0.10
       # wasmtime hands the guest no environment of its own accord, so the
       # runner passes the expectation in explicitly.
       - name: The tier probe under wasmtime (simd128)
