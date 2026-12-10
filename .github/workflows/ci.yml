@@ -937,3 +937,55 @@ jobs:
           name: fuzz-artifacts-${{ matrix.tier }}
           path: fuzz/artifacts/
           if-no-files-found: ignore
+
+  # memcheck over the release test binaries, which are the optimised kernels a
+  # caller ships. Valgrind's CPUID hides AVX-512, so the dispatcher takes AVX2
+  # on any hosted runner, and the probe expects it.
+  #
+  # cargo runs each test binary through the runner it is given for the target
+  # triple. `--error-exitcode=1` turns a report into a failure; with
+  # `--leak-check=full --errors-for-leak-kinds=definite` a definite leak is an
+  # error and a possible one is reported but is not.
+  valgrind:
+    name: valgrind
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe
+      MEMCHECK: >-
+        valgrind --tool=memcheck --error-exitcode=1 --leak-check=full
+        --errors-for-leak-kinds=definite --track-origins=yes
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-valgrind-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-valgrind-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Install valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          valgrind --version
+      - name: The tier probe under memcheck
+        shell: bash
+        run: |
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            bash ci/tier_probe.sh avx2 cargo test --release --target x86_64-unknown-linux-gnu
+      - name: Every release test binary under memcheck
+        shell: bash
+        env:
+          MEMSPAN_EXPECT_TIER: avx2
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            cargo test --release --target x86_64-unknown-linux-gnu --tests 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
