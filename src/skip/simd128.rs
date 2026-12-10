@@ -4,7 +4,8 @@
 //! WASM SIMD128 is structurally similar to SSE2: 16-byte chunks, per-lane
 //! 0xFF/0x00 match masks, and `i8x16_bitmask` for position extraction (returns
 //! a u32 with one bit per lane, matching `_mm_movemask_epi8`). WASM SIMD
-//! intrinsics are **safe** (no `unsafe` blocks required).
+//! intrinsics are **safe**; only the two loads, `load_at` and `load_last`,
+//! hold an `unsafe` block, behind a bounds check.
 //!
 //! The range check uses `i8x16_sub` (wrapping) + `u8x16_lt` (unsigned <),
 //! matching NEON's 2-op cost.
@@ -149,6 +150,30 @@ fn bitmask(m: v128) -> u32 {
   i8x16_bitmask(m) as u32
 }
 
+/// The `CHUNK` bytes of `input` from `at`, or `None` when fewer remain.
+///
+/// Every vector load in this module goes through this or [`load_last`], so each
+/// read is bounds-checked by construction. The kernels' loop conditions already
+/// prove the bound: the check folds into them, and each kernel's `else` arm is
+/// unreachable. That arm still returns the scalar answer, so it would be correct
+/// if it were reached.
+#[inline(always)]
+fn load_at(input: &[u8], at: usize) -> Option<v128> {
+  let bytes: &[u8; CHUNK] = input.get(at..)?.first_chunk()?;
+  // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `v128_load`
+  // reads, and the load needs no alignment.
+  Some(unsafe { v128_load(bytes.as_ptr().cast()) })
+}
+
+/// The last `CHUNK` bytes of `input`, or `None` when it is shorter: the load the
+/// overlap tails make, through the same check as [`load_at`].
+#[inline(always)]
+fn load_last(input: &[u8]) -> Option<v128> {
+  let bytes: &[u8; CHUNK] = input.last_chunk()?;
+  // SAFETY: as in `load_at`: `CHUNK` readable bytes, and no alignment needed.
+  Some(unsafe { v128_load(bytes.as_ptr().cast()) })
+}
+
 // ── skip_ascii_class macro ───────────────────────────────────────────────────
 
 macro_rules! skip_ascii_class {
@@ -159,9 +184,6 @@ macro_rules! skip_ascii_class {
       if len < CHUNK {
         return super::$prefix_len(input);
       }
-
-      let ptr = input.as_ptr();
-
       let first = super::$prefix_len(&input[..CLASS_PROBE]);
       if first != CLASS_PROBE {
         return first;
@@ -174,8 +196,9 @@ macro_rules! skip_ascii_class {
       let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
 
       while cur + 2 * CHUNK <= len {
-        let c0 = unsafe { v128_load(ptr.add(cur) as *const v128) };
-        let c1 = unsafe { v128_load(ptr.add(cur + CHUNK) as *const v128) };
+        let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+          return super::$prefix_len(input);
+        };
         let m0 = $mask(c0);
         let m1 = $mask(c1);
         let combined = bitmask(v128_and(m0, m1));
@@ -191,7 +214,9 @@ macro_rules! skip_ascii_class {
       }
 
       while cur + CHUNK <= len {
-        let chunk = unsafe { v128_load(ptr.add(cur) as *const v128) };
+        let Some(chunk) = load_at(input, cur) else {
+          return super::$prefix_len(input);
+        };
         let bits = bitmask($mask(chunk));
         if bits != 0xFFFF {
           return cur + ((!bits) & 0xFFFF).trailing_zeros() as usize;
@@ -204,7 +229,9 @@ macro_rules! skip_ascii_class {
       }
 
       let overlap_start = len - CHUNK;
-      let chunk = unsafe { v128_load(ptr.add(overlap_start) as *const v128) };
+      let Some(chunk) = load_last(input) else {
+        return super::$prefix_len(input);
+      };
       let bits = bitmask($mask(chunk));
       let already = cur - overlap_start;
       let scan_mask = (!0u32) << already;
@@ -260,14 +287,13 @@ where
       .filter(|&&b| needles.tail_find(core::slice::from_ref(&b)).is_some())
       .count();
   }
-
-  let ptr = input.as_ptr();
   let mut count = 0usize;
   let mut cur = 0;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = unsafe { v128_load(ptr.add(cur) as *const v128) };
-    let c1 = unsafe { v128_load(ptr.add(cur + CHUNK) as *const v128) };
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return super::count_matches_scalar(input, needles);
+    };
     let m0 = bitmask(eq_any_mask_simd128(&needles, c0));
     let m1 = bitmask(eq_any_mask_simd128(&needles, c1));
     count += (m0 & 0xFFFF).count_ones() as usize;
@@ -276,7 +302,9 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = unsafe { v128_load(ptr.add(cur) as *const v128) };
+    let Some(chunk) = load_at(input, cur) else {
+      return super::count_matches_scalar(input, needles);
+    };
     let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
     count += (bits & 0xFFFF).count_ones() as usize;
     cur += CHUNK;
@@ -284,7 +312,9 @@ where
 
   if cur < len {
     let overlap_start = len - CHUNK;
-    let chunk = unsafe { v128_load(ptr.add(overlap_start) as *const v128) };
+    let Some(chunk) = load_last(input) else {
+      return super::count_matches_scalar(input, needles);
+    };
     let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
     let already = cur - overlap_start;
     let scan_mask = ((!0u32) << already) & 0xFFFF;
@@ -309,14 +339,13 @@ where
     }
     return last;
   }
-
-  let ptr = input.as_ptr();
   let mut last: Option<usize> = None;
   let mut cur = 0;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = unsafe { v128_load(ptr.add(cur) as *const v128) };
-    let c1 = unsafe { v128_load(ptr.add(cur + CHUNK) as *const v128) };
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return super::find_last_scalar(input, needles);
+    };
     let b0 = bitmask(eq_any_mask_simd128(&needles, c0)) & 0xFFFF;
     let b1 = bitmask(eq_any_mask_simd128(&needles, c1)) & 0xFFFF;
     if b0 != 0 {
@@ -329,7 +358,9 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = unsafe { v128_load(ptr.add(cur) as *const v128) };
+    let Some(chunk) = load_at(input, cur) else {
+      return super::find_last_scalar(input, needles);
+    };
     let bits = bitmask(eq_any_mask_simd128(&needles, chunk)) & 0xFFFF;
     if bits != 0 {
       last = Some(cur + (31 - bits.leading_zeros()) as usize);
@@ -339,7 +370,9 @@ where
 
   if cur < len {
     let overlap_start = len - CHUNK;
-    let chunk = unsafe { v128_load(ptr.add(overlap_start) as *const v128) };
+    let Some(chunk) = load_last(input) else {
+      return super::find_last_scalar(input, needles);
+    };
     let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
     let already = cur - overlap_start;
     let scan_mask = ((!0u32) << already) & 0xFFFF;
@@ -363,9 +396,6 @@ where
   if len < CHUNK {
     return needles.tail_find(input);
   }
-
-  let ptr = input.as_ptr();
-
   if let Some(hit) = needles.tail_find(&input[..CHUNK]) {
     return Some(hit);
   }
@@ -373,8 +403,9 @@ where
   let mut cur = CHUNK;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = unsafe { v128_load(ptr.add(cur) as *const v128) };
-    let c1 = unsafe { v128_load(ptr.add(cur + CHUNK) as *const v128) };
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return needles.tail_find(input);
+    };
     let m0 = eq_any_mask_simd128(&needles, c0);
     let m1 = eq_any_mask_simd128(&needles, c1);
     let combined = bitmask(v128_or(m0, m1));
@@ -390,7 +421,9 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = unsafe { v128_load(ptr.add(cur) as *const v128) };
+    let Some(chunk) = load_at(input, cur) else {
+      return needles.tail_find(input);
+    };
     let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
     if bits != 0 {
       return Some(cur + bits.trailing_zeros() as usize);
@@ -403,7 +436,9 @@ where
   }
 
   let overlap_start = len - CHUNK;
-  let chunk = unsafe { v128_load(ptr.add(overlap_start) as *const v128) };
+  let Some(chunk) = load_last(input) else {
+    return needles.tail_find(input);
+  };
   let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
   let already = cur - overlap_start;
   let scan_mask = (!0u32) << already;
@@ -424,9 +459,6 @@ where
   if len < CHUNK {
     return needles.prefix_len(input);
   }
-
-  let ptr = input.as_ptr();
-
   let first = needles.prefix_len(&input[..CHUNK]);
   if first != CHUNK {
     return first;
@@ -435,8 +467,9 @@ where
   let mut cur = CHUNK;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = unsafe { v128_load(ptr.add(cur) as *const v128) };
-    let c1 = unsafe { v128_load(ptr.add(cur + CHUNK) as *const v128) };
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return needles.prefix_len(input);
+    };
     let m0 = eq_any_mask_simd128(&needles, c0);
     let m1 = eq_any_mask_simd128(&needles, c1);
     let combined = bitmask(v128_and(m0, m1));
@@ -452,7 +485,9 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = unsafe { v128_load(ptr.add(cur) as *const v128) };
+    let Some(chunk) = load_at(input, cur) else {
+      return needles.prefix_len(input);
+    };
     let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
     if bits != 0xFFFF {
       return cur + ((!bits) & 0xFFFF).trailing_zeros() as usize;
@@ -465,7 +500,9 @@ where
   }
 
   let overlap_start = len - CHUNK;
-  let chunk = unsafe { v128_load(ptr.add(overlap_start) as *const v128) };
+  let Some(chunk) = load_last(input) else {
+    return needles.prefix_len(input);
+  };
   let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
   let already = cur - overlap_start;
   let scan_mask = (!0u32) << already;
