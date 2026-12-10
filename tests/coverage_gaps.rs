@@ -57,8 +57,8 @@ fn scalar_skip_while(input: &[u8], needles: &[u8]) -> usize {
 }
 
 // ── Slice needle: count = 2 ──────────────────────────────────────────────────
-// Fills the `[u8]::{tail_find, prefix_len, eq_any_mask_*}` `[a, b]` arms
-// across every SIMD tier.
+// Fills the `[u8]::{tail_find, prefix_len}` `[a, b]` arms and the matching
+// crate-internal `eq_any_mask_*` (`needles::arch`) arms across every SIMD tier.
 
 #[test]
 fn slice_n2_skip_until_long() {
@@ -126,8 +126,8 @@ fn slice_n2_count_and_find_last_long() {
 // The existing `slice_n{1,3,6,7,8}_skip_until` tests cap at len=64, which on
 // the AVX-512 path is fully consumed by the 64-byte probe (`tail_find`),
 // never invoking `eq_any_mask_avx512`. These tests add lengths past the
-// probe so each per-arity slice dispatch arm in
-// `[u8]::eq_any_mask_{sse2,avx2,avx512}` actually runs.
+// probe so each per-arity dispatch arm in the crate-internal
+// `eq_any_mask_{sse2,avx2,avx512}` (`needles::arch`) actually runs.
 //
 // Inputs are built with the hit at `len-1` so `tail_find` on the first chunk
 // returns `None`, forcing the SIMD main loop to load and mask later chunks.
@@ -184,8 +184,8 @@ fn slice_n8_post_probe() {
   });
 }
 
-// Same family, but for skip_while → exercises the slice impl's
-// `eq_any_mask_*` arms via the all-match SIMD scan path.
+// Same family, but for skip_while → exercises the crate-internal
+// `eq_any_mask_*` arms (`needles::arch`) via the all-match SIMD scan path.
 
 fn slice_skip_while_post_probe(n: &[u8]) {
   for &len in LONG_LENS {
@@ -229,9 +229,10 @@ fn slice_skip_while_n8_post_probe() {
 }
 
 // ── Slice needle: count = 5 ──────────────────────────────────────────────────
-// Fills the `[u8]::{tail_find, prefix_len, eq_any_mask_*}` `[a, b, c, d, e]`
-// arms and indirectly `prefix_len5` / `tail_find5` (the only fixed-N scalar
-// helpers in the 1..=8 family that no other slice test reaches).
+// Fills the `[u8]::{tail_find, prefix_len}` `[a, b, c, d, e]` arms and the
+// matching crate-internal `eq_any_mask_*` (`needles::arch`) arms, and indirectly
+// `prefix_len5` / `tail_find5` (the only fixed-N scalar helpers in the 1..=8
+// family that no other slice test reaches).
 
 #[test]
 fn slice_n5_skip_until_long() {
@@ -517,7 +518,7 @@ fn count_and_find_last_unrolled_loop_long() {
 }
 
 // ── Empty needle slice at SIMD lengths ───────────────────────────────────────
-// Exercises the `[] => …` arm in each slice impl of `eq_any_mask_*`.
+// Exercises the `[] => …` arm in each crate-internal `eq_any_mask_*` (`needles::arch`).
 // `skip_until` and `skip_while` short-circuit on `needle_count() == 0`
 // before reaching the SIMD layer, so we go through `count_matches` and
 // `find_last` (which don't have that early-return) to actually instantiate
@@ -534,7 +535,8 @@ fn empty_slice_count_and_find_last_long() {
 }
 
 // ── Dynamic (>8 needles) slice at SIMD lengths ───────────────────────────────
-// Exercises the `_ => eq_any_mask_dynamic_*` fallback arm in each slice impl.
+// Exercises the `_ => eq_any_mask_dynamic_*` fallback arm in each crate-internal
+// `eq_any_mask_*` (`needles::arch`).
 
 #[test]
 fn dynamic_slice_long_inputs() {
@@ -576,9 +578,9 @@ fn dynamic_slice_long_inputs() {
 
 // ── &T delegation at long lengths ────────────────────────────────────────────
 // Exercises the blanket `Needles for &T` impl across every SIMD tier — the
-// delegation forwards `needle_count`, `tail_find`, `prefix_len`, and every
-// `eq_any_mask_*` to `(**self)`. Existing `ref_delegation_*` tests only
-// reach the scalar/short paths.
+// delegation forwards `needle_count`, `tail_find`, `prefix_len`, and the
+// needle set (`bytes`, `non_ascii`) the SIMD kernels read to `(**self)`.
+// Existing `ref_delegation_*` tests only reach the scalar/short paths.
 
 #[test]
 fn ref_delegation_long() {

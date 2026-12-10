@@ -1,3 +1,32 @@
+# Unreleased (0.2.0)
+
+BREAKING
+
+1. Remove `Needles::eq_any_mask_neon`, `eq_any_mask_sse2`, `eq_any_mask_avx2`,
+   `eq_any_mask_avx512` and `eq_any_mask_simd128`; this fixes a soundness bug
+   - They were safe methods that ran SIMD instructions without checking the CPU: AVX2 and
+     AVX-512BW on any x86\_64, and SSE2 on i586. Safe code could reach undefined behaviour,
+     so 0.1.0 through 0.1.3 are affected.
+
+PLATFORMS
+
+1. Gate the SIMD backends on the compile-time target features
+   - x86 SIMD now needs `target_feature = "sse2"` and NEON needs `target_feature = "neon"`.
+     `x86_64-unknown-none`, `i586` and `aarch64-unknown-none-softfloat` build and use the
+     scalar paths.
+   - `i586` builds no longer dispatch to SSE4.2 at runtime.
+
+PERFORMANCE
+
+1. Test large needle sets (more than 8) a word at a time in the scalar paths
+
+INTERNAL
+
+1. The kernels are safe `#[target_feature]` functions with bounds-checked loads, and the crate
+   carries lints for unsafe hygiene
+2. Add CI gates: Miri per x86 tier, fuzzing per tier, valgrind, ASan per tier, Intel SDE
+   chips, bare-metal and i586 builds, an MSRV build, and a `&dyn Needles` test
+
 # 0.1.3 (October 30th, 2026)
 
 FEATURES
