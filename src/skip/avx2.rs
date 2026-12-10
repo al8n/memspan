@@ -1,5 +1,4 @@
 //! AVX2 (256-bit) implementations of `skip_until`, `skip_while`, and the
-#![allow(unsafe_op_in_unsafe_fn)]
 //! specialized ASCII-class scanners.
 //!
 //! Chunk size doubles to 32 bytes vs SSE4.2; the 2× unrolled main loop
@@ -66,7 +65,7 @@ const _: () = assert!(
 
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(crate) unsafe fn range_mask(chunk: __m256i, lo: u8, hi: u8) -> __m256i {
+pub(crate) fn range_mask(chunk: __m256i, lo: u8, hi: u8) -> __m256i {
   let x = _mm256_sub_epi8(chunk, _mm256_set1_epi8(lo as i8));
   let limit = _mm256_set1_epi8(hi.wrapping_sub(lo) as i8);
   _mm256_cmpeq_epi8(x, _mm256_min_epu8(x, limit))
@@ -76,25 +75,25 @@ pub(crate) unsafe fn range_mask(chunk: __m256i, lo: u8, hi: u8) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn binary_mask(c: __m256i) -> __m256i {
+fn binary_mask(c: __m256i) -> __m256i {
   range_mask(c, b'0', b'1')
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn octal_digit_mask(c: __m256i) -> __m256i {
+fn octal_digit_mask(c: __m256i) -> __m256i {
   range_mask(c, b'0', b'7')
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn digit_mask(c: __m256i) -> __m256i {
+fn digit_mask(c: __m256i) -> __m256i {
   range_mask(c, b'0', b'9')
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn hex_digit_mask(c: __m256i) -> __m256i {
+fn hex_digit_mask(c: __m256i) -> __m256i {
   let digit = digit_mask(c);
   let lower = _mm256_or_si256(c, _mm256_set1_epi8(0x20u8 as i8));
   let alpha = range_mask(lower, b'a', b'f');
@@ -103,7 +102,7 @@ unsafe fn hex_digit_mask(c: __m256i) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn whitespace_mask(c: __m256i) -> __m256i {
+fn whitespace_mask(c: __m256i) -> __m256i {
   let sp = _mm256_cmpeq_epi8(c, _mm256_set1_epi8(b' ' as i8));
   let tab = _mm256_cmpeq_epi8(c, _mm256_set1_epi8(b'\t' as i8));
   let nl = _mm256_cmpeq_epi8(c, _mm256_set1_epi8(b'\n' as i8));
@@ -113,20 +112,20 @@ unsafe fn whitespace_mask(c: __m256i) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn alpha_mask(c: __m256i) -> __m256i {
+fn alpha_mask(c: __m256i) -> __m256i {
   let lower = _mm256_or_si256(c, _mm256_set1_epi8(0x20u8 as i8));
   range_mask(lower, b'a', b'z')
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn alphanumeric_mask(c: __m256i) -> __m256i {
+fn alphanumeric_mask(c: __m256i) -> __m256i {
   _mm256_or_si256(alpha_mask(c), digit_mask(c))
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn ident_start_mask(c: __m256i) -> __m256i {
+fn ident_start_mask(c: __m256i) -> __m256i {
   _mm256_or_si256(
     alpha_mask(c),
     _mm256_cmpeq_epi8(c, _mm256_set1_epi8(b'_' as i8)),
@@ -135,7 +134,7 @@ unsafe fn ident_start_mask(c: __m256i) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn ident_mask(c: __m256i) -> __m256i {
+fn ident_mask(c: __m256i) -> __m256i {
   _mm256_or_si256(
     alphanumeric_mask(c),
     _mm256_cmpeq_epi8(c, _mm256_set1_epi8(b'_' as i8)),
@@ -144,37 +143,37 @@ unsafe fn ident_mask(c: __m256i) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn lower_mask(c: __m256i) -> __m256i {
+fn lower_mask(c: __m256i) -> __m256i {
   range_mask(c, b'a', b'z')
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn upper_mask(c: __m256i) -> __m256i {
+fn upper_mask(c: __m256i) -> __m256i {
   range_mask(c, b'A', b'Z')
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn ascii_mask(c: __m256i) -> __m256i {
+fn ascii_mask(c: __m256i) -> __m256i {
   range_mask(c, 0x00, 0x7F)
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn non_ascii_mask(c: __m256i) -> __m256i {
+fn non_ascii_mask(c: __m256i) -> __m256i {
   range_mask(c, 0x80, 0xFF)
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn ascii_graphic_mask(c: __m256i) -> __m256i {
+fn ascii_graphic_mask(c: __m256i) -> __m256i {
   range_mask(c, 0x21, 0x7E)
 }
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn ascii_control_mask(c: __m256i) -> __m256i {
+fn ascii_control_mask(c: __m256i) -> __m256i {
   let ctrl = range_mask(c, 0x00, 0x1F);
   let del = _mm256_cmpeq_epi8(c, _mm256_set1_epi8(0x7F_u8 as i8));
   _mm256_or_si256(ctrl, del)
@@ -182,8 +181,34 @@ unsafe fn ascii_control_mask(c: __m256i) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2")]
-unsafe fn movemask(m: __m256i) -> u32 {
+fn movemask(m: __m256i) -> u32 {
   _mm256_movemask_epi8(m) as u32
+}
+
+/// The `CHUNK` bytes of `input` from `at`, or `None` when fewer remain.
+///
+/// Every vector load in this module goes through this or [`load_last`], so each
+/// read is bounds-checked by construction. The kernels' loop conditions already
+/// prove the bound: the check folds into them, and each kernel's `else` arm is
+/// unreachable. That arm still returns the scalar answer, so it would be correct
+/// if it were reached.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load_at(input: &[u8], at: usize) -> Option<__m256i> {
+  let bytes: &[u8; CHUNK] = input.get(at..)?.first_chunk()?;
+  // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `_mm256_loadu_si256`
+  // reads, and the load needs no alignment.
+  Some(unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) })
+}
+
+/// The last `CHUNK` bytes of `input`, or `None` when it is shorter: the load the
+/// overlap tails make, through the same check as [`load_at`].
+#[inline]
+#[target_feature(enable = "avx2")]
+fn load_last(input: &[u8]) -> Option<__m256i> {
+  let bytes: &[u8; CHUNK] = input.last_chunk()?;
+  // SAFETY: as in `load_at`: `CHUNK` readable bytes, and no alignment needed.
+  Some(unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) })
 }
 
 // ── skip_ascii_class macro ───────────────────────────────────────────────────
@@ -192,14 +217,11 @@ macro_rules! skip_ascii_class {
   ($name:ident, $prefix_len:ident, $mask:ident) => {
     #[inline]
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn $name(input: &[u8]) -> usize {
+    pub(super) fn $name(input: &[u8]) -> usize {
       let len = input.len();
       if len < CHUNK {
         return super::$prefix_len(input);
       }
-
-      let ptr = input.as_ptr();
-
       let first = super::$prefix_len(&input[..CLASS_PROBE]);
       if first != CLASS_PROBE {
         return first;
@@ -213,8 +235,9 @@ macro_rules! skip_ascii_class {
       let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
 
       while cur + 2 * CHUNK <= len {
-        let c0 = _mm256_loadu_si256(ptr.add(cur) as *const __m256i);
-        let c1 = _mm256_loadu_si256(ptr.add(cur + CHUNK) as *const __m256i);
+        let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+          return super::$prefix_len(input);
+        };
         let m0 = $mask(c0);
         let m1 = $mask(c1);
         let combined = movemask(_mm256_and_si256(m0, m1));
@@ -230,7 +253,9 @@ macro_rules! skip_ascii_class {
       }
 
       while cur + CHUNK <= len {
-        let chunk = _mm256_loadu_si256(ptr.add(cur) as *const __m256i);
+        let Some(chunk) = load_at(input, cur) else {
+          return super::$prefix_len(input);
+        };
         let bits = movemask($mask(chunk));
         if bits != !0u32 {
           return cur + (!bits).trailing_zeros() as usize;
@@ -243,7 +268,9 @@ macro_rules! skip_ascii_class {
       }
 
       let overlap_start = len - CHUNK;
-      let chunk = _mm256_loadu_si256(ptr.add(overlap_start) as *const __m256i);
+      let Some(chunk) = load_last(input) else {
+        return super::$prefix_len(input);
+      };
       let bits = movemask($mask(chunk));
       let already = cur - overlap_start;
       let scan_mask = (!0u32) << already;
@@ -289,7 +316,7 @@ skip_ascii_class!(
 
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
+pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
@@ -300,14 +327,13 @@ where
       .filter(|&&b| needles.tail_find(core::slice::from_ref(&b)).is_some())
       .count();
   }
-
-  let ptr = input.as_ptr();
   let mut count = 0usize;
   let mut cur = 0;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = _mm256_loadu_si256(ptr.add(cur) as *const __m256i);
-    let c1 = _mm256_loadu_si256(ptr.add(cur + CHUNK) as *const __m256i);
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return super::count_matches_scalar(input, needles);
+    };
     let m0 = movemask(eq_any_mask_avx2(&needles, c0));
     let m1 = movemask(eq_any_mask_avx2(&needles, c1));
     count += m0.count_ones() as usize;
@@ -316,7 +342,9 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = _mm256_loadu_si256(ptr.add(cur) as *const __m256i);
+    let Some(chunk) = load_at(input, cur) else {
+      return super::count_matches_scalar(input, needles);
+    };
     let bits = movemask(eq_any_mask_avx2(&needles, chunk));
     count += bits.count_ones() as usize;
     cur += CHUNK;
@@ -324,7 +352,9 @@ where
 
   if cur < len {
     let overlap_start = len - CHUNK;
-    let chunk = _mm256_loadu_si256(ptr.add(overlap_start) as *const __m256i);
+    let Some(chunk) = load_last(input) else {
+      return super::count_matches_scalar(input, needles);
+    };
     let bits = movemask(eq_any_mask_avx2(&needles, chunk));
     let already = cur - overlap_start;
     let scan_mask = (!0u32) << already;
@@ -336,7 +366,7 @@ where
 
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
+pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
@@ -350,14 +380,13 @@ where
     }
     return last;
   }
-
-  let ptr = input.as_ptr();
   let mut last: Option<usize> = None;
   let mut cur = 0;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = _mm256_loadu_si256(ptr.add(cur) as *const __m256i);
-    let c1 = _mm256_loadu_si256(ptr.add(cur + CHUNK) as *const __m256i);
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return super::find_last_scalar(input, needles);
+    };
     let b0 = movemask(eq_any_mask_avx2(&needles, c0));
     let b1 = movemask(eq_any_mask_avx2(&needles, c1));
     if b0 != 0 {
@@ -370,7 +399,9 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = _mm256_loadu_si256(ptr.add(cur) as *const __m256i);
+    let Some(chunk) = load_at(input, cur) else {
+      return super::find_last_scalar(input, needles);
+    };
     let bits = movemask(eq_any_mask_avx2(&needles, chunk));
     if bits != 0 {
       last = Some(cur + (31 - bits.leading_zeros()) as usize);
@@ -380,7 +411,9 @@ where
 
   if cur < len {
     let overlap_start = len - CHUNK;
-    let chunk = _mm256_loadu_si256(ptr.add(overlap_start) as *const __m256i);
+    let Some(chunk) = load_last(input) else {
+      return super::find_last_scalar(input, needles);
+    };
     let bits = movemask(eq_any_mask_avx2(&needles, chunk));
     let already = cur - overlap_start;
     let scan_mask = (!0u32) << already;
@@ -397,7 +430,7 @@ where
 
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
+pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
@@ -405,9 +438,6 @@ where
   if len < CHUNK {
     return needles.tail_find(input);
   }
-
-  let ptr = input.as_ptr();
-
   if let Some(hit) = needles.tail_find(&input[..CHUNK]) {
     return Some(hit);
   }
@@ -415,8 +445,9 @@ where
   let mut cur = CHUNK;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = _mm256_loadu_si256(ptr.add(cur) as *const __m256i);
-    let c1 = _mm256_loadu_si256(ptr.add(cur + CHUNK) as *const __m256i);
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return needles.tail_find(input);
+    };
     let m0 = eq_any_mask_avx2(&needles, c0);
     let m1 = eq_any_mask_avx2(&needles, c1);
     let combined = movemask(_mm256_or_si256(m0, m1));
@@ -432,7 +463,9 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = _mm256_loadu_si256(ptr.add(cur) as *const __m256i);
+    let Some(chunk) = load_at(input, cur) else {
+      return needles.tail_find(input);
+    };
     let bits = movemask(eq_any_mask_avx2(&needles, chunk));
     if bits != 0 {
       return Some(cur + bits.trailing_zeros() as usize);
@@ -445,7 +478,9 @@ where
   }
 
   let overlap_start = len - CHUNK;
-  let chunk = _mm256_loadu_si256(ptr.add(overlap_start) as *const __m256i);
+  let Some(chunk) = load_last(input) else {
+    return needles.tail_find(input);
+  };
   let bits = movemask(eq_any_mask_avx2(&needles, chunk));
   let already = cur - overlap_start;
   let scan_mask = (!0u32) << already;
@@ -459,7 +494,7 @@ where
 
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(super) unsafe fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
+pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
@@ -467,9 +502,6 @@ where
   if len < CHUNK {
     return needles.prefix_len(input);
   }
-
-  let ptr = input.as_ptr();
-
   let first = needles.prefix_len(&input[..CHUNK]);
   if first != CHUNK {
     return first;
@@ -478,8 +510,9 @@ where
   let mut cur = CHUNK;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = _mm256_loadu_si256(ptr.add(cur) as *const __m256i);
-    let c1 = _mm256_loadu_si256(ptr.add(cur + CHUNK) as *const __m256i);
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return needles.prefix_len(input);
+    };
     let m0 = eq_any_mask_avx2(&needles, c0);
     let m1 = eq_any_mask_avx2(&needles, c1);
     let combined = movemask(_mm256_and_si256(m0, m1));
@@ -495,7 +528,9 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = _mm256_loadu_si256(ptr.add(cur) as *const __m256i);
+    let Some(chunk) = load_at(input, cur) else {
+      return needles.prefix_len(input);
+    };
     let bits = movemask(eq_any_mask_avx2(&needles, chunk));
     if bits != !0u32 {
       return cur + (!bits).trailing_zeros() as usize;
@@ -508,7 +543,9 @@ where
   }
 
   let overlap_start = len - CHUNK;
-  let chunk = _mm256_loadu_si256(ptr.add(overlap_start) as *const __m256i);
+  let Some(chunk) = load_last(input) else {
+    return needles.prefix_len(input);
+  };
   let bits = movemask(eq_any_mask_avx2(&needles, chunk));
   let already = cur - overlap_start;
   let scan_mask = (!0u32) << already;

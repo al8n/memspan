@@ -325,21 +325,29 @@ fn dispatch_skip_until_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usi
     if input.len() >= 64 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+      // SAFETY: `avx512bw_available()` returned true above, so the CPU has AVX-512BW,
+      // the feature the kernel is compiled with.
       return unsafe { avx512::skip_until(input, needles) };
     }
     if avx2_available() && input.len() >= 32 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+      // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
+      // the kernel is compiled with.
       return unsafe { avx2::skip_until(input, needles) };
     }
   } else if avx2_available() && input.len() >= 32 {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+    // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
+    // the kernel is compiled with.
     return unsafe { avx2::skip_until(input, needles) };
   }
   if sse42_available() {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
+    // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
+    // covers every feature the SSE kernels are compiled with.
     return unsafe { sse42::skip_until(input, needles) };
   }
   #[cfg(memspan_tier_probe)]
@@ -358,21 +366,29 @@ fn dispatch_skip_while_x86<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
     if input.len() >= 64 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+      // SAFETY: `avx512bw_available()` returned true above, so the CPU has AVX-512BW,
+      // the feature the kernel is compiled with.
       return unsafe { avx512::skip_while(input, needles) };
     }
     if avx2_available() && input.len() >= 32 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+      // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
+      // the kernel is compiled with.
       return unsafe { avx2::skip_while(input, needles) };
     }
   } else if avx2_available() && input.len() >= 32 {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+    // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
+    // the kernel is compiled with.
     return unsafe { avx2::skip_while(input, needles) };
   }
   if sse42_available() {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
+    // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
+    // covers every feature the SSE kernels are compiled with.
     return unsafe { sse42::skip_while(input, needles) };
   }
   #[cfg(memspan_tier_probe)]
@@ -408,17 +424,23 @@ fn dispatch_count_matches_x86<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
     if avx512bw_available() {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+      // SAFETY: `avx512bw_available()` returned true above, so the CPU has AVX-512BW,
+      // the feature the kernel is compiled with.
       return unsafe { avx512::count_matches(input, needles) };
     }
     if avx2_available() {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+      // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
+      // the kernel is compiled with.
       return unsafe { avx2::count_matches(input, needles) };
     }
   }
   if sse42_available() {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
+    // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
+    // covers every feature the SSE kernels are compiled with.
     return unsafe { sse42::count_matches(input, needles) };
   }
   #[cfg(memspan_tier_probe)]
@@ -437,17 +459,23 @@ fn dispatch_find_last_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
     if avx512bw_available() {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+      // SAFETY: `avx512bw_available()` returned true above, so the CPU has AVX-512BW,
+      // the feature the kernel is compiled with.
       return unsafe { avx512::find_last(input, needles) };
     }
     if avx2_available() {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+      // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
+      // the kernel is compiled with.
       return unsafe { avx2::find_last(input, needles) };
     }
   }
   if sse42_available() {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
+    // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
+    // covers every feature the SSE kernels are compiled with.
     return unsafe { sse42::find_last(input, needles) };
   }
   #[cfg(memspan_tier_probe)]
@@ -467,21 +495,29 @@ macro_rules! x86_class_dispatch {
       if $input.len() >= 64 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+        // SAFETY: `avx512bw_available()` returned true above, so the CPU has AVX-512BW,
+        // the feature the kernel is compiled with.
         return unsafe { $avx512_fn($input) };
       }
       if avx2_available() && $input.len() >= 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+        // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
+        // the kernel is compiled with.
         return unsafe { $avx2_fn($input) };
       }
     } else if avx2_available() && $input.len() >= 32 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+      // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
+      // the kernel is compiled with.
       return unsafe { $avx2_fn($input) };
     }
     if sse42_available() {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
+      // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
+      // covers every feature the SSE kernels are compiled with.
       return unsafe { $sse42_fn($input) };
     }
     #[cfg(memspan_tier_probe)]
