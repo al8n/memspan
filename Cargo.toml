@@ -81,7 +81,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [lints.rust]
-rust_2018_idioms = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
 single_use_lifetimes = "warn"
 # Every `unsafe` operation sits in an `unsafe` block of its own, even inside an
 # `unsafe fn`, and every block states its proof (`[lints.clippy]` below).
