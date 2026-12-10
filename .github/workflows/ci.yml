@@ -555,8 +555,18 @@ jobs:
   #   -hsw  Haswell: AVX2, no AVX-512
   #   -icl  Ice Lake: AVX-512F/BW/DQ/VL
   #
-  # SDE slowdown is ~5-10×, so the test suite runs in ~30-60s instead
-  # of ~1s — still well within the free-runner budget.
+  # The two chips without AVX build for x86_64-unknown-linux-musl; the other
+  # two build for gnu. The runner's glibc dynamic loader executes AVX code
+  # whatever CPUID reports: run 48469499025 stopped `-p4p` and `-nhm` at
+  # `vpxor xmm0, xmm0, xmm0` in `/lib64/ld-linux-x86-64.so.2`, before the
+  # first test ran. A musl test binary is static, so it has no dynamic loader,
+  # and Rust links it against its own copy of musl, built for the x86-64
+  # baseline. `musl-tools` provides `musl-gcc`, which the `cc` build script of
+  # criterion's `alloca` dependency compiles C with.
+  #
+  # Under SDE the suite runs for minutes rather than seconds: the `-hsw` leg
+  # of run 48469499025 took 168 s to run it, still well within the
+  # free-runner budget.
   test-sde:
     name: test-sde-${{ matrix.chip }}
     strategy:
@@ -565,12 +575,16 @@ jobs:
         include:
           - chip: p4p
             tier: scalar
+            target: x86_64-unknown-linux-musl
           - chip: nhm
             tier: sse42
+            target: x86_64-unknown-linux-musl
           - chip: hsw
             tier: avx2
+            target: x86_64-unknown-linux-gnu
           - chip: icl
             tier: avx512
+            target: x86_64-unknown-linux-gnu
     runs-on: ubuntu-latest
     env:
       RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe
@@ -583,11 +597,18 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-test-sde-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-test-sde-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-test-sde-
+            ${{ runner.os }}-test-sde-${{ matrix.target }}-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
+      - name: Install the musl target and musl-gcc
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          rustup target add ${{ matrix.target }}
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          musl-gcc --version
       - name: Install Intel SDE
         # No `sdeVersion:` on purpose — take the action's default.
         #
@@ -608,22 +629,27 @@ jobs:
           environmentVariableName: SDE_PATH
       # The `petarpetrovt/setup-sde` action exports `SDE_PATH` but does not
       # add the extracted directory to `PATH`, so `sde64` isn't on PATH
-      # directly. Each step resolves the full path via shell expansion before
-      # handing it to cargo as the runner.
-      - name: The tier probe under SDE (-${{ matrix.chip }})
+      # directly. This step resolves the full path and makes it the runner for
+      # the leg's target triple, `CARGO_TARGET_<TRIPLE>_RUNNER`, which is the
+      # one cargo consults under `--target`.
+      - name: Make SDE (-${{ matrix.chip }}) the runner for ${{ matrix.target }}
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CHIP: ${{ matrix.chip }}
         run: |
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -${{ matrix.chip }} --"
-          bash ci/tier_probe.sh ${{ matrix.tier }} cargo test --all-features
+          runner="CARGO_TARGET_$(echo "$TARGET" | tr '[:lower:]-' '[:upper:]_')_RUNNER"
+          echo "$runner=$SDE_PATH/sde64 -$CHIP --" | tee -a "$GITHUB_ENV"
+      - name: The tier probe under SDE (-${{ matrix.chip }})
+        run: bash ci/tier_probe.sh ${{ matrix.tier }} cargo test --all-features --target ${{ matrix.target }}
       - name: Run tests under SDE (-${{ matrix.chip }})
         shell: bash
         env:
           MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
         run: |
           set -euo pipefail
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -${{ matrix.chip }} --"
           log="$(mktemp)"
-          cargo test --all-features 2>&1 | tee "$log"
+          cargo test --all-features --target ${{ matrix.target }} 2>&1 | tee "$log"
           bash ci/require_tests.sh "$log"
 
   # Run the wasm32 simd128 integration tests under wasmtime. The `cross`
