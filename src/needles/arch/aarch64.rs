@@ -2,7 +2,7 @@ use core::arch::aarch64::uint8x16_t;
 
 use crate::neon_safe::{vceqq_u8, vcltzq_s8, vdupq_n_u8, vorrq_u8, vreinterpretq_s8_u8};
 
-use crate::{Needles, needles::SEAL};
+use crate::needles::NeedleSet;
 
 #[inline(always)]
 pub(in crate::needles) fn eq_any_mask_dynamic(chunk: uint8x16_t, needles: &[u8]) -> uint8x16_t {
@@ -113,11 +113,8 @@ pub(in crate::needles) fn high_bit_mask(chunk: uint8x16_t) -> uint8x16_t {
 /// `#[inline(always)]` so that it inlines into the kernel that calls it once
 /// per chunk, leaving no call in the vector loop.
 #[inline(always)]
-pub(crate) fn eq_any_mask_neon<Nd: Needles + ?Sized>(
-  needles: &Nd,
-  chunk: uint8x16_t,
-) -> uint8x16_t {
-  let mask = match needles.bytes(SEAL) {
+pub(crate) fn eq_any_mask_neon(set: NeedleSet<'_>, chunk: uint8x16_t) -> uint8x16_t {
+  let mask = match set.bytes() {
     [] => eq_any_mask_const(chunk, []),
     [a] => eq_any_mask_const(chunk, [*a]),
     [a, b] => eq_any_mask_const(chunk, [*a, *b]),
@@ -129,7 +126,7 @@ pub(crate) fn eq_any_mask_neon<Nd: Needles + ?Sized>(
     [a, b, c, d, e, f, g, h] => eq_any_mask_const(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
     many => eq_any_mask_dynamic(chunk, many),
   };
-  if needles.non_ascii(SEAL) {
+  if set.non_ascii() {
     vorrq_u8(mask, high_bit_mask(chunk))
   } else {
     mask

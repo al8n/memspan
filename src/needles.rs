@@ -99,6 +99,12 @@ mod sealed {
   }
 }
 
+/// What the per-tier masks read from a needle set: its bytes and whether every
+/// non-ASCII byte matches too.
+///
+/// A kernel resolves it once, on entry, and hands it to the mask of every chunk.
+/// For a concrete needle type the two reads inline to constants. For a `&dyn
+/// Needles` they are two virtual calls per kernel call rather than per chunk.
 #[cfg(any(
   all(target_arch = "aarch64", target_feature = "neon"),
   all(
@@ -107,7 +113,42 @@ mod sealed {
   ),
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
-pub(crate) use sealed::SEAL;
+#[derive(Clone, Copy)]
+pub(crate) struct NeedleSet<'a> {
+  bytes: &'a [u8],
+  non_ascii: bool,
+}
+
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+impl<'a> NeedleSet<'a> {
+  /// Resolves `needles` once.
+  #[inline(always)]
+  pub(crate) fn of<Nd: Needles + ?Sized>(needles: &'a Nd) -> Self {
+    Self {
+      bytes: needles.bytes(sealed::SEAL),
+      non_ascii: needles.non_ascii(sealed::SEAL),
+    }
+  }
+
+  /// The needle bytes.
+  #[inline(always)]
+  pub(crate) const fn bytes(self) -> &'a [u8] {
+    self.bytes
+  }
+
+  /// Whether every non-ASCII byte matches too.
+  #[inline(always)]
+  pub(crate) const fn non_ascii(self) -> bool {
+    self.non_ascii
+  }
+}
 
 /// Whether `byte` is one of `needles`.
 ///

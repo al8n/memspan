@@ -3,7 +3,7 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-use crate::{Needles, needles::SEAL};
+use crate::needles::NeedleSet;
 
 // ── SSE2 / SSE4.2  (128-bit, __m128i) ───────────────────────────────────────
 
@@ -235,12 +235,12 @@ pub(in crate::needles) fn high_bit_mask_avx512(chunk: __m512i) -> u64 {
 /// The SSE2 mask of `needles` over `chunk`: `0xFF` in each lane whose byte is a
 /// needle, and in each non-ASCII lane when the set says so; `0x00` elsewhere.
 #[inline(always)]
-pub(crate) fn eq_any_mask_sse2<Nd: Needles + ?Sized>(needles: &Nd, chunk: __m128i) -> __m128i {
+pub(crate) fn eq_any_mask_sse2(set: NeedleSet<'_>, chunk: __m128i) -> __m128i {
   // SAFETY: this module compiles only where `target_feature = "sse2"` holds for
   // the whole build (`needles/arch.rs`), so every CPU this code runs on has
   // SSE2, and SSE2 is all the helpers called here need.
   unsafe {
-    let mask = match needles.bytes(SEAL) {
+    let mask = match set.bytes() {
       [] => _mm_setzero_si128(),
       [a] => eq_any_mask_const_sse2(chunk, [*a]),
       [a, b] => eq_any_mask_const_sse2(chunk, [*a, *b]),
@@ -252,7 +252,7 @@ pub(crate) fn eq_any_mask_sse2<Nd: Needles + ?Sized>(needles: &Nd, chunk: __m128
       [a, b, c, d, e, f, g, h] => eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
       many => eq_any_mask_dynamic_sse2(chunk, many),
     };
-    if needles.non_ascii(SEAL) {
+    if set.non_ascii() {
       _mm_or_si128(mask, high_bit_mask_sse2(chunk))
     } else {
       mask
@@ -312,15 +312,11 @@ mod token {
 /// `#[inline(always)]`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(crate) fn eq_any_mask_avx2<Nd: Needles + ?Sized>(
-  _avx2: Avx2,
-  needles: &Nd,
-  chunk: __m256i,
-) -> __m256i {
+pub(crate) fn eq_any_mask_avx2(_avx2: Avx2, set: NeedleSet<'_>, chunk: __m256i) -> __m256i {
   // SAFETY: an `Avx2` exists only where the CPU has AVX2 (see `Avx2::new`),
   // and AVX2 is all the helpers called here need.
   unsafe {
-    let mask = match needles.bytes(SEAL) {
+    let mask = match set.bytes() {
       [] => _mm256_setzero_si256(),
       [a] => eq_any_mask_const_avx2(chunk, [*a]),
       [a, b] => eq_any_mask_const_avx2(chunk, [*a, *b]),
@@ -332,7 +328,7 @@ pub(crate) fn eq_any_mask_avx2<Nd: Needles + ?Sized>(
       [a, b, c, d, e, f, g, h] => eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
       many => eq_any_mask_dynamic_avx2(chunk, many),
     };
-    if needles.non_ascii(SEAL) {
+    if set.non_ascii() {
       _mm256_or_si256(mask, high_bit_mask_avx2(chunk))
     } else {
       mask
@@ -346,15 +342,11 @@ pub(crate) fn eq_any_mask_avx2<Nd: Needles + ?Sized>(
 /// `#[inline(always)]`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(crate) fn eq_any_mask_avx512<Nd: Needles + ?Sized>(
-  _avx512: Avx512,
-  needles: &Nd,
-  chunk: __m512i,
-) -> u64 {
+pub(crate) fn eq_any_mask_avx512(_avx512: Avx512, set: NeedleSet<'_>, chunk: __m512i) -> u64 {
   // SAFETY: an `Avx512` exists only where the CPU has AVX-512BW (see
   // `Avx512::new`), and AVX-512BW is all the helpers called here need.
   unsafe {
-    let mask = match needles.bytes(SEAL) {
+    let mask = match set.bytes() {
       [] => 0,
       [a] => eq_any_mask_const_avx512(chunk, [*a]),
       [a, b] => eq_any_mask_const_avx512(chunk, [*a, *b]),
@@ -366,7 +358,7 @@ pub(crate) fn eq_any_mask_avx512<Nd: Needles + ?Sized>(
       [a, b, c, d, e, f, g, h] => eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
       many => eq_any_mask_dynamic_avx512(chunk, many),
     };
-    if needles.non_ascii(SEAL) {
+    if set.non_ascii() {
       mask | high_bit_mask_avx512(chunk)
     } else {
       mask

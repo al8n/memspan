@@ -6,6 +6,7 @@ use crate::neon_safe::{
 };
 
 use crate::Needles;
+use crate::needles::NeedleSet;
 use crate::needles::arch::aarch64::eq_any_mask_neon;
 
 const NEON_CHUNK_SIZE: usize = 16;
@@ -339,6 +340,8 @@ pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < NEON_CHUNK_SIZE {
     return input
@@ -353,8 +356,8 @@ where
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
       return super::cold_count_matches(input, &needles);
     };
-    let m0 = eq_any_mask_neon(&needles, c0);
-    let m1 = eq_any_mask_neon(&needles, c1);
+    let m0 = eq_any_mask_neon(set, c0);
+    let m1 = eq_any_mask_neon(set, c1);
     count += (nibble_mask(m0).count_ones() / 4) as usize;
     count += (nibble_mask(m1).count_ones() / 4) as usize;
     cur += 2 * NEON_CHUNK_SIZE;
@@ -364,7 +367,7 @@ where
     let Some(chunk) = load_at(input, cur) else {
       return super::cold_count_matches(input, &needles);
     };
-    let cmp = eq_any_mask_neon(&needles, chunk);
+    let cmp = eq_any_mask_neon(set, chunk);
     count += (nibble_mask(cmp).count_ones() / 4) as usize;
     cur += NEON_CHUNK_SIZE;
   }
@@ -374,7 +377,7 @@ where
     let Some(chunk) = load_last(input) else {
       return super::cold_count_matches(input, &needles);
     };
-    let cmp = eq_any_mask_neon(&needles, chunk);
+    let cmp = eq_any_mask_neon(set, chunk);
     let already = cur - overlap_start;
     let lane_mask = (!0u64) << (already * 4);
     count += (nibble_mask(cmp) & lane_mask).count_ones() as usize / 4;
@@ -389,6 +392,8 @@ pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < NEON_CHUNK_SIZE {
     let mut last = None;
@@ -406,8 +411,8 @@ where
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
       return super::cold_find_last(input, &needles);
     };
-    let b0 = nibble_mask(eq_any_mask_neon(&needles, c0));
-    let b1 = nibble_mask(eq_any_mask_neon(&needles, c1));
+    let b0 = nibble_mask(eq_any_mask_neon(set, c0));
+    let b1 = nibble_mask(eq_any_mask_neon(set, c1));
     if b0 != 0 {
       last = Some(cur + (15 - b0.leading_zeros() / 4) as usize);
     }
@@ -421,7 +426,7 @@ where
     let Some(chunk) = load_at(input, cur) else {
       return super::cold_find_last(input, &needles);
     };
-    let bits = nibble_mask(eq_any_mask_neon(&needles, chunk));
+    let bits = nibble_mask(eq_any_mask_neon(set, chunk));
     if bits != 0 {
       last = Some(cur + (15 - bits.leading_zeros() / 4) as usize);
     }
@@ -435,7 +440,7 @@ where
     };
     let already = cur - overlap_start;
     let lane_mask = (!0u64) << (already * 4);
-    let bits = nibble_mask(eq_any_mask_neon(&needles, chunk)) & lane_mask;
+    let bits = nibble_mask(eq_any_mask_neon(set, chunk)) & lane_mask;
     if bits != 0 {
       last = Some(overlap_start + (15 - bits.leading_zeros() / 4) as usize);
     }
@@ -450,6 +455,8 @@ pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   let len = input.len();
 
   // Precondition normally enforced by the dispatcher; kept as a defensive
@@ -477,8 +484,8 @@ where
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
       return super::cold_tail_find(input, &needles);
     };
-    let m0 = eq_any_mask_neon(&needles, c0);
-    let m1 = eq_any_mask_neon(&needles, c1);
+    let m0 = eq_any_mask_neon(set, c0);
+    let m1 = eq_any_mask_neon(set, c1);
     let combined = nibble_mask(vorrq_u8(m0, m1));
     if combined != 0 {
       let b0 = nibble_mask(m0);
@@ -495,7 +502,7 @@ where
     let Some(chunk) = load_at(input, cur) else {
       return super::cold_tail_find(input, &needles);
     };
-    let cmp = eq_any_mask_neon(&needles, chunk);
+    let cmp = eq_any_mask_neon(set, chunk);
     let bits = nibble_mask(cmp);
     if bits != 0 {
       return Some(cur + (bits.trailing_zeros() / 4) as usize);
@@ -514,7 +521,7 @@ where
   let Some(chunk) = load_last(input) else {
     return super::cold_tail_find(input, &needles);
   };
-  let cmp = eq_any_mask_neon(&needles, chunk);
+  let cmp = eq_any_mask_neon(set, chunk);
 
   let already_scanned_lanes = cur - overlap_start;
   let lane_mask = (!0u64) << (already_scanned_lanes * 4);
@@ -533,6 +540,8 @@ pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   let len = input.len();
 
   // Precondition normally enforced by the dispatcher; kept as a defensive
@@ -560,8 +569,8 @@ where
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
       return super::cold_prefix_len(input, &needles);
     };
-    let m0 = eq_any_mask_neon(&needles, c0);
-    let m1 = eq_any_mask_neon(&needles, c1);
+    let m0 = eq_any_mask_neon(set, c0);
+    let m1 = eq_any_mask_neon(set, c1);
     let miss_bits = !nibble_mask(vandq_u8(m0, m1));
     if miss_bits != 0 {
       let mb0 = !nibble_mask(m0);
@@ -578,7 +587,7 @@ where
     let Some(chunk) = load_at(input, cur) else {
       return super::cold_prefix_len(input, &needles);
     };
-    let cmp = eq_any_mask_neon(&needles, chunk);
+    let cmp = eq_any_mask_neon(set, chunk);
     let miss_bits = !nibble_mask(cmp);
     if miss_bits != 0 {
       return cur + (miss_bits.trailing_zeros() / 4) as usize;
@@ -595,7 +604,7 @@ where
   let Some(chunk) = load_last(input) else {
     return super::cold_prefix_len(input, &needles);
   };
-  let cmp = eq_any_mask_neon(&needles, chunk);
+  let cmp = eq_any_mask_neon(set, chunk);
 
   let already_scanned_lanes = cur - overlap_start;
   let lane_mask = (!0u64) << (already_scanned_lanes * 4);
