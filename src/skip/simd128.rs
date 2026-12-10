@@ -197,7 +197,7 @@ macro_rules! skip_ascii_class {
 
       while cur + 2 * CHUNK <= len {
         let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
-          return super::$prefix_len(input);
+          return super::cold_prefix_len_with(input, super::$prefix_len);
         };
         let m0 = $mask(c0);
         let m1 = $mask(c1);
@@ -215,7 +215,7 @@ macro_rules! skip_ascii_class {
 
       while cur + CHUNK <= len {
         let Some(chunk) = load_at(input, cur) else {
-          return super::$prefix_len(input);
+          return super::cold_prefix_len_with(input, super::$prefix_len);
         };
         let bits = bitmask($mask(chunk));
         if bits != 0xFFFF {
@@ -230,7 +230,7 @@ macro_rules! skip_ascii_class {
 
       let overlap_start = len - CHUNK;
       let Some(chunk) = load_last(input) else {
-        return super::$prefix_len(input);
+        return super::cold_prefix_len_with(input, super::$prefix_len);
       };
       let bits = bitmask($mask(chunk));
       let already = cur - overlap_start;
@@ -292,7 +292,7 @@ where
 
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
-      return super::count_matches_scalar(input, needles);
+      return super::cold_count_matches(input, &needles);
     };
     let m0 = bitmask(eq_any_mask_simd128(&needles, c0));
     let m1 = bitmask(eq_any_mask_simd128(&needles, c1));
@@ -303,7 +303,7 @@ where
 
   while cur + CHUNK <= len {
     let Some(chunk) = load_at(input, cur) else {
-      return super::count_matches_scalar(input, needles);
+      return super::cold_count_matches(input, &needles);
     };
     let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
     count += (bits & 0xFFFF).count_ones() as usize;
@@ -313,7 +313,7 @@ where
   if cur < len {
     let overlap_start = len - CHUNK;
     let Some(chunk) = load_last(input) else {
-      return super::count_matches_scalar(input, needles);
+      return super::cold_count_matches(input, &needles);
     };
     let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
     let already = cur - overlap_start;
@@ -344,7 +344,7 @@ where
 
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
-      return super::find_last_scalar(input, needles);
+      return super::cold_find_last(input, &needles);
     };
     let b0 = bitmask(eq_any_mask_simd128(&needles, c0)) & 0xFFFF;
     let b1 = bitmask(eq_any_mask_simd128(&needles, c1)) & 0xFFFF;
@@ -359,7 +359,7 @@ where
 
   while cur + CHUNK <= len {
     let Some(chunk) = load_at(input, cur) else {
-      return super::find_last_scalar(input, needles);
+      return super::cold_find_last(input, &needles);
     };
     let bits = bitmask(eq_any_mask_simd128(&needles, chunk)) & 0xFFFF;
     if bits != 0 {
@@ -371,7 +371,7 @@ where
   if cur < len {
     let overlap_start = len - CHUNK;
     let Some(chunk) = load_last(input) else {
-      return super::find_last_scalar(input, needles);
+      return super::cold_find_last(input, &needles);
     };
     let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
     let already = cur - overlap_start;
@@ -404,7 +404,7 @@ where
 
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
-      return needles.tail_find(input);
+      return super::cold_tail_find(input, &needles);
     };
     let m0 = eq_any_mask_simd128(&needles, c0);
     let m1 = eq_any_mask_simd128(&needles, c1);
@@ -422,7 +422,7 @@ where
 
   while cur + CHUNK <= len {
     let Some(chunk) = load_at(input, cur) else {
-      return needles.tail_find(input);
+      return super::cold_tail_find(input, &needles);
     };
     let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
     if bits != 0 {
@@ -437,7 +437,7 @@ where
 
   let overlap_start = len - CHUNK;
   let Some(chunk) = load_last(input) else {
-    return needles.tail_find(input);
+    return super::cold_tail_find(input, &needles);
   };
   let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
   let already = cur - overlap_start;
@@ -468,7 +468,7 @@ where
 
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
-      return needles.prefix_len(input);
+      return super::cold_prefix_len(input, &needles);
     };
     let m0 = eq_any_mask_simd128(&needles, c0);
     let m1 = eq_any_mask_simd128(&needles, c1);
@@ -486,7 +486,7 @@ where
 
   while cur + CHUNK <= len {
     let Some(chunk) = load_at(input, cur) else {
-      return needles.prefix_len(input);
+      return super::cold_prefix_len(input, &needles);
     };
     let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
     if bits != 0xFFFF {
@@ -501,7 +501,7 @@ where
 
   let overlap_start = len - CHUNK;
   let Some(chunk) = load_last(input) else {
-    return needles.prefix_len(input);
+    return super::cold_prefix_len(input, &needles);
   };
   let bits = bitmask(eq_any_mask_simd128(&needles, chunk));
   let already = cur - overlap_start;

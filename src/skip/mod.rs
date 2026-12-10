@@ -413,6 +413,90 @@ fn find_last_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   last
 }
 
+// ── The SIMD kernels' unreachable `else` arms ───────────────────────────────
+//
+// Every vector load in a kernel goes through a bounds-checked helper whose
+// `None` the kernel's loop condition already rules out. The `else` arm still
+// returns the scalar answer, so it would be correct if it were reached. These
+// keep it out of line and `#[cold]`: each arm costs one call instead of an
+// inlined scalar loop, so the kernels keep their size and their short-input
+// overhead. They are gated on the union of the SIMD backend modules' gates.
+
+/// The `else` arm of an ASCII-class kernel: `prefix_len(input)`.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+#[cold]
+#[inline(never)]
+pub(crate) fn cold_prefix_len_with(input: &[u8], prefix_len: fn(&[u8]) -> usize) -> usize {
+  prefix_len(input)
+}
+
+/// The `else` arm of a `skip_until` kernel.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+#[cold]
+#[inline(never)]
+pub(crate) fn cold_tail_find<Nd: Needles>(input: &[u8], needles: &Nd) -> Option<usize> {
+  needles.tail_find(input)
+}
+
+/// The `else` arm of a `skip_while` kernel.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+#[cold]
+#[inline(never)]
+pub(crate) fn cold_prefix_len<Nd: Needles>(input: &[u8], needles: &Nd) -> usize {
+  needles.prefix_len(input)
+}
+
+/// The `else` arm of a `count_matches` kernel.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+#[cold]
+#[inline(never)]
+pub(crate) fn cold_count_matches<Nd: Needles>(input: &[u8], needles: &Nd) -> usize {
+  count_matches_scalar(input, needles)
+}
+
+/// The `else` arm of a `find_last` kernel.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+#[cold]
+#[inline(never)]
+pub(crate) fn cold_find_last<Nd: Needles>(input: &[u8], needles: &Nd) -> Option<usize> {
+  find_last_scalar(input, needles)
+}
+
 #[cfg(all(
   any(target_arch = "x86", target_arch = "x86_64"),
   target_feature = "sse2"

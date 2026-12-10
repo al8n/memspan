@@ -254,7 +254,7 @@ macro_rules! skip_ascii_class {
       while cur + 2 * NEON_CHUNK_SIZE <= len {
         let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE))
         else {
-          return super::$prefix_len(input);
+          return super::cold_prefix_len_with(input, super::$prefix_len);
         };
         let m0 = $mask(c0);
         let m1 = $mask(c1);
@@ -272,7 +272,7 @@ macro_rules! skip_ascii_class {
 
       while cur + NEON_CHUNK_SIZE <= len {
         let Some(chunk) = load_at(input, cur) else {
-          return super::$prefix_len(input);
+          return super::cold_prefix_len_with(input, super::$prefix_len);
         };
         let cmp = $mask(chunk);
         let miss_bits = !nibble_mask(cmp);
@@ -288,7 +288,7 @@ macro_rules! skip_ascii_class {
 
       let overlap_start = len - NEON_CHUNK_SIZE;
       let Some(chunk) = load_last(input) else {
-        return super::$prefix_len(input);
+        return super::cold_prefix_len_with(input, super::$prefix_len);
       };
       let cmp = $mask(chunk);
 
@@ -351,7 +351,7 @@ where
 
   while cur + 2 * NEON_CHUNK_SIZE <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
-      return super::count_matches_scalar(input, needles);
+      return super::cold_count_matches(input, &needles);
     };
     let m0 = eq_any_mask_neon(&needles, c0);
     let m1 = eq_any_mask_neon(&needles, c1);
@@ -362,7 +362,7 @@ where
 
   while cur + NEON_CHUNK_SIZE <= len {
     let Some(chunk) = load_at(input, cur) else {
-      return super::count_matches_scalar(input, needles);
+      return super::cold_count_matches(input, &needles);
     };
     let cmp = eq_any_mask_neon(&needles, chunk);
     count += (nibble_mask(cmp).count_ones() / 4) as usize;
@@ -372,7 +372,7 @@ where
   if cur < len {
     let overlap_start = len - NEON_CHUNK_SIZE;
     let Some(chunk) = load_last(input) else {
-      return super::count_matches_scalar(input, needles);
+      return super::cold_count_matches(input, &needles);
     };
     let cmp = eq_any_mask_neon(&needles, chunk);
     let already = cur - overlap_start;
@@ -404,7 +404,7 @@ where
 
   while cur + 2 * NEON_CHUNK_SIZE <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
-      return super::find_last_scalar(input, needles);
+      return super::cold_find_last(input, &needles);
     };
     let b0 = nibble_mask(eq_any_mask_neon(&needles, c0));
     let b1 = nibble_mask(eq_any_mask_neon(&needles, c1));
@@ -419,7 +419,7 @@ where
 
   while cur + NEON_CHUNK_SIZE <= len {
     let Some(chunk) = load_at(input, cur) else {
-      return super::find_last_scalar(input, needles);
+      return super::cold_find_last(input, &needles);
     };
     let bits = nibble_mask(eq_any_mask_neon(&needles, chunk));
     if bits != 0 {
@@ -431,7 +431,7 @@ where
   if cur < len {
     let overlap_start = len - NEON_CHUNK_SIZE;
     let Some(chunk) = load_last(input) else {
-      return super::find_last_scalar(input, needles);
+      return super::cold_find_last(input, &needles);
     };
     let already = cur - overlap_start;
     let lane_mask = (!0u64) << (already * 4);
@@ -475,7 +475,7 @@ where
   // covers 32 bytes, halving the SIMD→GPR transfer cost on the no-hit path.
   while cur + 2 * NEON_CHUNK_SIZE <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
-      return needles.tail_find(input);
+      return super::cold_tail_find(input, &needles);
     };
     let m0 = eq_any_mask_neon(&needles, c0);
     let m1 = eq_any_mask_neon(&needles, c1);
@@ -493,7 +493,7 @@ where
 
   while cur + NEON_CHUNK_SIZE <= len {
     let Some(chunk) = load_at(input, cur) else {
-      return needles.tail_find(input);
+      return super::cold_tail_find(input, &needles);
     };
     let cmp = eq_any_mask_neon(&needles, chunk);
     let bits = nibble_mask(cmp);
@@ -512,7 +512,7 @@ where
   // covered.
   let overlap_start = len - NEON_CHUNK_SIZE;
   let Some(chunk) = load_last(input) else {
-    return needles.tail_find(input);
+    return super::cold_tail_find(input, &needles);
   };
   let cmp = eq_any_mask_neon(&needles, chunk);
 
@@ -558,7 +558,7 @@ where
   // clean. One vget_lane_u64 covers 32 bytes on the hot all-match path.
   while cur + 2 * NEON_CHUNK_SIZE <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
-      return needles.prefix_len(input);
+      return super::cold_prefix_len(input, &needles);
     };
     let m0 = eq_any_mask_neon(&needles, c0);
     let m1 = eq_any_mask_neon(&needles, c1);
@@ -576,7 +576,7 @@ where
 
   while cur + NEON_CHUNK_SIZE <= len {
     let Some(chunk) = load_at(input, cur) else {
-      return needles.prefix_len(input);
+      return super::cold_prefix_len(input, &needles);
     };
     let cmp = eq_any_mask_neon(&needles, chunk);
     let miss_bits = !nibble_mask(cmp);
@@ -593,7 +593,7 @@ where
   // Tail: overlap with the last NEON chunk so we never read out-of-bounds.
   let overlap_start = len - NEON_CHUNK_SIZE;
   let Some(chunk) = load_last(input) else {
-    return needles.prefix_len(input);
+    return super::cold_prefix_len(input, &needles);
   };
   let cmp = eq_any_mask_neon(&needles, chunk);
 
