@@ -96,6 +96,9 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   # Test hook: counts the kernels each dispatch tier enters, for
   # `tests/tier_probe.rs`. Unset in every shipped build.
   'cfg(memspan_tier_probe)',
+  # Test-only defect: a one-byte read past the end of `skip_until`'s input,
+  # which CI's memory gates must each report. Unset in every shipped build.
+  'cfg(memspan_canary_overread)',
   # Measurement hook for `.github/workflows/probe-sweep.yml`: overrides each
   # backend's scalar-probe width so the workflow can time a sweep. Unset in
   # every shipped build.

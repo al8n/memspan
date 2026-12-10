@@ -322,44 +322,22 @@ jobs:
           probe avx2 "--cfg memspan_disable_avx512"
           if grep -qw avx512bw /proc/cpuinfo; then best=avx512; else best=avx2; fi
           probe "$best" ""
+      # An SSE4.2 leg whose AVX2 pin is misspelt `memspan_disable_avx22`.
       - name: A misspelt pinning flag runs a tier above the leg's (MUST FAIL)
-        shell: bash
-        run: |
-          set -uo pipefail
-          log="$(mktemp)"
-          if RUSTFLAGS="-Dwarnings --cfg memspan_tier_probe --cfg memspan_disable_avx512 --cfg memspan_disable_avx22" \
-            bash ci/tier_probe.sh sse42 cargo test --target x86_64-unknown-linux-gnu >"$log" 2>&1; then
-            echo "::error::the probe passed an SSE4.2 leg whose AVX2 pin was misspelt memspan_disable_avx22"
-            cat "$log"
-            exit 1
-          fi
-          for expected in 'does not admit' 'ran avx2'; do
-            if ! grep -qF -- "$expected" "$log"; then
-              echo "::error::the misspelt pin failed the probe, but its log does not carry: $expected"
-              cat "$log"
-              exit 1
-            fi
-          done
-          echo "the probe failed the misspelt pin, naming the AVX2 kernels the build ran"
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe --cfg memspan_disable_avx512 --cfg memspan_disable_avx22
+        run: >-
+          bash ci/must_fail.sh "the probe of a misspelt AVX2 pin"
+          'does not admit' 'ran avx2'
+          -- bash ci/tier_probe.sh sse42 cargo test --target x86_64-unknown-linux-gnu
+      # A leg whose probe cfg is misspelt `memspan_tier_prob`.
       - name: A misspelt probe cfg counts nothing (MUST FAIL)
-        shell: bash
-        run: |
-          set -uo pipefail
-          log="$(mktemp)"
-          if RUSTFLAGS="-Dwarnings --cfg memspan_tier_prob" \
-            bash ci/tier_probe.sh scalar cargo test --target x86_64-unknown-linux-gnu >"$log" 2>&1; then
-            echo "::error::the probe passed a build whose probe cfg was misspelt memspan_tier_prob"
-            cat "$log"
-            exit 1
-          fi
-          for expected in 'but this build lacks' 'so it counts nothing'; do
-            if ! grep -qF -- "$expected" "$log"; then
-              echo "::error::the misspelt probe cfg failed, but its log does not carry: $expected"
-              cat "$log"
-              exit 1
-            fi
-          done
-          echo "the probe failed the build that counted nothing"
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_tier_prob
+        run: >-
+          bash ci/must_fail.sh "the probe of a misspelt probe cfg"
+          'but this build lacks' 'so it counts nothing'
+          -- bash ci/tier_probe.sh scalar cargo test --target x86_64-unknown-linux-gnu
 
   # Apply clippy lints
   clippy:
@@ -789,6 +767,16 @@ jobs:
           log="$(mktemp)"
           cargo test --target ${{ matrix.target }} --tests 2>&1 | tee "$log"
           bash ci/require_tests.sh "$log"
+      # compiler-rt names an access in a heap block's right redzone
+      # `heap-buffer-overflow` and prints it as `READ of size 1`.
+      - name: The over-read canary under ASan (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memspan_tier_probe --cfg memspan_canary_overread ${{ matrix.cfgs }}
+          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
+        run: >-
+          bash ci/must_fail.sh "the over-read canary under ASan"
+          'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1'
+          -- cargo test --target ${{ matrix.target }} --test tier_probe
 
   miri-tb:
     name: miri-tb-${{ matrix.target }}
@@ -937,6 +925,19 @@ jobs:
             --test short_run_differential --test skip_until_or_non_ascii \
             --test coverage_gaps --test skip_class_macro 2>&1 | tee "$log"
           bash ci/require_tests.sh "$log"
+      # The canary reads one byte past an 8-byte heap block, at offset 8. miri
+      # words that `... which is at or beyond the end of the allocation of size
+      # 8 bytes` (`UndefinedBehaviorInfo`'s Display in rust-lang/rust
+      # `compiler/rustc_middle/src/mir/interpret/error.rs`, 4d56d8a; miri's
+      # `tests/fail/dangling_pointers/out_of_bounds_read.stderr`, 7f9e24d).
+      - name: The over-read canary under miri (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe --cfg memspan_canary_overread ${{ matrix.features }}
+          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
+        run: >-
+          bash ci/must_fail.sh "the over-read canary under miri"
+          'Undefined Behavior' 'at or beyond the end of the allocation'
+          -- cargo miri test --target x86_64-unknown-linux-gnu --test tier_probe
 
   # The cargo-fuzz targets in `fuzz/`: each checks a public scan against a plain
   # scan written inside the target, on a haystack copied into a heap allocation
@@ -1030,6 +1031,21 @@ jobs:
               -max_total_time=60 -runs=1000000
             echo "::endgroup::"
           done
+      # A seed long enough to leave a non-empty haystack after the 16 needle
+      # bytes, so the first input the target runs reaches the canary, rather
+      # than whichever input the mutator happens to grow to that length.
+      - name: The over-read canary under the fuzz build (MUST FAIL)
+        working-directory: fuzz
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_canary_overread ${{ matrix.cfgs }}
+        run: |
+          seed="$RUNNER_TEMP/canary-seed"
+          mkdir -p "$seed"
+          printf '%s' '0123456789abcdefghijklmnopqrstuvwxyz' >"$seed/input"
+          bash ../ci/must_fail.sh "the over-read canary under cargo-fuzz" \
+            'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1' \
+            -- cargo fuzz run skip_until "$seed" --target x86_64-unknown-linux-gnu -- -runs=100
       - name: Upload the crashing inputs
         if: failure()
         uses: actions/upload-artifact@v7
@@ -1089,3 +1105,17 @@ jobs:
           CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
             cargo test --release --target x86_64-unknown-linux-gnu --tests 2>&1 | tee "$log"
           bash ci/require_tests.sh "$log"
+      # The canary is a volatile read, so the release build keeps it. memcheck
+      # reports it as `Invalid read of size 1`, at an address `0 bytes after a
+      # block of size 8 alloc'd`. Its flags are the loop's, so it proves the
+      # command the loop runs.
+      - name: The over-read canary under memcheck (MUST FAIL)
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe --cfg memspan_canary_overread
+          MEMSPAN_EXPECT_TIER: avx2
+        run: |
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            bash ci/must_fail.sh "the over-read canary under memcheck" \
+            'Invalid read of size 1' '0 bytes after a block of size' \
+            -- cargo test --release --target x86_64-unknown-linux-gnu --test tier_probe

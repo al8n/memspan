@@ -480,6 +480,17 @@ pub fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
+  // The canary: under `--cfg memspan_canary_overread`, which no shipped build
+  // sets, every call reads the byte one past the end of `input` before any
+  // tier is chosen. CI builds it in to prove that miri, ASan, memcheck and the
+  // fuzz build each report an over-read; see `.github/workflows/ci.yml`.
+  #[cfg(memspan_canary_overread)]
+  if !input.is_empty() {
+    // SAFETY: none. This is the deliberate defect: `input` ends at
+    // `input.len()`, and this reads the byte at that offset.
+    let _ = unsafe { core::ptr::read_volatile(input.as_ptr().add(input.len())) };
+  }
+
   cfg_select! {
     target_arch = "aarch64" => {
       if needles.needle_count() == 0 { return None; }

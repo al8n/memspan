@@ -18,6 +18,12 @@
 //! Without the cfg there is nothing to count, so a build without it must not be
 //! handed an expectation: a leg whose `--cfg memspan_tier_probe` is missing or
 //! misspelt fails here, rather than passing over a test that never looked.
+//!
+//! Every input is a heap allocation of exactly its own length, and the first
+//! scan is a `skip_until` over one. So under `--cfg memspan_canary_overread`
+//! this test's first scan reads one byte past the end of a heap block, and the
+//! canary steps in `.github/workflows/ci.yml` run it to prove each memory gate
+//! reports that read.
 
 #[cfg(not(memspan_tier_probe))]
 #[test]
