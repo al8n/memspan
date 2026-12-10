@@ -1,0 +1,122 @@
+//! The NEON intrinsics the NEON kernels use, as safe functions, and the two
+//! bounds-checked loads.
+//!
+//! This module compiles only under `target_feature = "neon"`, so the whole
+//! build assumes a NEON CPU and every call here is sound. Each wrapper holds the
+//! one `unsafe` its intrinsic needs: rustc requires it even then, because only a
+//! function's own `#[target_feature(enable = "neon")]` counts, not a
+//! build-wide one. The kernels stay `#[inline(always)]`, which a
+//! `#[target_feature]` function cannot be, and call these instead.
+
+use core::arch::aarch64::{self as arch, int8x16_t, uint8x8_t, uint8x16_t, uint16x8_t, uint64x1_t};
+
+/// The 16 bytes of `input` from `at`, or `None` when fewer remain.
+///
+/// Every vector load in the NEON kernels goes through this or [`load_last`], so
+/// each read is bounds-checked by construction. The kernels' loop conditions
+/// already prove the bound: the check folds into them, and each kernel's `else`
+/// arm is unreachable. That arm still returns the scalar answer, so it would be
+/// correct if it were reached.
+#[inline(always)]
+pub(crate) fn load_at(input: &[u8], at: usize) -> Option<uint8x16_t> {
+  let bytes: &[u8; 16] = input.get(at..)?.first_chunk()?;
+  // SAFETY: `bytes` is 16 readable bytes, exactly what `vld1q_u8` reads, and
+  // it needs no alignment. NEON is on for the whole build (this module's cfg).
+  Some(unsafe { arch::vld1q_u8(bytes.as_ptr()) })
+}
+
+/// The last 16 bytes of `input`, or `None` when it is shorter: the load the
+/// overlap tails make, through the same check as [`load_at`].
+#[inline(always)]
+pub(crate) fn load_last(input: &[u8]) -> Option<uint8x16_t> {
+  let bytes: &[u8; 16] = input.last_chunk()?;
+  // SAFETY: as in `load_at`: 16 readable bytes, no alignment needed, and NEON
+  // is on for the whole build.
+  Some(unsafe { arch::vld1q_u8(bytes.as_ptr()) })
+}
+
+/// `vandq_u8`: lane-wise AND.
+#[inline(always)]
+pub(crate) fn vandq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vandq_u8(a, b) }
+}
+
+/// `vceqq_u8`: lane-wise equality, `0xFF` where equal.
+#[inline(always)]
+pub(crate) fn vceqq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vceqq_u8(a, b) }
+}
+
+/// `vcltq_u8`: lane-wise unsigned `a < b`, `0xFF` where true.
+#[inline(always)]
+pub(crate) fn vcltq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vcltq_u8(a, b) }
+}
+
+/// `vcltzq_s8`: lane-wise signed `a < 0`, `0xFF` where true.
+#[inline(always)]
+pub(crate) fn vcltzq_s8(a: int8x16_t) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vcltzq_s8(a) }
+}
+
+/// `vdupq_n_u8`: `value` in every lane.
+#[inline(always)]
+pub(crate) fn vdupq_n_u8(value: u8) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vdupq_n_u8(value) }
+}
+
+/// `vget_lane_u64`: lane `N` of a one-lane vector.
+#[inline(always)]
+pub(crate) fn vget_lane_u64<const N: i32>(v: uint64x1_t) -> u64 {
+  // SAFETY: NEON is on for the whole build (this module's cfg). The intrinsic
+  // checks `N` at compile time.
+  unsafe { arch::vget_lane_u64::<N>(v) }
+}
+
+/// `vorrq_u8`: lane-wise OR.
+#[inline(always)]
+pub(crate) fn vorrq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vorrq_u8(a, b) }
+}
+
+/// `vreinterpret_u64_u8`: the same 64 bits, as one `u64` lane.
+#[inline(always)]
+pub(crate) fn vreinterpret_u64_u8(a: uint8x8_t) -> uint64x1_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vreinterpret_u64_u8(a) }
+}
+
+/// `vreinterpretq_s8_u8`: the same 128 bits, as signed bytes.
+#[inline(always)]
+pub(crate) fn vreinterpretq_s8_u8(a: uint8x16_t) -> int8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vreinterpretq_s8_u8(a) }
+}
+
+/// `vreinterpretq_u16_u8`: the same 128 bits, as eight `u16` lanes.
+#[inline(always)]
+pub(crate) fn vreinterpretq_u16_u8(a: uint8x16_t) -> uint16x8_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vreinterpretq_u16_u8(a) }
+}
+
+/// `vshrn_n_u16`: each `u16` lane shifted right by `N` and narrowed to a byte.
+#[inline(always)]
+pub(crate) fn vshrn_n_u16<const N: i32>(a: uint16x8_t) -> uint8x8_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg). The intrinsic
+  // checks `N` at compile time.
+  unsafe { arch::vshrn_n_u16::<N>(a) }
+}
+
+/// `vsubq_u8`: lane-wise wrapping subtraction.
+#[inline(always)]
+pub(crate) fn vsubq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vsubq_u8(a, b) }
+}

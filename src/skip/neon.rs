@@ -1,4 +1,9 @@
-use core::arch::aarch64::*;
+use core::arch::aarch64::uint8x16_t;
+
+use crate::neon_safe::{
+  load_at, load_last, vandq_u8, vceqq_u8, vcltq_u8, vdupq_n_u8, vget_lane_u64, vorrq_u8,
+  vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16, vsubq_u8,
+};
 
 use crate::Needles;
 use crate::needles::arch::aarch64::eq_any_mask_neon;
@@ -88,8 +93,8 @@ const _: () = assert!(
 #[doc(hidden)]
 #[inline(always)]
 pub fn nibble_mask(cmp: uint8x16_t) -> u64 {
-  let narrowed = unsafe { vshrn_n_u16::<4>(vreinterpretq_u16_u8(cmp)) };
-  unsafe { vget_lane_u64::<0>(vreinterpret_u64_u8(narrowed)) }
+  let narrowed = vshrn_n_u16::<4>(vreinterpretq_u16_u8(cmp));
+  vget_lane_u64::<0>(vreinterpret_u64_u8(narrowed))
 }
 
 /// Test whether each byte in `chunk` lies in `[lo, hi]`.
@@ -109,11 +114,11 @@ pub fn nibble_mask(cmp: uint8x16_t) -> u64 {
 pub fn range_mask(chunk: uint8x16_t, lo: u8, hi: u8) -> uint8x16_t {
   let width = hi.wrapping_sub(lo);
   if width == 0xFF {
-    return unsafe { vdupq_n_u8(0xFF) };
+    return vdupq_n_u8(0xFF);
   }
-  let shifted = unsafe { vsubq_u8(chunk, vdupq_n_u8(lo)) };
-  let bound = unsafe { vdupq_n_u8(width.wrapping_add(1)) };
-  unsafe { vcltq_u8(shifted, bound) }
+  let shifted = vsubq_u8(chunk, vdupq_n_u8(lo));
+  let bound = vdupq_n_u8(width.wrapping_add(1));
+  vcltq_u8(shifted, bound)
 }
 
 #[inline(always)]
@@ -134,26 +139,26 @@ fn digit_mask(chunk: uint8x16_t) -> uint8x16_t {
 #[inline(always)]
 fn hex_digit_mask(chunk: uint8x16_t) -> uint8x16_t {
   let digit = digit_mask(chunk);
-  let lower = unsafe { vorrq_u8(chunk, vdupq_n_u8(0x20)) };
+  let lower = vorrq_u8(chunk, vdupq_n_u8(0x20));
   let alpha = range_mask(lower, b'a', b'f');
-  unsafe { vorrq_u8(digit, alpha) }
+  vorrq_u8(digit, alpha)
 }
 
 /// Whitespace: `' '`, `'\t'`, `'\n'`, `'\r'`. Four direct equality probes
 /// reduced via a balanced OR tree (≈ 4 cycles latency on a 4-wide pipeline).
 #[inline(always)]
 fn whitespace_mask(chunk: uint8x16_t) -> uint8x16_t {
-  let space = unsafe { vceqq_u8(chunk, vdupq_n_u8(b' ')) };
-  let tab = unsafe { vceqq_u8(chunk, vdupq_n_u8(b'\t')) };
-  let nl = unsafe { vceqq_u8(chunk, vdupq_n_u8(b'\n')) };
-  let cr = unsafe { vceqq_u8(chunk, vdupq_n_u8(b'\r')) };
-  unsafe { vorrq_u8(vorrq_u8(space, tab), vorrq_u8(nl, cr)) }
+  let space = vceqq_u8(chunk, vdupq_n_u8(b' '));
+  let tab = vceqq_u8(chunk, vdupq_n_u8(b'\t'));
+  let nl = vceqq_u8(chunk, vdupq_n_u8(b'\n'));
+  let cr = vceqq_u8(chunk, vdupq_n_u8(b'\r'));
+  vorrq_u8(vorrq_u8(space, tab), vorrq_u8(nl, cr))
 }
 
 /// `[a-zA-Z]` via the OR-with-0x20 case-fold trick: 3 ops/chunk.
 #[inline(always)]
 fn alpha_mask(chunk: uint8x16_t) -> uint8x16_t {
-  let lower = unsafe { vorrq_u8(chunk, vdupq_n_u8(0x20)) };
+  let lower = vorrq_u8(chunk, vdupq_n_u8(0x20));
   range_mask(lower, b'a', b'z')
 }
 
@@ -163,15 +168,15 @@ fn alpha_mask(chunk: uint8x16_t) -> uint8x16_t {
 fn alphanumeric_mask(chunk: uint8x16_t) -> uint8x16_t {
   let alpha = alpha_mask(chunk);
   let digit = digit_mask(chunk);
-  unsafe { vorrq_u8(alpha, digit) }
+  vorrq_u8(alpha, digit)
 }
 
 /// `[a-zA-Z_]` — alpha plus a single `_` equality.
 #[inline(always)]
 fn ident_start_mask(chunk: uint8x16_t) -> uint8x16_t {
   let alpha = alpha_mask(chunk);
-  let underscore = unsafe { vceqq_u8(chunk, vdupq_n_u8(b'_')) };
-  unsafe { vorrq_u8(alpha, underscore) }
+  let underscore = vceqq_u8(chunk, vdupq_n_u8(b'_'));
+  vorrq_u8(alpha, underscore)
 }
 
 /// `[a-zA-Z0-9_]` — alphanumeric plus underscore. The heaviest mask in the
@@ -180,8 +185,8 @@ fn ident_start_mask(chunk: uint8x16_t) -> uint8x16_t {
 #[inline(always)]
 fn ident_mask(chunk: uint8x16_t) -> uint8x16_t {
   let alphanum = alphanumeric_mask(chunk);
-  let underscore = unsafe { vceqq_u8(chunk, vdupq_n_u8(b'_')) };
-  unsafe { vorrq_u8(alphanum, underscore) }
+  let underscore = vceqq_u8(chunk, vdupq_n_u8(b'_'));
+  vorrq_u8(alphanum, underscore)
 }
 
 #[inline(always)]
@@ -212,8 +217,8 @@ fn ascii_graphic_mask(chunk: uint8x16_t) -> uint8x16_t {
 #[inline(always)]
 fn ascii_control_mask(chunk: uint8x16_t) -> uint8x16_t {
   let ctrl = range_mask(chunk, 0x00, 0x1F);
-  let del = unsafe { vceqq_u8(chunk, vdupq_n_u8(0x7F)) };
-  unsafe { vorrq_u8(ctrl, del) }
+  let del = vceqq_u8(chunk, vdupq_n_u8(0x7F));
+  vorrq_u8(ctrl, del)
 }
 
 macro_rules! skip_ascii_class {
@@ -228,9 +233,6 @@ macro_rules! skip_ascii_class {
       if len < NEON_CHUNK_SIZE {
         return super::$prefix_len(input);
       }
-
-      let ptr = input.as_ptr();
-
       // Most lexer tokens are short. Probe scalar first so a run that ends
       // inside the probe pays only a cheap early-exit loop, not a SIMD load
       // plus mask extraction. See `CLASS_PROBE` for the length.
@@ -250,11 +252,13 @@ macro_rules! skip_ascii_class {
       // all-ones both chunks are clean. One vget_lane_u64 covers 32 bytes,
       // halving the SIMD→GPR transfer cost on the hot all-match path.
       while cur + 2 * NEON_CHUNK_SIZE <= len {
-        let c0 = unsafe { vld1q_u8(ptr.add(cur)) };
-        let c1 = unsafe { vld1q_u8(ptr.add(cur + NEON_CHUNK_SIZE)) };
+        let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE))
+        else {
+          return super::$prefix_len(input);
+        };
         let m0 = $mask(c0);
         let m1 = $mask(c1);
-        let miss_bits = !nibble_mask(unsafe { vandq_u8(m0, m1) });
+        let miss_bits = !nibble_mask(vandq_u8(m0, m1));
         if miss_bits != 0 {
           let mb0 = !nibble_mask(m0);
           if mb0 != 0 {
@@ -267,7 +271,9 @@ macro_rules! skip_ascii_class {
       }
 
       while cur + NEON_CHUNK_SIZE <= len {
-        let chunk = unsafe { vld1q_u8(ptr.add(cur)) };
+        let Some(chunk) = load_at(input, cur) else {
+          return super::$prefix_len(input);
+        };
         let cmp = $mask(chunk);
         let miss_bits = !nibble_mask(cmp);
         if miss_bits != 0 {
@@ -281,7 +287,9 @@ macro_rules! skip_ascii_class {
       }
 
       let overlap_start = len - NEON_CHUNK_SIZE;
-      let chunk = unsafe { vld1q_u8(ptr.add(overlap_start)) };
+      let Some(chunk) = load_last(input) else {
+        return super::$prefix_len(input);
+      };
       let cmp = $mask(chunk);
 
       let already_scanned_lanes = cur - overlap_start;
@@ -338,14 +346,13 @@ where
       .filter(|&&b| needles.tail_find(core::slice::from_ref(&b)).is_some())
       .count();
   }
-
-  let ptr = input.as_ptr();
   let mut count = 0usize;
   let mut cur = 0;
 
   while cur + 2 * NEON_CHUNK_SIZE <= len {
-    let c0 = unsafe { vld1q_u8(ptr.add(cur)) };
-    let c1 = unsafe { vld1q_u8(ptr.add(cur + NEON_CHUNK_SIZE)) };
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
+      return super::count_matches_scalar(input, needles);
+    };
     let m0 = eq_any_mask_neon(&needles, c0);
     let m1 = eq_any_mask_neon(&needles, c1);
     count += (nibble_mask(m0).count_ones() / 4) as usize;
@@ -354,7 +361,9 @@ where
   }
 
   while cur + NEON_CHUNK_SIZE <= len {
-    let chunk = unsafe { vld1q_u8(ptr.add(cur)) };
+    let Some(chunk) = load_at(input, cur) else {
+      return super::count_matches_scalar(input, needles);
+    };
     let cmp = eq_any_mask_neon(&needles, chunk);
     count += (nibble_mask(cmp).count_ones() / 4) as usize;
     cur += NEON_CHUNK_SIZE;
@@ -362,7 +371,9 @@ where
 
   if cur < len {
     let overlap_start = len - NEON_CHUNK_SIZE;
-    let chunk = unsafe { vld1q_u8(ptr.add(overlap_start)) };
+    let Some(chunk) = load_last(input) else {
+      return super::count_matches_scalar(input, needles);
+    };
     let cmp = eq_any_mask_neon(&needles, chunk);
     let already = cur - overlap_start;
     let lane_mask = (!0u64) << (already * 4);
@@ -388,14 +399,13 @@ where
     }
     return last;
   }
-
-  let ptr = input.as_ptr();
   let mut last: Option<usize> = None;
   let mut cur = 0;
 
   while cur + 2 * NEON_CHUNK_SIZE <= len {
-    let c0 = unsafe { vld1q_u8(ptr.add(cur)) };
-    let c1 = unsafe { vld1q_u8(ptr.add(cur + NEON_CHUNK_SIZE)) };
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
+      return super::find_last_scalar(input, needles);
+    };
     let b0 = nibble_mask(eq_any_mask_neon(&needles, c0));
     let b1 = nibble_mask(eq_any_mask_neon(&needles, c1));
     if b0 != 0 {
@@ -408,7 +418,9 @@ where
   }
 
   while cur + NEON_CHUNK_SIZE <= len {
-    let chunk = unsafe { vld1q_u8(ptr.add(cur)) };
+    let Some(chunk) = load_at(input, cur) else {
+      return super::find_last_scalar(input, needles);
+    };
     let bits = nibble_mask(eq_any_mask_neon(&needles, chunk));
     if bits != 0 {
       last = Some(cur + (15 - bits.leading_zeros() / 4) as usize);
@@ -418,7 +430,9 @@ where
 
   if cur < len {
     let overlap_start = len - NEON_CHUNK_SIZE;
-    let chunk = unsafe { vld1q_u8(ptr.add(overlap_start)) };
+    let Some(chunk) = load_last(input) else {
+      return super::find_last_scalar(input, needles);
+    };
     let already = cur - overlap_start;
     let lane_mask = (!0u64) << (already * 4);
     let bits = nibble_mask(eq_any_mask_neon(&needles, chunk)) & lane_mask;
@@ -443,9 +457,6 @@ where
   if len < NEON_CHUNK_SIZE {
     return needles.tail_find(input);
   }
-
-  let ptr = input.as_ptr();
-
   // Scalar probe of the first chunk. On dense-hit lexer workloads (whitespace,
   // quotes, separators every few bytes) the very first chunk contains the hit
   // at a low offset, and a per-byte early-exit loop beats the full-chunk SIMD
@@ -463,11 +474,12 @@ where
   // 2× unrolled main loop: OR both 16-byte hit masks; one vget_lane_u64
   // covers 32 bytes, halving the SIMD→GPR transfer cost on the no-hit path.
   while cur + 2 * NEON_CHUNK_SIZE <= len {
-    let c0 = unsafe { vld1q_u8(ptr.add(cur)) };
-    let c1 = unsafe { vld1q_u8(ptr.add(cur + NEON_CHUNK_SIZE)) };
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
+      return needles.tail_find(input);
+    };
     let m0 = eq_any_mask_neon(&needles, c0);
     let m1 = eq_any_mask_neon(&needles, c1);
-    let combined = nibble_mask(unsafe { vorrq_u8(m0, m1) });
+    let combined = nibble_mask(vorrq_u8(m0, m1));
     if combined != 0 {
       let b0 = nibble_mask(m0);
       if b0 != 0 {
@@ -480,7 +492,9 @@ where
   }
 
   while cur + NEON_CHUNK_SIZE <= len {
-    let chunk = unsafe { vld1q_u8(ptr.add(cur)) };
+    let Some(chunk) = load_at(input, cur) else {
+      return needles.tail_find(input);
+    };
     let cmp = eq_any_mask_neon(&needles, chunk);
     let bits = nibble_mask(cmp);
     if bits != 0 {
@@ -497,7 +511,9 @@ where
   // and never need a scratch buffer. Mask off lanes the main loop already
   // covered.
   let overlap_start = len - NEON_CHUNK_SIZE;
-  let chunk = unsafe { vld1q_u8(ptr.add(overlap_start)) };
+  let Some(chunk) = load_last(input) else {
+    return needles.tail_find(input);
+  };
   let cmp = eq_any_mask_neon(&needles, chunk);
 
   let already_scanned_lanes = cur - overlap_start;
@@ -524,9 +540,6 @@ where
   if len < NEON_CHUNK_SIZE {
     return needles.prefix_len(input);
   }
-
-  let ptr = input.as_ptr();
-
   // Scalar probe of the first chunk. Symmetric to `skip_until`: on dense-miss
   // workloads (typical lexer whitespace runs of 1–4 bytes) the very first
   // chunk holds the non-match at a low offset, and a per-byte early-exit
@@ -544,11 +557,12 @@ where
   // 2× unrolled: AND both match masks; if the AND is all-ones both chunks are
   // clean. One vget_lane_u64 covers 32 bytes on the hot all-match path.
   while cur + 2 * NEON_CHUNK_SIZE <= len {
-    let c0 = unsafe { vld1q_u8(ptr.add(cur)) };
-    let c1 = unsafe { vld1q_u8(ptr.add(cur + NEON_CHUNK_SIZE)) };
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
+      return needles.prefix_len(input);
+    };
     let m0 = eq_any_mask_neon(&needles, c0);
     let m1 = eq_any_mask_neon(&needles, c1);
-    let miss_bits = !nibble_mask(unsafe { vandq_u8(m0, m1) });
+    let miss_bits = !nibble_mask(vandq_u8(m0, m1));
     if miss_bits != 0 {
       let mb0 = !nibble_mask(m0);
       if mb0 != 0 {
@@ -561,7 +575,9 @@ where
   }
 
   while cur + NEON_CHUNK_SIZE <= len {
-    let chunk = unsafe { vld1q_u8(ptr.add(cur)) };
+    let Some(chunk) = load_at(input, cur) else {
+      return needles.prefix_len(input);
+    };
     let cmp = eq_any_mask_neon(&needles, chunk);
     let miss_bits = !nibble_mask(cmp);
     if miss_bits != 0 {
@@ -576,7 +592,9 @@ where
 
   // Tail: overlap with the last NEON chunk so we never read out-of-bounds.
   let overlap_start = len - NEON_CHUNK_SIZE;
-  let chunk = unsafe { vld1q_u8(ptr.add(overlap_start)) };
+  let Some(chunk) = load_last(input) else {
+    return needles.prefix_len(input);
+  };
   let cmp = eq_any_mask_neon(&needles, chunk);
 
   let already_scanned_lanes = cur - overlap_start;

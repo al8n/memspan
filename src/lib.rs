@@ -17,6 +17,9 @@ pub mod utils;
 
 mod needles;
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon_safe;
+
 pub use needles::Needles;
 
 /// Internal items re-exported for use by the [`skip_class!`] macro. Not part
