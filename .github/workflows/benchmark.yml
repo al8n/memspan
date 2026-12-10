@@ -199,18 +199,19 @@ jobs:
       - name: Collect system info
         shell: bash
         run: |
-          info="benchmark-info-${{ matrix.label }}.md"
-          echo "## ${{ matrix.label }}" > "$info"
-          echo "- OS: ${{ matrix.os }}" >> "$info"
-          echo "- Arch: ${{ matrix.arch }}" >> "$info"
-          echo "- SIMD tier: ${{ matrix.tier }}" >> "$info"
-          echo "- Runner: ${{ runner.name }}" >> "$info"
-          echo "- Runner arch (GH): ${{ runner.arch }}" >> "$info"
-          echo "- RUSTFLAGS: \`${{ matrix.rustflags }}\`" >> "$info"
-          if [ -n "${{ matrix.target_rustflags || '' }}" ]; then
-            echo "- CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: \`${{ matrix.target_rustflags || '' }}\`" >> "$info"
-          fi
-          echo "- Date: $(date -u +"%Y-%m-%d %H:%M:%S UTC")" >> "$info"
+          {
+            echo "## ${{ matrix.label }}"
+            echo "- OS: ${{ matrix.os }}"
+            echo "- Arch: ${{ matrix.arch }}"
+            echo "- SIMD tier: ${{ matrix.tier }}"
+            echo "- Runner: ${{ runner.name }}"
+            echo "- Runner arch (GH): ${{ runner.arch }}"
+            echo "- RUSTFLAGS: \`${{ matrix.rustflags }}\`"
+            if [ -n "${{ matrix.target_rustflags || '' }}" ]; then
+              echo "- CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: \`${{ matrix.target_rustflags || '' }}\`"
+            fi
+            echo "- Date: $(date -u +"%Y-%m-%d %H:%M:%S UTC")"
+          } > "benchmark-info-${{ matrix.label }}.md"
 
       - name: Upload benchmark results
         uses: actions/upload-artifact@v7
@@ -221,3 +222,48 @@ jobs:
             benchmark-info-${{ matrix.label }}.md
             target/criterion/
           retention-days: 90
+
+  # The head against its merge-base with the base branch, measured in one job:
+  # both sides built on the same runner with the same toolchain, then the
+  # existing benches run alternately on each (`ci/ab_bench.sh`). The legs above
+  # each measure one revision, and two runs on two runners differ by more than
+  # most changes do. `ci/ab_compare.py` writes the table to the job summary.
+  #
+  # Informational: `continue-on-error` keeps any failure here out of the
+  # workflow's result, and the table holds no threshold. A dispatch on `main`
+  # compares a commit with itself, which shows this runner's noise floor.
+  ab:
+    name: ab-ubuntu-x86_64
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The pull request's own head rather than its merge commit, and the
+          # whole history, without which no merge-base can be computed.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Run the benches on the merge-base and on the head
+        shell: bash
+        env:
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          base_rev="$(git merge-base HEAD "origin/$BASE_REF")"
+          echo "AB_BASE_REV=$base_rev" >> "$GITHUB_ENV"
+          echo "base: $base_rev, the merge-base with origin/$BASE_REF"
+          echo "head: $(git rev-parse HEAD)"
+          bash ci/ab_bench.sh "$base_rev" "$RUNNER_TEMP/ab"
+
+      - name: Compare the head with the base
+        shell: bash
+        run: |
+          host="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
+          python3 ci/ab_compare.py --criterion-home "$RUNNER_TEMP/ab/criterion" \
+            --base-rev "$AB_BASE_REV" --head-rev "$(git rev-parse HEAD)" --host "$host" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
