@@ -487,6 +487,38 @@ jobs:
       - name: cargo build --lib --no-default-features --target ${{ matrix.target }}
         run: cargo build --lib --no-default-features --target ${{ matrix.target }}
 
+  # The oldest toolchain the crate promises, `rust-version` in `Cargo.toml`
+  # (1.95.0). Every other job builds with stable or nightly, so nothing else
+  # would notice a newer API or syntax reaching the library. The version is
+  # read from the manifest, so the job cannot drift from the promise.
+  #
+  # Only the library is built, with every feature and with none. Tests and
+  # benches are not part of the promise: their dev-dependencies, criterion
+  # among them, may need a newer toolchain.
+  msrv:
+    name: msrv-${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the toolchain `rust-version` names
+        shell: bash
+        run: |
+          msrv="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')"
+          echo "rust-version: $msrv"
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+      - name: cargo +${{ env.MSRV }} build --lib --all-features
+        run: cargo +"$MSRV" build --lib --all-features
+      - name: cargo +${{ env.MSRV }} build --lib --no-default-features
+        run: cargo +"$MSRV" build --lib --no-default-features
+
   build:
     name: build
     strategy:
