@@ -1,6 +1,7 @@
 use core::arch::aarch64::*;
 
 use crate::Needles;
+use crate::needles::arch::aarch64::eq_any_mask_neon;
 
 const NEON_CHUNK_SIZE: usize = 16;
 
@@ -345,8 +346,8 @@ where
   while cur + 2 * NEON_CHUNK_SIZE <= len {
     let c0 = unsafe { vld1q_u8(ptr.add(cur)) };
     let c1 = unsafe { vld1q_u8(ptr.add(cur + NEON_CHUNK_SIZE)) };
-    let m0 = needles.eq_any_mask_neon(c0);
-    let m1 = needles.eq_any_mask_neon(c1);
+    let m0 = eq_any_mask_neon(&needles, c0);
+    let m1 = eq_any_mask_neon(&needles, c1);
     count += (nibble_mask(m0).count_ones() / 4) as usize;
     count += (nibble_mask(m1).count_ones() / 4) as usize;
     cur += 2 * NEON_CHUNK_SIZE;
@@ -354,7 +355,7 @@ where
 
   while cur + NEON_CHUNK_SIZE <= len {
     let chunk = unsafe { vld1q_u8(ptr.add(cur)) };
-    let cmp = needles.eq_any_mask_neon(chunk);
+    let cmp = eq_any_mask_neon(&needles, chunk);
     count += (nibble_mask(cmp).count_ones() / 4) as usize;
     cur += NEON_CHUNK_SIZE;
   }
@@ -362,7 +363,7 @@ where
   if cur < len {
     let overlap_start = len - NEON_CHUNK_SIZE;
     let chunk = unsafe { vld1q_u8(ptr.add(overlap_start)) };
-    let cmp = needles.eq_any_mask_neon(chunk);
+    let cmp = eq_any_mask_neon(&needles, chunk);
     let already = cur - overlap_start;
     let lane_mask = (!0u64) << (already * 4);
     count += (nibble_mask(cmp) & lane_mask).count_ones() as usize / 4;
@@ -395,8 +396,8 @@ where
   while cur + 2 * NEON_CHUNK_SIZE <= len {
     let c0 = unsafe { vld1q_u8(ptr.add(cur)) };
     let c1 = unsafe { vld1q_u8(ptr.add(cur + NEON_CHUNK_SIZE)) };
-    let b0 = nibble_mask(needles.eq_any_mask_neon(c0));
-    let b1 = nibble_mask(needles.eq_any_mask_neon(c1));
+    let b0 = nibble_mask(eq_any_mask_neon(&needles, c0));
+    let b1 = nibble_mask(eq_any_mask_neon(&needles, c1));
     if b0 != 0 {
       last = Some(cur + (15 - b0.leading_zeros() / 4) as usize);
     }
@@ -408,7 +409,7 @@ where
 
   while cur + NEON_CHUNK_SIZE <= len {
     let chunk = unsafe { vld1q_u8(ptr.add(cur)) };
-    let bits = nibble_mask(needles.eq_any_mask_neon(chunk));
+    let bits = nibble_mask(eq_any_mask_neon(&needles, chunk));
     if bits != 0 {
       last = Some(cur + (15 - bits.leading_zeros() / 4) as usize);
     }
@@ -420,7 +421,7 @@ where
     let chunk = unsafe { vld1q_u8(ptr.add(overlap_start)) };
     let already = cur - overlap_start;
     let lane_mask = (!0u64) << (already * 4);
-    let bits = nibble_mask(needles.eq_any_mask_neon(chunk)) & lane_mask;
+    let bits = nibble_mask(eq_any_mask_neon(&needles, chunk)) & lane_mask;
     if bits != 0 {
       last = Some(overlap_start + (15 - bits.leading_zeros() / 4) as usize);
     }
@@ -464,8 +465,8 @@ where
   while cur + 2 * NEON_CHUNK_SIZE <= len {
     let c0 = unsafe { vld1q_u8(ptr.add(cur)) };
     let c1 = unsafe { vld1q_u8(ptr.add(cur + NEON_CHUNK_SIZE)) };
-    let m0 = needles.eq_any_mask_neon(c0);
-    let m1 = needles.eq_any_mask_neon(c1);
+    let m0 = eq_any_mask_neon(&needles, c0);
+    let m1 = eq_any_mask_neon(&needles, c1);
     let combined = nibble_mask(unsafe { vorrq_u8(m0, m1) });
     if combined != 0 {
       let b0 = nibble_mask(m0);
@@ -480,7 +481,7 @@ where
 
   while cur + NEON_CHUNK_SIZE <= len {
     let chunk = unsafe { vld1q_u8(ptr.add(cur)) };
-    let cmp = needles.eq_any_mask_neon(chunk);
+    let cmp = eq_any_mask_neon(&needles, chunk);
     let bits = nibble_mask(cmp);
     if bits != 0 {
       return Some(cur + (bits.trailing_zeros() / 4) as usize);
@@ -497,7 +498,7 @@ where
   // covered.
   let overlap_start = len - NEON_CHUNK_SIZE;
   let chunk = unsafe { vld1q_u8(ptr.add(overlap_start)) };
-  let cmp = needles.eq_any_mask_neon(chunk);
+  let cmp = eq_any_mask_neon(&needles, chunk);
 
   let already_scanned_lanes = cur - overlap_start;
   let lane_mask = (!0u64) << (already_scanned_lanes * 4);
@@ -545,8 +546,8 @@ where
   while cur + 2 * NEON_CHUNK_SIZE <= len {
     let c0 = unsafe { vld1q_u8(ptr.add(cur)) };
     let c1 = unsafe { vld1q_u8(ptr.add(cur + NEON_CHUNK_SIZE)) };
-    let m0 = needles.eq_any_mask_neon(c0);
-    let m1 = needles.eq_any_mask_neon(c1);
+    let m0 = eq_any_mask_neon(&needles, c0);
+    let m1 = eq_any_mask_neon(&needles, c1);
     let miss_bits = !nibble_mask(unsafe { vandq_u8(m0, m1) });
     if miss_bits != 0 {
       let mb0 = !nibble_mask(m0);
@@ -561,7 +562,7 @@ where
 
   while cur + NEON_CHUNK_SIZE <= len {
     let chunk = unsafe { vld1q_u8(ptr.add(cur)) };
-    let cmp = needles.eq_any_mask_neon(chunk);
+    let cmp = eq_any_mask_neon(&needles, chunk);
     let miss_bits = !nibble_mask(cmp);
     if miss_bits != 0 {
       return cur + (miss_bits.trailing_zeros() / 4) as usize;
@@ -576,7 +577,7 @@ where
   // Tail: overlap with the last NEON chunk so we never read out-of-bounds.
   let overlap_start = len - NEON_CHUNK_SIZE;
   let chunk = unsafe { vld1q_u8(ptr.add(overlap_start)) };
-  let cmp = needles.eq_any_mask_neon(chunk);
+  let cmp = eq_any_mask_neon(&needles, chunk);
 
   let already_scanned_lanes = cur - overlap_start;
   let lane_mask = (!0u64) << (already_scanned_lanes * 4);

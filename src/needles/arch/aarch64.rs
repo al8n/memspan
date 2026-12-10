@@ -1,5 +1,7 @@
 use core::arch::aarch64::*;
 
+use crate::Needles;
+
 #[inline(always)]
 pub(in crate::needles) fn eq_any_mask_dynamic(chunk: uint8x16_t, needles: &[u8]) -> uint8x16_t {
   let mut any_mask = unsafe { vdupq_n_u8(0) };
@@ -107,4 +109,36 @@ pub(in crate::needles) fn eq_any_mask_const<const N: usize>(
 #[inline(always)]
 pub(in crate::needles) fn high_bit_mask(chunk: uint8x16_t) -> uint8x16_t {
   unsafe { vcltzq_s8(vreinterpretq_s8_u8(chunk)) }
+}
+
+/// The NEON mask of `needles` over `chunk`: `0xFF` in each lane whose byte is a
+/// needle, and in each non-ASCII lane when the set says so; `0x00` elsewhere.
+///
+/// `#[inline(always)]` so that it inlines into the kernel that calls it once
+/// per chunk, leaving no call in the vector loop.
+#[inline(always)]
+pub(crate) fn eq_any_mask_neon<Nd: Needles + ?Sized>(
+  needles: &Nd,
+  chunk: uint8x16_t,
+) -> uint8x16_t {
+  let mask = match needles.bytes() {
+    [] => eq_any_mask_const(chunk, []),
+    [a] => eq_any_mask_const(chunk, [*a]),
+    [a, b] => eq_any_mask_const(chunk, [*a, *b]),
+    [a, b, c] => eq_any_mask_const(chunk, [*a, *b, *c]),
+    [a, b, c, d] => eq_any_mask_const(chunk, [*a, *b, *c, *d]),
+    [a, b, c, d, e] => eq_any_mask_const(chunk, [*a, *b, *c, *d, *e]),
+    [a, b, c, d, e, f] => eq_any_mask_const(chunk, [*a, *b, *c, *d, *e, *f]),
+    [a, b, c, d, e, f, g] => eq_any_mask_const(chunk, [*a, *b, *c, *d, *e, *f, *g]),
+    [a, b, c, d, e, f, g, h] => eq_any_mask_const(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
+    many => eq_any_mask_dynamic(chunk, many),
+  };
+  if needles.non_ascii() {
+    // SAFETY: this module compiles only where `target_feature = "neon"` holds
+    // for the whole build (`needles/arch.rs`), so every CPU this code runs on
+    // has NEON.
+    unsafe { vorrq_u8(mask, high_bit_mask(chunk)) }
+  } else {
+    mask
+  }
 }

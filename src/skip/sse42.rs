@@ -19,6 +19,7 @@ use core::arch::x86::*;
 use core::arch::x86_64::*;
 
 use crate::Needles;
+use crate::needles::arch::x86::eq_any_mask_sse2;
 
 const CHUNK: usize = 16;
 
@@ -348,8 +349,8 @@ where
   while cur + 2 * CHUNK <= len {
     let c0 = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
     let c1 = _mm_loadu_si128(ptr.add(cur + CHUNK) as *const __m128i);
-    let m0 = movemask(needles.eq_any_mask_sse2(c0));
-    let m1 = movemask(needles.eq_any_mask_sse2(c1));
+    let m0 = movemask(eq_any_mask_sse2(&needles, c0));
+    let m1 = movemask(eq_any_mask_sse2(&needles, c1));
     count += (m0 & 0xFFFF).count_ones() as usize;
     count += (m1 & 0xFFFF).count_ones() as usize;
     cur += 2 * CHUNK;
@@ -357,7 +358,7 @@ where
 
   while cur + CHUNK <= len {
     let chunk = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-    let bits = movemask(needles.eq_any_mask_sse2(chunk));
+    let bits = movemask(eq_any_mask_sse2(&needles, chunk));
     count += (bits & 0xFFFF).count_ones() as usize;
     cur += CHUNK;
   }
@@ -365,7 +366,7 @@ where
   if cur < len {
     let overlap_start = len - CHUNK;
     let chunk = _mm_loadu_si128(ptr.add(overlap_start) as *const __m128i);
-    let bits = movemask(needles.eq_any_mask_sse2(chunk));
+    let bits = movemask(eq_any_mask_sse2(&needles, chunk));
     let already = cur - overlap_start;
     let scan_mask = ((!0u32) << already) & 0xFFFF;
     count += (bits & scan_mask).count_ones() as usize;
@@ -398,8 +399,8 @@ where
   while cur + 2 * CHUNK <= len {
     let c0 = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
     let c1 = _mm_loadu_si128(ptr.add(cur + CHUNK) as *const __m128i);
-    let b0 = movemask(needles.eq_any_mask_sse2(c0)) & 0xFFFF;
-    let b1 = movemask(needles.eq_any_mask_sse2(c1)) & 0xFFFF;
+    let b0 = movemask(eq_any_mask_sse2(&needles, c0)) & 0xFFFF;
+    let b1 = movemask(eq_any_mask_sse2(&needles, c1)) & 0xFFFF;
     if b0 != 0 {
       last = Some(cur + (31 - b0.leading_zeros()) as usize);
     }
@@ -411,7 +412,7 @@ where
 
   while cur + CHUNK <= len {
     let chunk = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-    let bits = movemask(needles.eq_any_mask_sse2(chunk)) & 0xFFFF;
+    let bits = movemask(eq_any_mask_sse2(&needles, chunk)) & 0xFFFF;
     if bits != 0 {
       last = Some(cur + (31 - bits.leading_zeros()) as usize);
     }
@@ -421,7 +422,7 @@ where
   if cur < len {
     let overlap_start = len - CHUNK;
     let chunk = _mm_loadu_si128(ptr.add(overlap_start) as *const __m128i);
-    let bits = movemask(needles.eq_any_mask_sse2(chunk));
+    let bits = movemask(eq_any_mask_sse2(&needles, chunk));
     let already = cur - overlap_start;
     let scan_mask = ((!0u32) << already) & 0xFFFF;
     let hit_bits = bits & scan_mask;
@@ -457,8 +458,8 @@ where
   while cur + 2 * CHUNK <= len {
     let c0 = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
     let c1 = _mm_loadu_si128(ptr.add(cur + CHUNK) as *const __m128i);
-    let m0 = needles.eq_any_mask_sse2(c0);
-    let m1 = needles.eq_any_mask_sse2(c1);
+    let m0 = eq_any_mask_sse2(&needles, c0);
+    let m1 = eq_any_mask_sse2(&needles, c1);
     let combined = movemask(_mm_or_si128(m0, m1));
     if combined != 0 {
       let b0 = movemask(m0);
@@ -473,7 +474,7 @@ where
 
   while cur + CHUNK <= len {
     let chunk = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-    let bits = movemask(needles.eq_any_mask_sse2(chunk));
+    let bits = movemask(eq_any_mask_sse2(&needles, chunk));
     if bits != 0 {
       return Some(cur + bits.trailing_zeros() as usize);
     }
@@ -486,7 +487,7 @@ where
 
   let overlap_start = len - CHUNK;
   let chunk = _mm_loadu_si128(ptr.add(overlap_start) as *const __m128i);
-  let bits = movemask(needles.eq_any_mask_sse2(chunk));
+  let bits = movemask(eq_any_mask_sse2(&needles, chunk));
   let already = cur - overlap_start;
   let scan_mask = (!0u32) << already;
   let hit_bits = bits & scan_mask & 0xFFFF;
@@ -520,8 +521,8 @@ where
   while cur + 2 * CHUNK <= len {
     let c0 = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
     let c1 = _mm_loadu_si128(ptr.add(cur + CHUNK) as *const __m128i);
-    let m0 = needles.eq_any_mask_sse2(c0);
-    let m1 = needles.eq_any_mask_sse2(c1);
+    let m0 = eq_any_mask_sse2(&needles, c0);
+    let m1 = eq_any_mask_sse2(&needles, c1);
     let combined = movemask(_mm_and_si128(m0, m1));
     if combined != 0xFFFF {
       let b0 = movemask(m0);
@@ -536,7 +537,7 @@ where
 
   while cur + CHUNK <= len {
     let chunk = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-    let bits = movemask(needles.eq_any_mask_sse2(chunk));
+    let bits = movemask(eq_any_mask_sse2(&needles, chunk));
     if bits != 0xFFFF {
       return cur + ((!bits) & 0xFFFF).trailing_zeros() as usize;
     }
@@ -549,7 +550,7 @@ where
 
   let overlap_start = len - CHUNK;
   let chunk = _mm_loadu_si128(ptr.add(overlap_start) as *const __m128i);
-  let bits = movemask(needles.eq_any_mask_sse2(chunk));
+  let bits = movemask(eq_any_mask_sse2(&needles, chunk));
   let already = cur - overlap_start;
   let scan_mask = (!0u32) << already;
   let non_match = (!bits) & scan_mask & 0xFFFF;

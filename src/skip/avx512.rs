@@ -13,6 +13,7 @@
 use core::arch::x86_64::*;
 
 use crate::Needles;
+use crate::needles::arch::x86::eq_any_mask_avx512;
 
 const CHUNK: usize = 64;
 
@@ -277,8 +278,8 @@ where
   while cur + 2 * CHUNK <= len {
     let c0 = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
     let c1 = _mm512_loadu_si512(ptr.add(cur + CHUNK).cast::<__m512i>());
-    let m0 = needles.eq_any_mask_avx512(c0);
-    let m1 = needles.eq_any_mask_avx512(c1);
+    let m0 = eq_any_mask_avx512(&needles, c0);
+    let m1 = eq_any_mask_avx512(&needles, c1);
     count += m0.count_ones() as usize;
     count += m1.count_ones() as usize;
     cur += 2 * CHUNK;
@@ -286,7 +287,7 @@ where
 
   while cur + CHUNK <= len {
     let chunk = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-    let bits = needles.eq_any_mask_avx512(chunk);
+    let bits = eq_any_mask_avx512(&needles, chunk);
     count += bits.count_ones() as usize;
     cur += CHUNK;
   }
@@ -294,7 +295,7 @@ where
   if cur < len {
     let overlap_start = len - CHUNK;
     let chunk = _mm512_loadu_si512(ptr.add(overlap_start).cast::<__m512i>());
-    let bits = needles.eq_any_mask_avx512(chunk);
+    let bits = eq_any_mask_avx512(&needles, chunk);
     let already = cur - overlap_start;
     let scan_mask = (!0u64) << already;
     count += (bits & scan_mask).count_ones() as usize;
@@ -327,8 +328,8 @@ where
   while cur + 2 * CHUNK <= len {
     let c0 = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
     let c1 = _mm512_loadu_si512(ptr.add(cur + CHUNK).cast::<__m512i>());
-    let b0 = needles.eq_any_mask_avx512(c0);
-    let b1 = needles.eq_any_mask_avx512(c1);
+    let b0 = eq_any_mask_avx512(&needles, c0);
+    let b1 = eq_any_mask_avx512(&needles, c1);
     if b0 != 0 {
       last = Some(cur + (63 - b0.leading_zeros()) as usize);
     }
@@ -340,7 +341,7 @@ where
 
   while cur + CHUNK <= len {
     let chunk = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-    let bits = needles.eq_any_mask_avx512(chunk);
+    let bits = eq_any_mask_avx512(&needles, chunk);
     if bits != 0 {
       last = Some(cur + (63 - bits.leading_zeros()) as usize);
     }
@@ -350,7 +351,7 @@ where
   if cur < len {
     let overlap_start = len - CHUNK;
     let chunk = _mm512_loadu_si512(ptr.add(overlap_start).cast::<__m512i>());
-    let bits = needles.eq_any_mask_avx512(chunk);
+    let bits = eq_any_mask_avx512(&needles, chunk);
     let already = cur - overlap_start;
     let scan_mask = (!0u64) << already;
     let hit_bits = bits & scan_mask;
@@ -386,8 +387,8 @@ where
   while cur + 2 * CHUNK <= len {
     let c0 = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
     let c1 = _mm512_loadu_si512(ptr.add(cur + CHUNK).cast::<__m512i>());
-    let m0 = needles.eq_any_mask_avx512(c0);
-    let m1 = needles.eq_any_mask_avx512(c1);
+    let m0 = eq_any_mask_avx512(&needles, c0);
+    let m1 = eq_any_mask_avx512(&needles, c1);
     let combined = m0 | m1;
     if combined != 0 {
       if m0 != 0 {
@@ -400,7 +401,7 @@ where
 
   while cur + CHUNK <= len {
     let chunk = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-    let bits = needles.eq_any_mask_avx512(chunk);
+    let bits = eq_any_mask_avx512(&needles, chunk);
     if bits != 0 {
       return Some(cur + bits.trailing_zeros() as usize);
     }
@@ -413,7 +414,7 @@ where
 
   let overlap_start = len - CHUNK;
   let chunk = _mm512_loadu_si512(ptr.add(overlap_start).cast::<__m512i>());
-  let bits = needles.eq_any_mask_avx512(chunk);
+  let bits = eq_any_mask_avx512(&needles, chunk);
   let already = cur - overlap_start;
   let scan_mask = (!0u64) << already;
   let hit_bits = bits & scan_mask;
@@ -447,8 +448,8 @@ where
   while cur + 2 * CHUNK <= len {
     let c0 = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
     let c1 = _mm512_loadu_si512(ptr.add(cur + CHUNK).cast::<__m512i>());
-    let m0 = needles.eq_any_mask_avx512(c0);
-    let m1 = needles.eq_any_mask_avx512(c1);
+    let m0 = eq_any_mask_avx512(&needles, c0);
+    let m1 = eq_any_mask_avx512(&needles, c1);
     let combined = m0 & m1;
     if combined != !0u64 {
       if m0 != !0u64 {
@@ -461,7 +462,7 @@ where
 
   while cur + CHUNK <= len {
     let chunk = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-    let bits = needles.eq_any_mask_avx512(chunk);
+    let bits = eq_any_mask_avx512(&needles, chunk);
     if bits != !0u64 {
       return cur + (!bits).trailing_zeros() as usize;
     }
@@ -474,7 +475,7 @@ where
 
   let overlap_start = len - CHUNK;
   let chunk = _mm512_loadu_si512(ptr.add(overlap_start).cast::<__m512i>());
-  let bits = needles.eq_any_mask_avx512(chunk);
+  let bits = eq_any_mask_avx512(&needles, chunk);
   let already = cur - overlap_start;
   let scan_mask = (!0u64) << already;
   let non_match = (!bits) & scan_mask;

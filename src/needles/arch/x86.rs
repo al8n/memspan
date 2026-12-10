@@ -5,6 +5,8 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
+use crate::Needles;
+
 // ── SSE2 / SSE4.2  (128-bit, __m128i) ───────────────────────────────────────
 
 /// Returns an `__m128i` where each byte lane is `0xFF` if the corresponding
@@ -227,4 +229,112 @@ pub(in crate::needles) unsafe fn eq_any_mask_const_avx512<const N: usize>(
 #[target_feature(enable = "avx512bw")]
 pub(in crate::needles) unsafe fn high_bit_mask_avx512(chunk: __m512i) -> u64 {
   _mm512_movepi8_mask(chunk)
+}
+
+// ── The mask of a needle set, per tier ──────────────────────────────────────
+//
+// The kernels in `crate::skip` read a needle set's mask through these, once
+// per chunk. Each is `#[inline(always)]` with no `#[target_feature]` of its
+// own, so it inlines into the kernel that calls it, and the tier's helpers
+// above then inline into that kernel as well, leaving no call in the vector
+// loop. A `#[target_feature]` function cannot be `#[inline(always)]`, and left
+// to the inliner, the slice form, with its ten arms, would stay a call.
+
+/// The SSE2 mask of `needles` over `chunk`: `0xFF` in each lane whose byte is a
+/// needle, and in each non-ASCII lane when the set says so; `0x00` elsewhere.
+#[inline(always)]
+pub(crate) fn eq_any_mask_sse2<Nd: Needles + ?Sized>(needles: &Nd, chunk: __m128i) -> __m128i {
+  // SAFETY: this module compiles only where `target_feature = "sse2"` holds for
+  // the whole build (`needles/arch.rs`), so every CPU this code runs on has
+  // SSE2, and SSE2 is all the helpers called here need.
+  unsafe {
+    let mask = match needles.bytes() {
+      [] => _mm_setzero_si128(),
+      [a] => eq_any_mask_const_sse2(chunk, [*a]),
+      [a, b] => eq_any_mask_const_sse2(chunk, [*a, *b]),
+      [a, b, c] => eq_any_mask_const_sse2(chunk, [*a, *b, *c]),
+      [a, b, c, d] => eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d]),
+      [a, b, c, d, e] => eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e]),
+      [a, b, c, d, e, f] => eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f]),
+      [a, b, c, d, e, f, g] => eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f, *g]),
+      [a, b, c, d, e, f, g, h] => eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
+      many => eq_any_mask_dynamic_sse2(chunk, many),
+    };
+    if needles.non_ascii() {
+      _mm_or_si128(mask, high_bit_mask_sse2(chunk))
+    } else {
+      mask
+    }
+  }
+}
+
+/// The AVX2 mask of `needles` over `chunk`, as [`eq_any_mask_sse2`] is for
+/// SSE2.
+///
+/// # Safety
+///
+/// The CPU must have AVX2: call this only from code compiled with
+/// `#[target_feature(enable = "avx2")]`, or a tier above it, that was entered
+/// after AVX2 was detected.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn eq_any_mask_avx2<Nd: Needles + ?Sized>(
+  needles: &Nd,
+  chunk: __m256i,
+) -> __m256i {
+  // SAFETY: the caller guarantees AVX2, by this function's contract, and AVX2
+  // is all the helpers called here need.
+  unsafe {
+    let mask = match needles.bytes() {
+      [] => _mm256_setzero_si256(),
+      [a] => eq_any_mask_const_avx2(chunk, [*a]),
+      [a, b] => eq_any_mask_const_avx2(chunk, [*a, *b]),
+      [a, b, c] => eq_any_mask_const_avx2(chunk, [*a, *b, *c]),
+      [a, b, c, d] => eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d]),
+      [a, b, c, d, e] => eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e]),
+      [a, b, c, d, e, f] => eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e, *f]),
+      [a, b, c, d, e, f, g] => eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e, *f, *g]),
+      [a, b, c, d, e, f, g, h] => eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
+      many => eq_any_mask_dynamic_avx2(chunk, many),
+    };
+    if needles.non_ascii() {
+      _mm256_or_si256(mask, high_bit_mask_avx2(chunk))
+    } else {
+      mask
+    }
+  }
+}
+
+/// The AVX-512BW mask of `needles` over `chunk`, as a bitmask: bit `i` is set
+/// when byte lane `i` is a needle, or is non-ASCII and the set says so.
+///
+/// # Safety
+///
+/// The CPU must have AVX-512BW: call this only from code compiled with
+/// `#[target_feature(enable = "avx512bw")]` that was entered after AVX-512BW
+/// was detected.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) unsafe fn eq_any_mask_avx512<Nd: Needles + ?Sized>(needles: &Nd, chunk: __m512i) -> u64 {
+  // SAFETY: the caller guarantees AVX-512BW, by this function's contract, and
+  // AVX-512BW is all the helpers called here need.
+  unsafe {
+    let mask = match needles.bytes() {
+      [] => 0,
+      [a] => eq_any_mask_const_avx512(chunk, [*a]),
+      [a, b] => eq_any_mask_const_avx512(chunk, [*a, *b]),
+      [a, b, c] => eq_any_mask_const_avx512(chunk, [*a, *b, *c]),
+      [a, b, c, d] => eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d]),
+      [a, b, c, d, e] => eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e]),
+      [a, b, c, d, e, f] => eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e, *f]),
+      [a, b, c, d, e, f, g] => eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e, *f, *g]),
+      [a, b, c, d, e, f, g, h] => eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
+      many => eq_any_mask_dynamic_avx512(chunk, many),
+    };
+    if needles.non_ascii() {
+      mask | high_bit_mask_avx512(chunk)
+    } else {
+      mask
+    }
+  }
 }
