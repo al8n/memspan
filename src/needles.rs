@@ -7,9 +7,32 @@ mod sealed {
   /// `Seal`, so it cannot pass one: the methods stay implementation detail, not
   /// part of the public API.
   #[derive(Clone, Copy)]
+  #[cfg_attr(
+    not(any(
+      all(target_arch = "aarch64", target_feature = "neon"),
+      all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+      ),
+      all(target_arch = "wasm32", target_feature = "simd128"),
+    )),
+    allow(
+      dead_code,
+      reason = "no SIMD tier builds here, so nothing reads a needle set's bytes"
+    )
+  )]
   pub struct Seal(());
 
-  /// The one [`Seal`], for the crate's own calls.
+  /// The one [`Seal`], for the crate's own calls: the per-tier mask modules in
+  /// [`super::arch`], so it is gated on the union of their gates.
+  #[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+      any(target_arch = "x86", target_arch = "x86_64"),
+      target_feature = "sse2"
+    ),
+    all(target_arch = "wasm32", target_feature = "simd128"),
+  ))]
   pub(crate) const SEAL: Seal = Seal(());
 
   /// Seals [`Needles`](super::Needles), and carries what the per-tier mask
@@ -76,6 +99,14 @@ mod sealed {
   }
 }
 
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
 pub(crate) use sealed::SEAL;
 
 /// Whether `byte` is one of `needles`.
