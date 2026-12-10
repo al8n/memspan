@@ -1,24 +1,30 @@
 use crate::{Needles, needles::OrNonAscii};
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use crate::utils::neon_available;
 
-#[cfg(target_arch = "aarch64")]
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon;
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
 use crate::utils::sse42_available;
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
 pub(crate) mod sse42;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use crate::utils::{avx2_available, avx512bw_available};
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(crate) mod avx2;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(crate) mod avx512;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -224,9 +230,9 @@ pub(crate) fn prefix_len_ascii_control(input: &[u8]) -> usize {
 /// covers that by observing the flags of a real build; see its header for the
 /// residual.
 #[cfg(any(
-  target_arch = "aarch64",
-  target_arch = "x86",
-  target_arch = "x86_64",
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(target_arch = "x86", target_feature = "sse2"),
+  all(target_arch = "x86_64", target_feature = "sse2"),
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 pub(crate) const CLASS_PROBE_OVERRIDE: usize = cfg_select! {
@@ -262,9 +268,9 @@ pub(crate) const CLASS_PROBE_OVERRIDE: usize = cfg_select! {
 /// in step with them; `#[allow(dead_code)]` would silence the symptom and throw
 /// away which targets it was protecting.
 #[cfg(any(
-  target_arch = "aarch64",
-  target_arch = "x86",
-  target_arch = "x86_64",
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(target_arch = "x86", target_feature = "sse2"),
+  all(target_arch = "x86_64", target_feature = "sse2"),
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[inline(always)]
@@ -308,7 +314,10 @@ pub(crate) const fn class_probe(default: usize, chunk: usize) -> usize {
 
 // ── x86/x86_64 dispatch helpers ──────────────────────────────────────────────
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
 #[inline(always)]
 fn dispatch_skip_until_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   #[cfg(target_arch = "x86_64")]
@@ -338,7 +347,10 @@ fn dispatch_skip_until_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usi
   needles.tail_find(input)
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
 #[inline(always)]
 fn dispatch_skip_while_x86<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   #[cfg(target_arch = "x86_64")]
@@ -385,7 +397,10 @@ fn find_last_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   last
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
 #[inline(always)]
 fn dispatch_count_matches_x86<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   #[cfg(target_arch = "x86_64")]
@@ -411,7 +426,10 @@ fn dispatch_count_matches_x86<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   count_matches_scalar(input, needles)
 }
 
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
 #[inline(always)]
 fn dispatch_find_last_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   #[cfg(target_arch = "x86_64")]
@@ -438,7 +456,10 @@ fn dispatch_find_last_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
 }
 
 /// Selects the right SIMD tier for a specialized ASCII-class function on x86/x86_64.
-#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
 macro_rules! x86_class_dispatch {
   ($input:expr, $scalar:ident, $sse42_fn:path, $avx2_fn:path, $avx512_fn:path) => {{
     #[cfg(target_arch = "x86_64")]
@@ -492,7 +513,7 @@ where
   }
 
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if needles.needle_count() == 0 { return None; }
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
@@ -508,7 +529,7 @@ where
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       needles.tail_find(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       if needles.needle_count() == 0 { return None; }
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
@@ -609,7 +630,7 @@ where
   Nd: Needles,
 {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       let count = needles.needle_count();
       if count <= 1 || input.len() < 32 {
         #[cfg(memspan_tier_probe)]
@@ -625,7 +646,7 @@ where
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       needles.prefix_len(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       let count = needles.needle_count();
       if count <= 1 || input.len() < 16 {
         #[cfg(memspan_tier_probe)]
@@ -663,7 +684,7 @@ where
 #[inline(always)]
 pub fn skip_binary(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -678,7 +699,7 @@ pub fn skip_binary(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_binary(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_binary, sse42::skip_binary, avx2::skip_binary, avx512::skip_binary)
     }
     target_arch = "wasm32" => {
@@ -709,7 +730,7 @@ pub fn skip_binary(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_digits(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -724,7 +745,7 @@ pub fn skip_digits(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_digits(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_digits, sse42::skip_digits, avx2::skip_digits, avx512::skip_digits)
     }
     target_arch = "wasm32" => {
@@ -755,7 +776,7 @@ pub fn skip_digits(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_hex_digits(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -770,7 +791,7 @@ pub fn skip_hex_digits(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_hex_digits(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_hex_digits, sse42::skip_hex_digits, avx2::skip_hex_digits, avx512::skip_hex_digits)
     }
     target_arch = "wasm32" => {
@@ -801,7 +822,7 @@ pub fn skip_hex_digits(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_octal_digits(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -816,7 +837,7 @@ pub fn skip_octal_digits(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_octal_digits(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_octal_digits, sse42::skip_octal_digits, avx2::skip_octal_digits, avx512::skip_octal_digits)
     }
     target_arch = "wasm32" => {
@@ -847,7 +868,7 @@ pub fn skip_octal_digits(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_whitespace(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -862,7 +883,7 @@ pub fn skip_whitespace(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_whitespace(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_whitespace, sse42::skip_whitespace, avx2::skip_whitespace, avx512::skip_whitespace)
     }
     target_arch = "wasm32" => {
@@ -893,7 +914,7 @@ pub fn skip_whitespace(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_alpha(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -908,7 +929,7 @@ pub fn skip_alpha(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_alpha(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_alpha, sse42::skip_alpha, avx2::skip_alpha, avx512::skip_alpha)
     }
     target_arch = "wasm32" => {
@@ -939,7 +960,7 @@ pub fn skip_alpha(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_alphanumeric(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -954,7 +975,7 @@ pub fn skip_alphanumeric(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_alphanumeric(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_alphanumeric, sse42::skip_alphanumeric, avx2::skip_alphanumeric, avx512::skip_alphanumeric)
     }
     target_arch = "wasm32" => {
@@ -985,7 +1006,7 @@ pub fn skip_alphanumeric(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_ident_start(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1000,7 +1021,7 @@ pub fn skip_ident_start(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ident_start(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_ident_start, sse42::skip_ident_start, avx2::skip_ident_start, avx512::skip_ident_start)
     }
     target_arch = "wasm32" => {
@@ -1031,7 +1052,7 @@ pub fn skip_ident_start(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_ident(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1046,7 +1067,7 @@ pub fn skip_ident(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ident(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_ident, sse42::skip_ident, avx2::skip_ident, avx512::skip_ident)
     }
     target_arch = "wasm32" => {
@@ -1077,7 +1098,7 @@ pub fn skip_ident(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_lower(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1092,7 +1113,7 @@ pub fn skip_lower(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_lower(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_lower, sse42::skip_lower, avx2::skip_lower, avx512::skip_lower)
     }
     target_arch = "wasm32" => {
@@ -1123,7 +1144,7 @@ pub fn skip_lower(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_upper(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1138,7 +1159,7 @@ pub fn skip_upper(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_upper(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_upper, sse42::skip_upper, avx2::skip_upper, avx512::skip_upper)
     }
     target_arch = "wasm32" => {
@@ -1169,7 +1190,7 @@ pub fn skip_upper(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_ascii(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1184,7 +1205,7 @@ pub fn skip_ascii(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ascii(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_ascii, sse42::skip_ascii, avx2::skip_ascii, avx512::skip_ascii)
     }
     target_arch = "wasm32" => {
@@ -1215,7 +1236,7 @@ pub fn skip_ascii(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_non_ascii(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1230,7 +1251,7 @@ pub fn skip_non_ascii(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_non_ascii(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_non_ascii, sse42::skip_non_ascii, avx2::skip_non_ascii, avx512::skip_non_ascii)
     }
     target_arch = "wasm32" => {
@@ -1262,7 +1283,7 @@ pub fn skip_non_ascii(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_ascii_graphic(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1277,7 +1298,7 @@ pub fn skip_ascii_graphic(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ascii_graphic(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_ascii_graphic, sse42::skip_ascii_graphic, avx2::skip_ascii_graphic, avx512::skip_ascii_graphic)
     }
     target_arch = "wasm32" => {
@@ -1309,7 +1330,7 @@ pub fn skip_ascii_graphic(input: &[u8]) -> usize {
 #[inline(always)]
 pub fn skip_ascii_control(input: &[u8]) -> usize {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1324,7 +1345,7 @@ pub fn skip_ascii_control(input: &[u8]) -> usize {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ascii_control(input)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       x86_class_dispatch!(input, prefix_len_ascii_control, sse42::skip_ascii_control, avx2::skip_ascii_control, avx512::skip_ascii_control)
     }
     target_arch = "wasm32" => {
@@ -1363,7 +1384,7 @@ where
   Nd: Needles,
 {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if neon_available() {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
@@ -1373,7 +1394,7 @@ where
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       count_matches_scalar(input, needles)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       dispatch_count_matches_x86(input, needles)
     }
     target_arch = "wasm32" => {
@@ -1407,7 +1428,7 @@ where
   Nd: Needles,
 {
   cfg_select! {
-    target_arch = "aarch64" => {
+    all(target_arch = "aarch64", target_feature = "neon") => {
       if needles.needle_count() == 0 { return None; }
       if neon_available() {
         #[cfg(memspan_tier_probe)]
@@ -1418,7 +1439,7 @@ where
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       find_last_scalar(input, needles)
     }
-    any(target_arch = "x86", target_arch = "x86_64") => {
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       if needles.needle_count() == 0 { return None; }
       dispatch_find_last_x86(input, needles)
     }

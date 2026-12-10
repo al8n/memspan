@@ -37,7 +37,7 @@ pub mod __macro {
   /// and the built-in `skip_*` fns.
   pub const SCALAR_THRESHOLD: usize = 32;
 
-  #[cfg(target_arch = "aarch64")]
+  #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
   pub use crate::skip::neon::{nibble_mask, range_mask};
 
   #[cfg(target_arch = "aarch64")]
@@ -306,7 +306,7 @@ macro_rules! skip_class {
         return prefix_len_scalar(input);
       }
 
-      #[cfg(target_arch = "aarch64")]
+      #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
       {
         if $crate::__macro::neon_available() {
           $crate::__tier_probe_hit!(Neon);
@@ -314,7 +314,7 @@ macro_rules! skip_class {
         }
       }
 
-      #[cfg(target_arch = "x86_64")]
+      #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
       {
         if $crate::__macro::avx2_available() {
           $crate::__tier_probe_hit!(Avx2);
@@ -322,7 +322,7 @@ macro_rules! skip_class {
         }
       }
 
-      #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+      #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
       {
         if $crate::__macro::sse42_available() {
           $crate::__tier_probe_hit!(Sse42);
@@ -341,7 +341,7 @@ macro_rules! skip_class {
       $crate::__tier_probe_hit!(Scalar);
       return prefix_len_scalar(input);
 
-      #[cfg(target_arch = "aarch64")]
+      #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
       #[inline(always)]
       fn neon_path(input: &[u8]) -> usize {
         use $crate::__macro::{
@@ -408,7 +408,7 @@ macro_rules! skip_class {
         }
       }
 
-      #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+      #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
       #[target_feature(enable = "sse4.1")]
       unsafe fn sse_path(input: &[u8]) -> usize {
         use $crate::__macro::{
@@ -490,7 +490,7 @@ macro_rules! skip_class {
         }
       }
 
-      #[cfg(target_arch = "x86_64")]
+      #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
       #[target_feature(enable = "avx2")]
       unsafe fn avx2_path(input: &[u8]) -> usize {
         use $crate::__macro::{
