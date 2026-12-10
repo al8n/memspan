@@ -1,6 +1,6 @@
 use core::arch::wasm32::*;
 
-use crate::Needles;
+use crate::{Needles, needles::SEAL};
 
 /// Returns a `v128` where each byte lane is `0xFF` if the byte in `chunk`
 /// matches any needle, or `0x00` otherwise.
@@ -68,7 +68,7 @@ pub(in crate::needles) fn high_bit_mask(chunk: v128) -> v128 {
 /// per chunk, leaving no call in the vector loop.
 #[inline(always)]
 pub(crate) fn eq_any_mask_simd128<Nd: Needles + ?Sized>(needles: &Nd, chunk: v128) -> v128 {
-  let mask = match needles.bytes() {
+  let mask = match needles.bytes(SEAL) {
     [] => eq_any_mask_const_simd128(chunk, []),
     [a] => eq_any_mask_const_simd128(chunk, [*a]),
     [a, b] => eq_any_mask_const_simd128(chunk, [*a, *b]),
@@ -80,7 +80,7 @@ pub(crate) fn eq_any_mask_simd128<Nd: Needles + ?Sized>(needles: &Nd, chunk: v12
     [a, b, c, d, e, f, g, h] => eq_any_mask_const_simd128(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
     many => eq_any_mask_dynamic_simd128(chunk, many),
   };
-  if needles.non_ascii() {
+  if needles.non_ascii(SEAL) {
     v128_or(mask, high_bit_mask(chunk))
   } else {
     mask

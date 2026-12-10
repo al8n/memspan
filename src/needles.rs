@@ -2,24 +2,26 @@
 pub mod arch;
 
 mod sealed {
+  /// Makes [`Sealed`]'s methods uncallable outside the crate. A caller there
+  /// can reach them through a `T: Needles` bound, but cannot name or build a
+  /// `Seal`, so it cannot pass one: the methods stay implementation detail, not
+  /// part of the public API.
+  #[derive(Clone, Copy)]
+  pub struct Seal(());
+
+  /// The one [`Seal`], for the crate's own calls.
+  pub(crate) const SEAL: Seal = Seal(());
+
   /// Seals [`Needles`](super::Needles), and carries what the per-tier mask
   /// functions in [`super::arch`] read from a needle set.
   ///
-  /// Both methods are safe and hand out plain data. A caller outside the crate
-  /// can reach them through a `T: Needles` bound, and can do nothing with them
-  /// that the needle set did not already allow. The masks themselves are crate
-  /// functions, because computing one runs a tier's instructions: on x86 the
-  /// AVX2 and AVX-512 forms are `unsafe fn`s whose callers must already run
-  /// with that tier.
+  /// Both methods are required, so a forwarding impl cannot forget one.
   pub trait Sealed {
     /// The needle bytes, in the order the set holds them.
-    fn bytes(&self) -> &[u8];
+    fn bytes(&self, seal: Seal) -> &[u8];
 
     /// Whether every non-ASCII byte (`0x80..=0xFF`) matches too.
-    #[inline(always)]
-    fn non_ascii(&self) -> bool {
-      false
-    }
+    fn non_ascii(&self, seal: Seal) -> bool;
   }
 
   impl<T> Sealed for &T
@@ -27,50 +29,83 @@ mod sealed {
     T: Sealed + ?Sized,
   {
     #[inline(always)]
-    fn bytes(&self) -> &[u8] {
-      (**self).bytes()
+    fn bytes(&self, seal: Seal) -> &[u8] {
+      (**self).bytes(seal)
     }
 
     #[inline(always)]
-    fn non_ascii(&self) -> bool {
-      (**self).non_ascii()
+    fn non_ascii(&self, seal: Seal) -> bool {
+      (**self).non_ascii(seal)
     }
   }
 
   impl Sealed for u8 {
     #[inline(always)]
-    fn bytes(&self) -> &[u8] {
+    fn bytes(&self, _: Seal) -> &[u8] {
       core::slice::from_ref(self)
+    }
+
+    #[inline(always)]
+    fn non_ascii(&self, _: Seal) -> bool {
+      false
     }
   }
 
   impl Sealed for [u8] {
     #[inline(always)]
-    fn bytes(&self) -> &[u8] {
+    fn bytes(&self, _: Seal) -> &[u8] {
       self
+    }
+
+    #[inline(always)]
+    fn non_ascii(&self, _: Seal) -> bool {
+      false
     }
   }
 
   impl<const N: usize> Sealed for [u8; N] {
     #[inline(always)]
-    fn bytes(&self) -> &[u8] {
+    fn bytes(&self, _: Seal) -> &[u8] {
       self
+    }
+
+    #[inline(always)]
+    fn non_ascii(&self, _: Seal) -> bool {
+      false
     }
   }
 }
 
+pub(crate) use sealed::SEAL;
+
 /// Whether `byte` is one of `needles`.
 ///
-/// A plain loop rather than `<[u8]>::contains`, which reaches core's
-/// `memchr_aligned`: that function is not `#[inline]`, so a caller's
-/// link-time panic-freedom proof could not see through it.
+/// Eight needles at a time, as one `u64`: a needle equal to `byte` is a zero
+/// byte of `word ^ splat`, and the has-zero-byte test below is exact for
+/// whether one exists. A byte-at-a-time scan made sets of 52 to 63 needles up
+/// to five times slower than core's `memchr`.
+///
+/// Not `<[u8]>::contains` itself: it reaches core's `memchr_aligned`, which is
+/// not `#[inline]`, so a caller's link-time panic-freedom proof could not see
+/// through it. This is inline and panic-free.
 #[inline(always)]
 #[allow(
   clippy::manual_contains,
   reason = "`<[u8]>::contains` reaches core's non-`#[inline]` `memchr_aligned`"
 )]
 fn holds(needles: &[u8], byte: u8) -> bool {
-  needles.iter().any(|&needle| needle == byte)
+  const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+  const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
+  let splat = ONES.wrapping_mul(u64::from(byte));
+  let (words, rest) = needles.as_chunks::<8>();
+  for word in words {
+    // A zero byte of `x` is a needle equal to `byte`.
+    let x = u64::from_ne_bytes(*word) ^ splat;
+    if x.wrapping_sub(ONES) & !x & HIGHS != 0 {
+      return true;
+    }
+  }
+  rest.iter().any(|&needle| needle == byte)
 }
 
 macro_rules! tail_find_fixed {
@@ -304,12 +339,12 @@ pub(crate) struct OrNonAscii<Nd>(pub(crate) Nd);
 
 impl<Nd: Needles> sealed::Sealed for OrNonAscii<Nd> {
   #[inline(always)]
-  fn bytes(&self) -> &[u8] {
-    self.0.bytes()
+  fn bytes(&self, seal: sealed::Seal) -> &[u8] {
+    self.0.bytes(seal)
   }
 
   #[inline(always)]
-  fn non_ascii(&self) -> bool {
+  fn non_ascii(&self, _: sealed::Seal) -> bool {
     true
   }
 }

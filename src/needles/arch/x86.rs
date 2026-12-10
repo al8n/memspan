@@ -3,7 +3,7 @@ use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
 
-use crate::Needles;
+use crate::{Needles, needles::SEAL};
 
 // ── SSE2 / SSE4.2  (128-bit, __m128i) ───────────────────────────────────────
 
@@ -240,7 +240,7 @@ pub(crate) fn eq_any_mask_sse2<Nd: Needles + ?Sized>(needles: &Nd, chunk: __m128
   // the whole build (`needles/arch.rs`), so every CPU this code runs on has
   // SSE2, and SSE2 is all the helpers called here need.
   unsafe {
-    let mask = match needles.bytes() {
+    let mask = match needles.bytes(SEAL) {
       [] => _mm_setzero_si128(),
       [a] => eq_any_mask_const_sse2(chunk, [*a]),
       [a, b] => eq_any_mask_const_sse2(chunk, [*a, *b]),
@@ -252,7 +252,7 @@ pub(crate) fn eq_any_mask_sse2<Nd: Needles + ?Sized>(needles: &Nd, chunk: __m128
       [a, b, c, d, e, f, g, h] => eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
       many => eq_any_mask_dynamic_sse2(chunk, many),
     };
-    if needles.non_ascii() {
+    if needles.non_ascii(SEAL) {
       _mm_or_si128(mask, high_bit_mask_sse2(chunk))
     } else {
       mask
@@ -260,43 +260,50 @@ pub(crate) fn eq_any_mask_sse2<Nd: Needles + ?Sized>(needles: &Nd, chunk: __m128
   }
 }
 
-/// Proof that the CPU has AVX2, for [`eq_any_mask_avx2`].
-///
-/// [`Avx2::new`] is the only constructor, and it is a `#[target_feature(enable
-/// = "avx2")]` function: the compiler lets code call it without `unsafe` only
-/// from functions compiled with AVX2. So a value exists only where AVX2 is
-/// present. It is zero-sized and free to pass.
 #[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy)]
-pub(crate) struct Avx2 {
-  _proof: (),
-}
+pub(crate) use token::{Avx2, Avx512};
 
+/// The proof tokens, in a module of their own: outside it nothing can build one
+/// except through its `new`.
 #[cfg(target_arch = "x86_64")]
-impl Avx2 {
-  /// The proof, made inside code that already runs with AVX2.
-  #[inline]
-  #[target_feature(enable = "avx2")]
-  pub(crate) fn new() -> Self {
-    Self { _proof: () }
+mod token {
+  /// Proof that the CPU has AVX2, for `eq_any_mask_avx2`.
+  ///
+  /// [`Avx2::new`] is the only constructor, and it is a `#[target_feature(enable
+  /// = "avx2")]` function: the compiler lets code call it without `unsafe` only
+  /// from functions compiled with AVX2. So a value exists only where AVX2 is
+  /// present. It is zero-sized and free to pass.
+  ///
+  /// A token proves exactly its constructor's features: a kernel that needs
+  /// more needs a token of its own.
+  #[derive(Clone, Copy)]
+  pub(crate) struct Avx2 {
+    _proof: (),
   }
-}
 
-/// Proof that the CPU has AVX-512BW, for [`eq_any_mask_avx512`], as [`Avx2`] is
-/// for AVX2.
-#[cfg(target_arch = "x86_64")]
-#[derive(Clone, Copy)]
-pub(crate) struct Avx512 {
-  _proof: (),
-}
+  impl Avx2 {
+    /// The proof, made inside code that already runs with AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn new() -> Self {
+      Self { _proof: () }
+    }
+  }
 
-#[cfg(target_arch = "x86_64")]
-impl Avx512 {
-  /// The proof, made inside code that already runs with AVX-512BW.
-  #[inline]
-  #[target_feature(enable = "avx512bw")]
-  pub(crate) fn new() -> Self {
-    Self { _proof: () }
+  /// Proof that the CPU has AVX-512BW, for `eq_any_mask_avx512`, as [`Avx2`]
+  /// is for AVX2.
+  #[derive(Clone, Copy)]
+  pub(crate) struct Avx512 {
+    _proof: (),
+  }
+
+  impl Avx512 {
+    /// The proof, made inside code that already runs with AVX-512BW.
+    #[inline]
+    #[target_feature(enable = "avx512bw")]
+    pub(crate) fn new() -> Self {
+      Self { _proof: () }
+    }
   }
 }
 
@@ -313,7 +320,7 @@ pub(crate) fn eq_any_mask_avx2<Nd: Needles + ?Sized>(
   // SAFETY: an `Avx2` exists only where the CPU has AVX2 (see `Avx2::new`),
   // and AVX2 is all the helpers called here need.
   unsafe {
-    let mask = match needles.bytes() {
+    let mask = match needles.bytes(SEAL) {
       [] => _mm256_setzero_si256(),
       [a] => eq_any_mask_const_avx2(chunk, [*a]),
       [a, b] => eq_any_mask_const_avx2(chunk, [*a, *b]),
@@ -325,7 +332,7 @@ pub(crate) fn eq_any_mask_avx2<Nd: Needles + ?Sized>(
       [a, b, c, d, e, f, g, h] => eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
       many => eq_any_mask_dynamic_avx2(chunk, many),
     };
-    if needles.non_ascii() {
+    if needles.non_ascii(SEAL) {
       _mm256_or_si256(mask, high_bit_mask_avx2(chunk))
     } else {
       mask
@@ -347,7 +354,7 @@ pub(crate) fn eq_any_mask_avx512<Nd: Needles + ?Sized>(
   // SAFETY: an `Avx512` exists only where the CPU has AVX-512BW (see
   // `Avx512::new`), and AVX-512BW is all the helpers called here need.
   unsafe {
-    let mask = match needles.bytes() {
+    let mask = match needles.bytes(SEAL) {
       [] => 0,
       [a] => eq_any_mask_const_avx512(chunk, [*a]),
       [a, b] => eq_any_mask_const_avx512(chunk, [*a, *b]),
@@ -359,7 +366,7 @@ pub(crate) fn eq_any_mask_avx512<Nd: Needles + ?Sized>(
       [a, b, c, d, e, f, g, h] => eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
       many => eq_any_mask_dynamic_avx512(chunk, many),
     };
-    if needles.non_ascii() {
+    if needles.non_ascii(SEAL) {
       mask | high_bit_mask_avx512(chunk)
     } else {
       mask
