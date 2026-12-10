@@ -65,6 +65,10 @@ mod sealed {
 /// `memchr_aligned`: that function is not `#[inline]`, so a caller's
 /// link-time panic-freedom proof could not see through it.
 #[inline(always)]
+#[allow(
+  clippy::manual_contains,
+  reason = "`<[u8]>::contains` reaches core's non-`#[inline]` `memchr_aligned`"
+)]
 fn holds(needles: &[u8], byte: u8) -> bool {
   needles.iter().any(|&needle| needle == byte)
 }
