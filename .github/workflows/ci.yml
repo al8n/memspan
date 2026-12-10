@@ -279,6 +279,88 @@ jobs:
             --rounds "$ROUNDS" \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # `tests/tier_probe.rs` is the assertion every dynamic leg below makes before
+  # anything else, through `ci/tier_probe.sh`: the kernels a build enters are
+  # counted per tier, and the leg fails unless its named tier ran and nothing
+  # above it did. This job runs that probe natively at each tier a hosted x86
+  # runner can be pinned to, and at the runner's own best tier.
+  #
+  # It also proves the two ways the probe has to fail. A misspelt pinning flag
+  # disables nothing (`--cfg` names are defined by being passed, and
+  # `check-cfg` does not lint them), so the build runs a tier above the leg's.
+  # A misspelt probe cfg counts nothing, so the probe would see no tier at all.
+  # Each step below passes only when the probe fails, for its own reason.
+  tier-probe:
+    name: tier-probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Require SSE4.2 and AVX2, which the pinned tiers need
+        shell: bash
+        run: |
+          for flag in sse4_2 avx2; do
+            if ! grep -qw "$flag" /proc/cpuinfo; then
+              echo "::error::this runner reports no $flag, so a tier pinned at or above it cannot run"
+              exit 1
+            fi
+          done
+      - name: The probe at each pinned tier, and at the runner's best
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe() {
+            echo "::group::$1: $2"
+            RUSTFLAGS="-Dwarnings --cfg memspan_tier_probe $2" \
+              bash ci/tier_probe.sh "$1" cargo test --target x86_64-unknown-linux-gnu
+            echo "::endgroup::"
+          }
+          probe scalar "--cfg memspan_force_scalar"
+          probe sse42 "--cfg memspan_disable_avx512 --cfg memspan_disable_avx2"
+          probe avx2 "--cfg memspan_disable_avx512"
+          if grep -qw avx512bw /proc/cpuinfo; then best=avx512; else best=avx2; fi
+          probe "$best" ""
+      - name: A misspelt pinning flag runs a tier above the leg's (MUST FAIL)
+        shell: bash
+        run: |
+          set -uo pipefail
+          log="$(mktemp)"
+          if RUSTFLAGS="-Dwarnings --cfg memspan_tier_probe --cfg memspan_disable_avx512 --cfg memspan_disable_avx22" \
+            bash ci/tier_probe.sh sse42 cargo test --target x86_64-unknown-linux-gnu >"$log" 2>&1; then
+            echo "::error::the probe passed an SSE4.2 leg whose AVX2 pin was misspelt memspan_disable_avx22"
+            cat "$log"
+            exit 1
+          fi
+          for expected in 'does not admit' 'ran avx2'; do
+            if ! grep -qF -- "$expected" "$log"; then
+              echo "::error::the misspelt pin failed the probe, but its log does not carry: $expected"
+              cat "$log"
+              exit 1
+            fi
+          done
+          echo "the probe failed the misspelt pin, naming the AVX2 kernels the build ran"
+      - name: A misspelt probe cfg counts nothing (MUST FAIL)
+        shell: bash
+        run: |
+          set -uo pipefail
+          log="$(mktemp)"
+          if RUSTFLAGS="-Dwarnings --cfg memspan_tier_prob" \
+            bash ci/tier_probe.sh scalar cargo test --target x86_64-unknown-linux-gnu >"$log" 2>&1; then
+            echo "::error::the probe passed a build whose probe cfg was misspelt memspan_tier_prob"
+            cat "$log"
+            exit 1
+          fi
+          for expected in 'but this build lacks' 'so it counts nothing'; do
+            if ! grep -qF -- "$expected" "$log"; then
+              echo "::error::the misspelt probe cfg failed, but its log does not carry: $expected"
+              cat "$log"
+              exit 1
+            fi
+          done
+          echo "the probe failed the build that counted nothing"
+
   # Apply clippy lints
   clippy:
     name: clippy

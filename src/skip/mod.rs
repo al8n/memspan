@@ -314,17 +314,27 @@ fn dispatch_skip_until_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usi
   #[cfg(target_arch = "x86_64")]
   if avx512bw_available() {
     if input.len() >= 64 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
       return unsafe { avx512::skip_until(input, needles) };
     }
     if avx2_available() && input.len() >= 32 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       return unsafe { avx2::skip_until(input, needles) };
     }
   } else if avx2_available() && input.len() >= 32 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
     return unsafe { avx2::skip_until(input, needles) };
   }
   if sse42_available() {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
     return unsafe { sse42::skip_until(input, needles) };
   }
+  #[cfg(memspan_tier_probe)]
+  crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
   needles.tail_find(input)
 }
 
@@ -334,17 +344,27 @@ fn dispatch_skip_while_x86<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   #[cfg(target_arch = "x86_64")]
   if avx512bw_available() {
     if input.len() >= 64 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
       return unsafe { avx512::skip_while(input, needles) };
     }
     if avx2_available() && input.len() >= 32 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       return unsafe { avx2::skip_while(input, needles) };
     }
   } else if avx2_available() && input.len() >= 32 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
     return unsafe { avx2::skip_while(input, needles) };
   }
   if sse42_available() {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
     return unsafe { sse42::skip_while(input, needles) };
   }
+  #[cfg(memspan_tier_probe)]
+  crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
   needles.prefix_len(input)
 }
 
@@ -371,15 +391,23 @@ fn dispatch_count_matches_x86<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   #[cfg(target_arch = "x86_64")]
   {
     if avx512bw_available() {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
       return unsafe { avx512::count_matches(input, needles) };
     }
     if avx2_available() {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       return unsafe { avx2::count_matches(input, needles) };
     }
   }
   if sse42_available() {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
     return unsafe { sse42::count_matches(input, needles) };
   }
+  #[cfg(memspan_tier_probe)]
+  crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
   count_matches_scalar(input, needles)
 }
 
@@ -389,15 +417,23 @@ fn dispatch_find_last_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
   #[cfg(target_arch = "x86_64")]
   {
     if avx512bw_available() {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
       return unsafe { avx512::find_last(input, needles) };
     }
     if avx2_available() {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       return unsafe { avx2::find_last(input, needles) };
     }
   }
   if sse42_available() {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
     return unsafe { sse42::find_last(input, needles) };
   }
+  #[cfg(memspan_tier_probe)]
+  crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
   find_last_scalar(input, needles)
 }
 
@@ -408,17 +444,27 @@ macro_rules! x86_class_dispatch {
     #[cfg(target_arch = "x86_64")]
     if avx512bw_available() {
       if $input.len() >= 64 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
         return unsafe { $avx512_fn($input) };
       }
       if avx2_available() && $input.len() >= 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
         return unsafe { $avx2_fn($input) };
       }
     } else if avx2_available() && $input.len() >= 32 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       return unsafe { $avx2_fn($input) };
     }
     if sse42_available() {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
       return unsafe { $sse42_fn($input) };
     }
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
     $scalar($input)
   }};
 }
@@ -437,24 +483,50 @@ where
   cfg_select! {
     target_arch = "aarch64" => {
       if needles.needle_count() == 0 { return None; }
-      if input.len() < 16 { return needles.tail_find(input); }
-      if neon_available() { return neon::skip_until(input, needles); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return needles.tail_find(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_until(input, needles);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       needles.tail_find(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       if needles.needle_count() == 0 { return None; }
-      if input.len() < 16 { return needles.tail_find(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return needles.tail_find(input);
+      }
       dispatch_skip_until_x86(input, needles)
     }
     target_arch = "wasm32" => {
       if needles.needle_count() == 0 { return None; }
-      if input.len() < 16 { return needles.tail_find(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return needles.tail_find(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_until(input, needles); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_until(input, needles);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       needles.tail_find(input)
     }
     _ => {
       if needles.needle_count() == 0 { return None; }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       needles.tail_find(input)
     }
   }
@@ -528,23 +600,49 @@ where
   cfg_select! {
     target_arch = "aarch64" => {
       let count = needles.needle_count();
-      if count <= 1 || input.len() < 32 { return needles.prefix_len(input); }
-      if neon_available() { return neon::skip_while(input, needles); }
+      if count <= 1 || input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return needles.prefix_len(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_while(input, needles);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       needles.prefix_len(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       let count = needles.needle_count();
-      if count <= 1 || input.len() < 16 { return needles.prefix_len(input); }
+      if count <= 1 || input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return needles.prefix_len(input);
+      }
       dispatch_skip_while_x86(input, needles)
     }
     target_arch = "wasm32" => {
       let count = needles.needle_count();
-      if count <= 1 || input.len() < 16 { return needles.prefix_len(input); }
+      if count <= 1 || input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return needles.prefix_len(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_while(input, needles); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_while(input, needles);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       needles.prefix_len(input)
     }
     _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       needles.prefix_len(input)
     }
   }
@@ -555,20 +653,44 @@ where
 pub fn skip_binary(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_binary(input); }
-      if neon_available() { return neon::skip_binary(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_binary(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_binary(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_binary(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_binary, sse42::skip_binary, avx2::skip_binary, avx512::skip_binary)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_binary(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_binary(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_binary(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_binary(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_binary(input)
     }
-    _ => { prefix_len_binary(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_binary(input)
+    }
   }
 }
 
@@ -577,20 +699,44 @@ pub fn skip_binary(input: &[u8]) -> usize {
 pub fn skip_digits(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_digits(input); }
-      if neon_available() { return neon::skip_digits(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_digits(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_digits(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_digits(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_digits, sse42::skip_digits, avx2::skip_digits, avx512::skip_digits)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_digits(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_digits(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_digits(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_digits(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_digits(input)
     }
-    _ => { prefix_len_digits(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_digits(input)
+    }
   }
 }
 
@@ -599,20 +745,44 @@ pub fn skip_digits(input: &[u8]) -> usize {
 pub fn skip_hex_digits(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_hex_digits(input); }
-      if neon_available() { return neon::skip_hex_digits(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_hex_digits(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_hex_digits(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_hex_digits(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_hex_digits, sse42::skip_hex_digits, avx2::skip_hex_digits, avx512::skip_hex_digits)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_hex_digits(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_hex_digits(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_hex_digits(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_hex_digits(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_hex_digits(input)
     }
-    _ => { prefix_len_hex_digits(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_hex_digits(input)
+    }
   }
 }
 
@@ -621,20 +791,44 @@ pub fn skip_hex_digits(input: &[u8]) -> usize {
 pub fn skip_octal_digits(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_octal_digits(input); }
-      if neon_available() { return neon::skip_octal_digits(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_octal_digits(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_octal_digits(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_octal_digits(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_octal_digits, sse42::skip_octal_digits, avx2::skip_octal_digits, avx512::skip_octal_digits)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_octal_digits(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_octal_digits(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_octal_digits(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_octal_digits(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_octal_digits(input)
     }
-    _ => { prefix_len_octal_digits(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_octal_digits(input)
+    }
   }
 }
 
@@ -643,20 +837,44 @@ pub fn skip_octal_digits(input: &[u8]) -> usize {
 pub fn skip_whitespace(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_whitespace(input); }
-      if neon_available() { return neon::skip_whitespace(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_whitespace(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_whitespace(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_whitespace(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_whitespace, sse42::skip_whitespace, avx2::skip_whitespace, avx512::skip_whitespace)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_whitespace(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_whitespace(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_whitespace(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_whitespace(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_whitespace(input)
     }
-    _ => { prefix_len_whitespace(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_whitespace(input)
+    }
   }
 }
 
@@ -665,20 +883,44 @@ pub fn skip_whitespace(input: &[u8]) -> usize {
 pub fn skip_alpha(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_alpha(input); }
-      if neon_available() { return neon::skip_alpha(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_alpha(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_alpha(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_alpha(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_alpha, sse42::skip_alpha, avx2::skip_alpha, avx512::skip_alpha)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_alpha(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_alpha(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_alpha(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_alpha(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_alpha(input)
     }
-    _ => { prefix_len_alpha(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_alpha(input)
+    }
   }
 }
 
@@ -687,20 +929,44 @@ pub fn skip_alpha(input: &[u8]) -> usize {
 pub fn skip_alphanumeric(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_alphanumeric(input); }
-      if neon_available() { return neon::skip_alphanumeric(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_alphanumeric(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_alphanumeric(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_alphanumeric(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_alphanumeric, sse42::skip_alphanumeric, avx2::skip_alphanumeric, avx512::skip_alphanumeric)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_alphanumeric(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_alphanumeric(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_alphanumeric(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_alphanumeric(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_alphanumeric(input)
     }
-    _ => { prefix_len_alphanumeric(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_alphanumeric(input)
+    }
   }
 }
 
@@ -709,20 +975,44 @@ pub fn skip_alphanumeric(input: &[u8]) -> usize {
 pub fn skip_ident_start(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_ident_start(input); }
-      if neon_available() { return neon::skip_ident_start(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_ident_start(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_ident_start(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ident_start(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_ident_start, sse42::skip_ident_start, avx2::skip_ident_start, avx512::skip_ident_start)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_ident_start(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_ident_start(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_ident_start(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_ident_start(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ident_start(input)
     }
-    _ => { prefix_len_ident_start(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_ident_start(input)
+    }
   }
 }
 
@@ -731,20 +1021,44 @@ pub fn skip_ident_start(input: &[u8]) -> usize {
 pub fn skip_ident(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_ident(input); }
-      if neon_available() { return neon::skip_ident(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_ident(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_ident(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ident(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_ident, sse42::skip_ident, avx2::skip_ident, avx512::skip_ident)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_ident(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_ident(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_ident(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_ident(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ident(input)
     }
-    _ => { prefix_len_ident(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_ident(input)
+    }
   }
 }
 
@@ -753,20 +1067,44 @@ pub fn skip_ident(input: &[u8]) -> usize {
 pub fn skip_lower(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_lower(input); }
-      if neon_available() { return neon::skip_lower(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_lower(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_lower(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_lower(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_lower, sse42::skip_lower, avx2::skip_lower, avx512::skip_lower)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_lower(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_lower(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_lower(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_lower(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_lower(input)
     }
-    _ => { prefix_len_lower(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_lower(input)
+    }
   }
 }
 
@@ -775,20 +1113,44 @@ pub fn skip_lower(input: &[u8]) -> usize {
 pub fn skip_upper(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_upper(input); }
-      if neon_available() { return neon::skip_upper(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_upper(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_upper(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_upper(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_upper, sse42::skip_upper, avx2::skip_upper, avx512::skip_upper)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_upper(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_upper(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_upper(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_upper(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_upper(input)
     }
-    _ => { prefix_len_upper(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_upper(input)
+    }
   }
 }
 
@@ -797,20 +1159,44 @@ pub fn skip_upper(input: &[u8]) -> usize {
 pub fn skip_ascii(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_ascii(input); }
-      if neon_available() { return neon::skip_ascii(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_ascii(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_ascii(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ascii(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_ascii, sse42::skip_ascii, avx2::skip_ascii, avx512::skip_ascii)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_ascii(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_ascii(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_ascii(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_ascii(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ascii(input)
     }
-    _ => { prefix_len_ascii(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_ascii(input)
+    }
   }
 }
 
@@ -819,20 +1205,44 @@ pub fn skip_ascii(input: &[u8]) -> usize {
 pub fn skip_non_ascii(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_non_ascii(input); }
-      if neon_available() { return neon::skip_non_ascii(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_non_ascii(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_non_ascii(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_non_ascii(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_non_ascii, sse42::skip_non_ascii, avx2::skip_non_ascii, avx512::skip_non_ascii)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_non_ascii(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_non_ascii(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_non_ascii(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_non_ascii(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_non_ascii(input)
     }
-    _ => { prefix_len_non_ascii(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_non_ascii(input)
+    }
   }
 }
 
@@ -842,20 +1252,44 @@ pub fn skip_non_ascii(input: &[u8]) -> usize {
 pub fn skip_ascii_graphic(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_ascii_graphic(input); }
-      if neon_available() { return neon::skip_ascii_graphic(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_ascii_graphic(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_ascii_graphic(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ascii_graphic(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_ascii_graphic, sse42::skip_ascii_graphic, avx2::skip_ascii_graphic, avx512::skip_ascii_graphic)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_ascii_graphic(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_ascii_graphic(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_ascii_graphic(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_ascii_graphic(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ascii_graphic(input)
     }
-    _ => { prefix_len_ascii_graphic(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_ascii_graphic(input)
+    }
   }
 }
 
@@ -865,20 +1299,44 @@ pub fn skip_ascii_graphic(input: &[u8]) -> usize {
 pub fn skip_ascii_control(input: &[u8]) -> usize {
   cfg_select! {
     target_arch = "aarch64" => {
-      if input.len() < 32 { return prefix_len_ascii_control(input); }
-      if neon_available() { return neon::skip_ascii_control(input); }
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_ascii_control(input);
+      }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_ascii_control(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ascii_control(input)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
       x86_class_dispatch!(input, prefix_len_ascii_control, sse42::skip_ascii_control, avx2::skip_ascii_control, avx512::skip_ascii_control)
     }
     target_arch = "wasm32" => {
-      if input.len() < 16 { return prefix_len_ascii_control(input); }
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_ascii_control(input);
+      }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::skip_ascii_control(input); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_ascii_control(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ascii_control(input)
     }
-    _ => { prefix_len_ascii_control(input) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_ascii_control(input)
+    }
   }
 }
 
@@ -895,7 +1353,13 @@ where
 {
   cfg_select! {
     target_arch = "aarch64" => {
-      if neon_available() { return neon::count_matches(input, needles); }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::count_matches(input, needles);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       count_matches_scalar(input, needles)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
@@ -903,10 +1367,20 @@ where
     }
     target_arch = "wasm32" => {
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::count_matches(input, needles); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::count_matches(input, needles);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       count_matches_scalar(input, needles)
     }
-    _ => { count_matches_scalar(input, needles) }
+    _ => {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      count_matches_scalar(input, needles)
+    }
   }
 }
 
@@ -924,7 +1398,13 @@ where
   cfg_select! {
     target_arch = "aarch64" => {
       if needles.needle_count() == 0 { return None; }
-      if neon_available() { return neon::find_last(input, needles); }
+      if neon_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::find_last(input, needles);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       find_last_scalar(input, needles)
     }
     any(target_arch = "x86", target_arch = "x86_64") => {
@@ -934,11 +1414,19 @@ where
     target_arch = "wasm32" => {
       if needles.needle_count() == 0 { return None; }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() { return simd128::find_last(input, needles); }
+      if crate::utils::simd128_available() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::find_last(input, needles);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       find_last_scalar(input, needles)
     }
     _ => {
       if needles.needle_count() == 0 { return None; }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       find_last_scalar(input, needles)
     }
   }

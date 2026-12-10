@@ -93,6 +93,9 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(memspan_disable_avx2)',
   'cfg(memspan_disable_sse42)',
   'cfg(memspan_disable_simd128)',
+  # Test hook: counts the kernels each dispatch tier enters, for
+  # `tests/tier_probe.rs`. Unset in every shipped build.
+  'cfg(memspan_tier_probe)',
   # Measurement hook for `.github/workflows/probe-sweep.yml`: overrides each
   # backend's scalar-probe width so the workflow can time a sweep. Unset in
   # every shipped build.
