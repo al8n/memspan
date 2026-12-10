@@ -1,3 +1,6 @@
+mod common;
+
+use common::end_aligned;
 use memspan::skip;
 
 /// One buffer, mutated in place and sliced to the length under test.
@@ -8,24 +11,40 @@ use memspan::skip;
 /// simulated address space to exhaust — the count is what matters rather than
 /// the size. Coverage is identical.
 ///
+/// Each length is also scanned as an exact-size heap copy that ends where its
+/// allocation ends (`common::end_aligned`), so a read past the end of the input
+/// leaves the allocation, where miri, ASan and memcheck report it, instead of
+/// landing in the rest of `buf`. One copy per case would be the 52283 again, so
+/// there is one per length, written in step with `buf`: 97 per call.
+///
 /// The expected answers here are stated in terms of the loop variables rather
 /// than recomputed, which is also what keeps the shared buffer honest: a byte
 /// left dirty by a previous iteration shows up as a wrong prefix length instead
-/// of silently changing which input is tested.
+/// of silently changing which input is tested. The copy is held to the same
+/// answers, which keeps it honest the same way.
 fn assert_prefix_boundaries(scanner: fn(&[u8]) -> usize, fill: u8, miss: u8) {
   let mut buf = [fill; 96];
 
   for len in 0usize..=96 {
+    let mut exact = end_aligned(&buf[..len], 0);
     assert_eq!(scanner(&buf[..len]), len, "len={len}, all-match");
+    assert_eq!(scanner(&exact), len, "len={len}, all-match, end-aligned");
 
     for miss_pos in 0..len {
       buf[miss_pos] = miss;
+      exact[miss_pos] = miss;
       assert_eq!(
         scanner(&buf[..len]),
         miss_pos,
         "len={len}, miss_pos={miss_pos}"
       );
+      assert_eq!(
+        scanner(&exact),
+        miss_pos,
+        "len={len}, miss_pos={miss_pos}, end-aligned"
+      );
       buf[miss_pos] = fill;
+      exact[miss_pos] = fill;
     }
   }
 }
