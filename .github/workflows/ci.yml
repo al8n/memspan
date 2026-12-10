@@ -305,6 +305,57 @@ jobs:
       # where the gate is.
       run: cargo hack clippy --each-feature --no-deps --all-targets -- -D warnings
 
+  # `clippy` above lints the three host targets, so it never compiles the code
+  # behind `target_arch = "x86"` or the wasm `simd128` module, and it lints the
+  # NEON paths only as macOS builds them. These legs lint all three, with
+  # `clippy`'s feature sets (`--each-feature`) and `-D warnings`.
+  #
+  # The i686 and aarch64 legs lint `--all-targets`, as `clippy` does, so they
+  # build the dev-dependencies, and criterion's `alloca` dependency compiles C
+  # through a `cc` build script. Each installs the C compiler for its target,
+  # as `ci/miri_sb.sh` does. The wasm leg lints `--lib --tests`: criterion is
+  # not a dev-dependency on wasm (`Cargo.toml`), so the benches cannot build
+  # there.
+  clippy-target:
+    name: clippy-${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: i686-unknown-linux-gnu
+            apt: gcc-multilib
+            targets: --all-targets
+            rustflags: -Dwarnings
+          - target: aarch64-unknown-linux-gnu
+            apt: gcc-aarch64-linux-gnu
+            targets: --all-targets
+            rustflags: -Dwarnings
+          - target: wasm32-unknown-unknown
+            apt: ''
+            targets: --lib --tests
+            rustflags: -Dwarnings -C target-feature=+simd128
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          rustup target add ${{ matrix.target }}
+      - name: Install the C compiler for ${{ matrix.target }}
+        if: matrix.apt != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
+      - name: Install cargo-hack
+        run: cargo install cargo-hack
+      - name: Apply clippy lints for ${{ matrix.target }}
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: >-
+          cargo hack clippy --each-feature --no-deps ${{ matrix.targets }}
+          --target ${{ matrix.target }} -- -D warnings
+
   # Run tests on some extra platforms
   cross:
     name: cross
@@ -345,6 +396,33 @@ jobs:
         run: |
           rustup target add ${{ matrix.target }}
           cargo build --target ${{ matrix.target }}
+
+  # The no_std targets with no SIMD baseline, and two without SIMD at all.
+  # `x86_64-unknown-none` enables no SSE2 and `aarch64-unknown-none-softfloat`
+  # no NEON, so these two build only while every x86 and NEON item is gated on
+  # its target feature as well as its arch. The thumb targets compile no SIMD
+  # code. The library alone, without `std`, is what such a target links.
+  bare-metal:
+    name: bare-metal-${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-none
+          - aarch64-unknown-none-softfloat
+          - thumbv6m-none-eabi
+          - thumbv7em-none-eabihf
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+      - name: cargo build --lib --no-default-features --target ${{ matrix.target }}
+        run: cargo build --lib --no-default-features --target ${{ matrix.target }}
 
   build:
     name: build
