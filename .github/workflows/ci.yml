@@ -564,20 +564,38 @@ jobs:
     - name: Run test
       run: cargo hack test --feature-powerset
 
-  # Run the x86_64 test suite under Intel SDE with Ice Lake (`-icx`)
-  # emulation. The standard ubuntu-latest runner is AMD Milan (no
-  # native AVX-512), so without SDE the AVX-512 kernel's
-  # `is_x86_feature_detected!("avx512bw")` gate returns false and the
-  # AVX-512 dispatch branch never executes. With SDE, `-icx` reports
-  # AVX-512F/BW/DQ/VL via its CPUID intercept, so every x86 SIMD tier
-  # (SSE4.2, AVX2, AVX-512BW) executes and is verified against the scalar
-  # reference.
+  # Run the x86_64 test suite under Intel SDE, once per emulated CPU. The
+  # standard ubuntu-latest runner is AMD Milan (no native AVX-512), so without
+  # SDE the AVX-512 kernel's `is_x86_feature_detected!("avx512bw")` gate
+  # returns false and the AVX-512 dispatch branch never executes. SDE's CPUID
+  # intercept reports the emulated chip's features instead, so each leg runs
+  # the dispatcher as that chip would, and its tier probe asserts which tier
+  # that is:
+  #
+  #   -p4p  Pentium 4 Prescott: SSE3, no SSE4.2, so scalar (no SSE2 tier yet)
+  #   -nhm  Nehalem: SSE4.2, no AVX
+  #   -hsw  Haswell: AVX2, no AVX-512
+  #   -icl  Ice Lake: AVX-512F/BW/DQ/VL
   #
   # SDE slowdown is ~5-10×, so the test suite runs in ~30-60s instead
   # of ~1s — still well within the free-runner budget.
   test-sde:
-    name: test-sde-avx512
+    name: test-sde-${{ matrix.chip }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chip: p4p
+            tier: scalar
+          - chip: nhm
+            tier: sse42
+          - chip: hsw
+            tier: avx2
+          - chip: icl
+            tier: avx512
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo build and registry
@@ -610,15 +628,25 @@ jobs:
         uses: petarpetrovt/setup-sde@v6.0
         with:
           environmentVariableName: SDE_PATH
-      - name: Run tests under SDE (-icx, Ice Lake AVX-512)
-        # The `petarpetrovt/setup-sde` action exports `SDE_PATH` but
-        # does not add the extracted directory to `PATH`, so `sde64`
-        # isn't on PATH directly. Resolve the full path via shell
-        # expansion before handing it to cargo as the runner.
+      # The `petarpetrovt/setup-sde` action exports `SDE_PATH` but does not
+      # add the extracted directory to `PATH`, so `sde64` isn't on PATH
+      # directly. Each step resolves the full path via shell expansion before
+      # handing it to cargo as the runner.
+      - name: The tier probe under SDE (-${{ matrix.chip }})
         shell: bash
         run: |
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -icx --"
-          cargo test --all-features
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -${{ matrix.chip }} --"
+          bash ci/tier_probe.sh ${{ matrix.tier }} cargo test --all-features
+      - name: Run tests under SDE (-${{ matrix.chip }})
+        shell: bash
+        env:
+          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -${{ matrix.chip }} --"
+          log="$(mktemp)"
+          cargo test --all-features 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
 
   # Run the wasm32 simd128 integration tests under wasmtime. The `cross`
   # job above only builds for wasm targets; without this job the simd128
@@ -662,6 +690,13 @@ jobs:
           curl https://wasmtime.dev/install.sh -sSf | bash
           echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
           "$HOME/.wasmtime/bin/wasmtime" --version
+      # wasmtime hands the guest no environment of its own accord, so the
+      # runner passes the expectation in explicitly.
+      - name: The tier probe under wasmtime (simd128)
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --env MEMSPAN_EXPECT_TIER=simd128 --
+          RUSTFLAGS: -C target-feature=+simd128 --cfg memspan_tier_probe
+        run: bash ci/tier_probe.sh simd128 cargo test --target wasm32-wasip1
       - name: Run integration tests under wasmtime (simd128)
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --
@@ -689,6 +724,71 @@ jobs:
         run: rustup component add rust-src
       - name: ASAN / LSAN / MSAN / TSAN
         run: bash ci/sanitizer.sh
+
+  # AddressSanitizer at each tier a hosted x86 runner can be pinned to, and on
+  # an Apple-silicon runner for NEON. `sanitizer` above runs ASan at the x86
+  # runner's best tier only, where every input of 32 bytes or more takes AVX2,
+  # so the SSE4.2 and scalar loops never see one. Each leg runs the tier probe
+  # first, with its own pins, then every test binary.
+  #
+  # `--target` keeps RUSTFLAGS off build scripts and proc macros, which must
+  # not be built with a sanitizer.
+  asan:
+    name: asan-${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: x86_64-scalar
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: scalar
+            cfgs: --cfg memspan_force_scalar
+          - label: x86_64-sse42
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: sse42
+            cfgs: --cfg memspan_disable_avx512 --cfg memspan_disable_avx2
+          - label: x86_64-avx2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx2
+            cfgs: --cfg memspan_disable_avx512
+          - label: aarch64-darwin-neon
+            os: macos-latest
+            target: aarch64-apple-darwin
+            tier: neon
+            cfgs: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memspan_tier_probe ${{ matrix.cfgs }}
+      ASAN_OPTIONS: detect_odr_violation=0 detect_leaks=0
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-asan-${{ matrix.label }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-asan-${{ matrix.label }}-
+      - name: Install Rust nightly
+        run: rustup update nightly --no-self-update && rustup default nightly
+      - name: The tier probe at ${{ matrix.tier }}
+        run: bash ci/tier_probe.sh ${{ matrix.tier }} cargo test --target ${{ matrix.target }}
+      - name: Every test binary at ${{ matrix.tier }}
+        shell: bash
+        env:
+          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --target ${{ matrix.target }} --tests 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
 
   miri-tb:
     name: miri-tb-${{ matrix.target }}

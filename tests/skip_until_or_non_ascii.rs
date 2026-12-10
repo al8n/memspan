@@ -50,16 +50,14 @@
 //! alignment sweep's copies start at the same offset into their allocation as
 //! the carved slice does.
 //!
-//! Whichever backend the host dispatches to is the one under test. The
-//! forced-scalar and SSE4.2-max runs live in `.github/workflows/coverage.yml`
-//! (lines 92-118: the `macos-aarch64-scalar`, `linux-x86_64-sse42-max` and
-//! `linux-x86_64-scalar` legs), not in `ci.yml`. The no-std legs of `ci.yml`'s
-//! `--feature-powerset` test job are the de-facto x86 scalar run: without
-//! `std` the x86 tiers are detected at compile time, and the default targets
-//! enable none of them. Two seams predate this test and stay outside `ci.yml`:
-//! the i686 SSE2 mask is only ever compiled, never run, and the SSE4.2
-//! 2x-unrolled loop runs only in coverage's `sse42-max` leg, because every other
-//! x86 runner takes AVX2 at the lengths that reach it.
+//! Whichever backend the host dispatches to is the one under test. `ci.yml`
+//! pins the others, each leg asserting its tier first: `asan` runs this suite
+//! at the scalar, SSE4.2 and AVX2 tiers and on NEON, `test-sde` under an
+//! emulated CPU for each x86 tier, and `miri-tier` at each x86_64 tier.
+//! `.github/workflows/coverage.yml` has forced-scalar and SSE4.2-max legs of
+//! its own (the `macos-aarch64-scalar`, `linux-x86_64-sse42-max` and
+//! `linux-x86_64-scalar` legs). One seam predates this test and stays outside
+//! them all: the i686 SSE2 mask is only ever compiled, never run.
 
 mod common;
 
