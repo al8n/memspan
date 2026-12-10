@@ -1,5 +1,4 @@
 //! AVX-512BW (512-bit) implementations of `skip_until`, `skip_while`, and the
-#![allow(unsafe_op_in_unsafe_fn)]
 //! specialized ASCII-class scanners.
 //!
 //! AVX-512BW is special: comparison intrinsics like `_mm512_cmpeq_epi8_mask`
@@ -13,6 +12,8 @@
 use core::arch::x86_64::*;
 
 use crate::Needles;
+use crate::needles::NeedleSet;
+use crate::needles::arch::x86::{Avx512, eq_any_mask_avx512};
 
 const CHUNK: usize = 64;
 
@@ -49,7 +50,7 @@ const _: () = assert!(
 /// returns a `u64` mask directly — no further conversion needed.
 #[inline]
 #[target_feature(enable = "avx512bw")]
-pub(crate) unsafe fn range_mask(chunk: __m512i, lo: u8, hi: u8) -> u64 {
+pub(crate) fn range_mask(chunk: __m512i, lo: u8, hi: u8) -> u64 {
   let x = _mm512_sub_epi8(chunk, _mm512_set1_epi8(lo as i8));
   _mm512_cmple_epu8_mask(x, _mm512_set1_epi8(hi.wrapping_sub(lo) as i8))
 }
@@ -58,25 +59,25 @@ pub(crate) unsafe fn range_mask(chunk: __m512i, lo: u8, hi: u8) -> u64 {
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn binary_mask(c: __m512i) -> u64 {
+fn binary_mask(c: __m512i) -> u64 {
   range_mask(c, b'0', b'1')
 }
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn octal_digit_mask(c: __m512i) -> u64 {
+fn octal_digit_mask(c: __m512i) -> u64 {
   range_mask(c, b'0', b'7')
 }
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn digit_mask(c: __m512i) -> u64 {
+fn digit_mask(c: __m512i) -> u64 {
   range_mask(c, b'0', b'9')
 }
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn hex_digit_mask(c: __m512i) -> u64 {
+fn hex_digit_mask(c: __m512i) -> u64 {
   let digit = digit_mask(c);
   let lower = _mm512_or_si512(c, _mm512_set1_epi8(0x20u8 as i8));
   let alpha = range_mask(lower, b'a', b'f');
@@ -85,7 +86,7 @@ unsafe fn hex_digit_mask(c: __m512i) -> u64 {
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn whitespace_mask(c: __m512i) -> u64 {
+fn whitespace_mask(c: __m512i) -> u64 {
   let sp = _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(b' ' as i8));
   let tab = _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(b'\t' as i8));
   let nl = _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(b'\n' as i8));
@@ -95,62 +96,62 @@ unsafe fn whitespace_mask(c: __m512i) -> u64 {
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn alpha_mask(c: __m512i) -> u64 {
+fn alpha_mask(c: __m512i) -> u64 {
   let lower = _mm512_or_si512(c, _mm512_set1_epi8(0x20u8 as i8));
   range_mask(lower, b'a', b'z')
 }
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn alphanumeric_mask(c: __m512i) -> u64 {
+fn alphanumeric_mask(c: __m512i) -> u64 {
   alpha_mask(c) | digit_mask(c)
 }
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn ident_start_mask(c: __m512i) -> u64 {
+fn ident_start_mask(c: __m512i) -> u64 {
   alpha_mask(c) | _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(b'_' as i8))
 }
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn ident_mask(c: __m512i) -> u64 {
+fn ident_mask(c: __m512i) -> u64 {
   alphanumeric_mask(c) | _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(b'_' as i8))
 }
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn lower_mask(c: __m512i) -> u64 {
+fn lower_mask(c: __m512i) -> u64 {
   range_mask(c, b'a', b'z')
 }
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn upper_mask(c: __m512i) -> u64 {
+fn upper_mask(c: __m512i) -> u64 {
   range_mask(c, b'A', b'Z')
 }
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn ascii_mask(c: __m512i) -> u64 {
+fn ascii_mask(c: __m512i) -> u64 {
   range_mask(c, 0x00, 0x7F)
 }
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn non_ascii_mask(c: __m512i) -> u64 {
+fn non_ascii_mask(c: __m512i) -> u64 {
   range_mask(c, 0x80, 0xFF)
 }
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn ascii_graphic_mask(c: __m512i) -> u64 {
+fn ascii_graphic_mask(c: __m512i) -> u64 {
   range_mask(c, 0x21, 0x7E)
 }
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-unsafe fn ascii_control_mask(c: __m512i) -> u64 {
+fn ascii_control_mask(c: __m512i) -> u64 {
   let ctrl = range_mask(c, 0x00, 0x1F);
   let del = _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(0x7F_u8 as i8));
   ctrl | del
@@ -158,18 +159,41 @@ unsafe fn ascii_control_mask(c: __m512i) -> u64 {
 
 // ── skip_ascii_class macro ───────────────────────────────────────────────────
 
+/// The `CHUNK` bytes of `input` from `at`, or `None` when fewer remain.
+///
+/// Every vector load in this module goes through this or [`load_last`], so each
+/// read is bounds-checked by construction. The kernels' loop conditions already
+/// prove the bound: the check folds into them, and each kernel's `else` arm is
+/// unreachable. That arm still returns the scalar answer, so it would be correct
+/// if it were reached.
+#[inline]
+#[target_feature(enable = "avx512bw")]
+fn load_at(input: &[u8], at: usize) -> Option<__m512i> {
+  let bytes: &[u8; CHUNK] = input.get(at..)?.first_chunk()?;
+  // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `_mm512_loadu_si512`
+  // reads, and the load needs no alignment.
+  Some(unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) })
+}
+
+/// The last `CHUNK` bytes of `input`, or `None` when it is shorter: the load the
+/// overlap tails make, through the same check as [`load_at`].
+#[inline]
+#[target_feature(enable = "avx512bw")]
+fn load_last(input: &[u8]) -> Option<__m512i> {
+  let bytes: &[u8; CHUNK] = input.last_chunk()?;
+  // SAFETY: as in `load_at`: `CHUNK` readable bytes, and no alignment needed.
+  Some(unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) })
+}
+
 macro_rules! skip_ascii_class {
   ($name:ident, $prefix_len:ident, $mask:ident) => {
     #[inline]
     #[target_feature(enable = "avx512bw")]
-    pub(super) unsafe fn $name(input: &[u8]) -> usize {
+    pub(super) fn $name(input: &[u8]) -> usize {
       let len = input.len();
       if len < CHUNK {
         return super::$prefix_len(input);
       }
-
-      let ptr = input.as_ptr();
-
       let first = super::$prefix_len(&input[..CLASS_PROBE]);
       if first != CLASS_PROBE {
         return first;
@@ -182,8 +206,9 @@ macro_rules! skip_ascii_class {
       let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
 
       while cur + 2 * CHUNK <= len {
-        let c0 = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-        let c1 = _mm512_loadu_si512(ptr.add(cur + CHUNK).cast::<__m512i>());
+        let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
         let m0 = $mask(c0);
         let m1 = $mask(c1);
         // All-ones means all match; any zero means a non-match in m0|m1 position.
@@ -199,7 +224,9 @@ macro_rules! skip_ascii_class {
       }
 
       while cur + CHUNK <= len {
-        let chunk = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
+        let Some(chunk) = load_at(input, cur) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
         let bits = $mask(chunk);
         if bits != !0u64 {
           return cur + (!bits).trailing_zeros() as usize;
@@ -212,7 +239,9 @@ macro_rules! skip_ascii_class {
       }
 
       let overlap_start = len - CHUNK;
-      let chunk = _mm512_loadu_si512(ptr.add(overlap_start).cast::<__m512i>());
+      let Some(chunk) = load_last(input) else {
+        return super::cold_prefix_len_with(input, super::$prefix_len);
+      };
       let bits = $mask(chunk);
       let already = cur - overlap_start;
       let scan_mask = (!0u64) << already;
@@ -258,10 +287,14 @@ skip_ascii_class!(
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-pub(super) unsafe fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
+pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
+  // Made once: this kernel runs with the tier, so the proof is free.
+  let avx512 = Avx512::new();
   let len = input.len();
   if len < CHUNK {
     return input
@@ -269,32 +302,35 @@ where
       .filter(|&&b| needles.tail_find(core::slice::from_ref(&b)).is_some())
       .count();
   }
-
-  let ptr = input.as_ptr();
   let mut count = 0usize;
   let mut cur = 0;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-    let c1 = _mm512_loadu_si512(ptr.add(cur + CHUNK).cast::<__m512i>());
-    let m0 = needles.eq_any_mask_avx512(c0);
-    let m1 = needles.eq_any_mask_avx512(c1);
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return super::cold_count_matches(input, &needles);
+    };
+    let m0 = eq_any_mask_avx512(avx512, set, c0);
+    let m1 = eq_any_mask_avx512(avx512, set, c1);
     count += m0.count_ones() as usize;
     count += m1.count_ones() as usize;
     cur += 2 * CHUNK;
   }
 
   while cur + CHUNK <= len {
-    let chunk = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-    let bits = needles.eq_any_mask_avx512(chunk);
+    let Some(chunk) = load_at(input, cur) else {
+      return super::cold_count_matches(input, &needles);
+    };
+    let bits = eq_any_mask_avx512(avx512, set, chunk);
     count += bits.count_ones() as usize;
     cur += CHUNK;
   }
 
   if cur < len {
     let overlap_start = len - CHUNK;
-    let chunk = _mm512_loadu_si512(ptr.add(overlap_start).cast::<__m512i>());
-    let bits = needles.eq_any_mask_avx512(chunk);
+    let Some(chunk) = load_last(input) else {
+      return super::cold_count_matches(input, &needles);
+    };
+    let bits = eq_any_mask_avx512(avx512, set, chunk);
     let already = cur - overlap_start;
     let scan_mask = (!0u64) << already;
     count += (bits & scan_mask).count_ones() as usize;
@@ -305,10 +341,14 @@ where
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-pub(super) unsafe fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
+pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
+  // Made once: this kernel runs with the tier, so the proof is free.
+  let avx512 = Avx512::new();
   let len = input.len();
   if len < CHUNK {
     let mut last = None;
@@ -319,16 +359,15 @@ where
     }
     return last;
   }
-
-  let ptr = input.as_ptr();
   let mut last: Option<usize> = None;
   let mut cur = 0;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-    let c1 = _mm512_loadu_si512(ptr.add(cur + CHUNK).cast::<__m512i>());
-    let b0 = needles.eq_any_mask_avx512(c0);
-    let b1 = needles.eq_any_mask_avx512(c1);
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return super::cold_find_last(input, &needles);
+    };
+    let b0 = eq_any_mask_avx512(avx512, set, c0);
+    let b1 = eq_any_mask_avx512(avx512, set, c1);
     if b0 != 0 {
       last = Some(cur + (63 - b0.leading_zeros()) as usize);
     }
@@ -339,8 +378,10 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-    let bits = needles.eq_any_mask_avx512(chunk);
+    let Some(chunk) = load_at(input, cur) else {
+      return super::cold_find_last(input, &needles);
+    };
+    let bits = eq_any_mask_avx512(avx512, set, chunk);
     if bits != 0 {
       last = Some(cur + (63 - bits.leading_zeros()) as usize);
     }
@@ -349,8 +390,10 @@ where
 
   if cur < len {
     let overlap_start = len - CHUNK;
-    let chunk = _mm512_loadu_si512(ptr.add(overlap_start).cast::<__m512i>());
-    let bits = needles.eq_any_mask_avx512(chunk);
+    let Some(chunk) = load_last(input) else {
+      return super::cold_find_last(input, &needles);
+    };
+    let bits = eq_any_mask_avx512(avx512, set, chunk);
     let already = cur - overlap_start;
     let scan_mask = (!0u64) << already;
     let hit_bits = bits & scan_mask;
@@ -366,17 +409,18 @@ where
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-pub(super) unsafe fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
+pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
+  // Made once: this kernel runs with the tier, so the proof is free.
+  let avx512 = Avx512::new();
   let len = input.len();
   if len < CHUNK {
     return needles.tail_find(input);
   }
-
-  let ptr = input.as_ptr();
-
   if let Some(hit) = needles.tail_find(&input[..CHUNK]) {
     return Some(hit);
   }
@@ -384,10 +428,11 @@ where
   let mut cur = CHUNK;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-    let c1 = _mm512_loadu_si512(ptr.add(cur + CHUNK).cast::<__m512i>());
-    let m0 = needles.eq_any_mask_avx512(c0);
-    let m1 = needles.eq_any_mask_avx512(c1);
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let m0 = eq_any_mask_avx512(avx512, set, c0);
+    let m1 = eq_any_mask_avx512(avx512, set, c1);
     let combined = m0 | m1;
     if combined != 0 {
       if m0 != 0 {
@@ -399,8 +444,10 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-    let bits = needles.eq_any_mask_avx512(chunk);
+    let Some(chunk) = load_at(input, cur) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let bits = eq_any_mask_avx512(avx512, set, chunk);
     if bits != 0 {
       return Some(cur + bits.trailing_zeros() as usize);
     }
@@ -412,8 +459,10 @@ where
   }
 
   let overlap_start = len - CHUNK;
-  let chunk = _mm512_loadu_si512(ptr.add(overlap_start).cast::<__m512i>());
-  let bits = needles.eq_any_mask_avx512(chunk);
+  let Some(chunk) = load_last(input) else {
+    return super::cold_tail_find(input, &needles);
+  };
+  let bits = eq_any_mask_avx512(avx512, set, chunk);
   let already = cur - overlap_start;
   let scan_mask = (!0u64) << already;
   let hit_bits = bits & scan_mask;
@@ -426,17 +475,18 @@ where
 
 #[inline]
 #[target_feature(enable = "avx512bw")]
-pub(super) unsafe fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
+pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
+  // Made once: this kernel runs with the tier, so the proof is free.
+  let avx512 = Avx512::new();
   let len = input.len();
   if len < CHUNK {
     return needles.prefix_len(input);
   }
-
-  let ptr = input.as_ptr();
-
   let first = needles.prefix_len(&input[..CHUNK]);
   if first != CHUNK {
     return first;
@@ -445,10 +495,11 @@ where
   let mut cur = CHUNK;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-    let c1 = _mm512_loadu_si512(ptr.add(cur + CHUNK).cast::<__m512i>());
-    let m0 = needles.eq_any_mask_avx512(c0);
-    let m1 = needles.eq_any_mask_avx512(c1);
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let m0 = eq_any_mask_avx512(avx512, set, c0);
+    let m1 = eq_any_mask_avx512(avx512, set, c1);
     let combined = m0 & m1;
     if combined != !0u64 {
       if m0 != !0u64 {
@@ -460,8 +511,10 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = _mm512_loadu_si512(ptr.add(cur).cast::<__m512i>());
-    let bits = needles.eq_any_mask_avx512(chunk);
+    let Some(chunk) = load_at(input, cur) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let bits = eq_any_mask_avx512(avx512, set, chunk);
     if bits != !0u64 {
       return cur + (!bits).trailing_zeros() as usize;
     }
@@ -473,8 +526,10 @@ where
   }
 
   let overlap_start = len - CHUNK;
-  let chunk = _mm512_loadu_si512(ptr.add(overlap_start).cast::<__m512i>());
-  let bits = needles.eq_any_mask_avx512(chunk);
+  let Some(chunk) = load_last(input) else {
+    return super::cold_prefix_len(input, &needles);
+  };
+  let bits = eq_any_mask_avx512(avx512, set, chunk);
   let already = cur - overlap_start;
   let scan_mask = (!0u64) << already;
   let non_match = (!bits) & scan_mask;

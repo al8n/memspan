@@ -43,9 +43,9 @@ available SIMD backend at runtime:
 
 | Architecture | Dispatch order |
 |---|---|
-| x86\_64 | AVX-512BW → AVX2 → SSE4.2 → scalar |
-| x86 | SSE4.2 → scalar |
-| aarch64 | NEON → scalar |
+| x86\_64 | AVX-512BW → AVX2 → SSE4.2 → scalar (scalar only without `sse2`, e.g. `x86_64-unknown-none`) |
+| x86 | SSE4.2 → scalar (scalar only without `sse2` at compile time, e.g. i586) |
+| aarch64 | NEON → scalar (scalar only without `neon` at compile time, e.g. `aarch64-unknown-none-softfloat`) |
 | wasm32 | SIMD128 → scalar |
 | other | scalar |
 

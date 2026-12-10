@@ -1,0 +1,316 @@
+//! Which dispatch tier a build runs: the assertion each dynamic CI leg makes
+//! before it runs anything else.
+//!
+//! Under `--cfg memspan_tier_probe`, memspan counts every kernel its dispatchers
+//! enter, per tier (`memspan::__tier_probe`). This test runs a fixed set of
+//! scans, through every public scan and one `skip_class!` class, on inputs short
+//! enough for every tier's scalar arm and long enough for every tier's vector
+//! loop. It reads `MEMSPAN_EXPECT_TIER`, the tier the leg's flags select, and
+//! passes only if that tier's counter moved and no tier the expectation does not
+//! admit did.
+//!
+//! That turns a misspelt flag into a failure. A `--cfg` name is defined by being
+//! passed, so `--cfg memspan_disable_avx22` disables nothing and compiles clean:
+//! a leg meant to pin SSE4.2 would run AVX2 and pass. Here AVX2's counter moves
+//! and the leg fails. A runner without the tier a leg names fails the other way,
+//! with that tier's counter at zero.
+//!
+//! Without the cfg there is nothing to count, so a build without it must not be
+//! handed an expectation: a leg whose `--cfg memspan_tier_probe` is missing or
+//! misspelt fails here, rather than passing over a test that never looked.
+//!
+//! Every input is a heap allocation of exactly its own length, and the first
+//! scan is a `skip_until` over one. So under `--cfg memspan_canary_overread`
+//! this test's first scan reads one byte past the end of a heap block, and the
+//! canary steps in `.github/workflows/ci.yml` run it to prove each memory gate
+//! reports that read.
+
+#[cfg(not(memspan_tier_probe))]
+#[test]
+fn an_expectation_needs_the_probe() {
+  if let Some(expected) = std::env::var_os("MEMSPAN_EXPECT_TIER") {
+    panic!(
+      "MEMSPAN_EXPECT_TIER={expected:?}, but this build lacks `--cfg memspan_tier_probe`, \
+       so it counts nothing and could only pass without checking the tier. Is the cfg \
+       missing from RUSTFLAGS, or misspelt there?"
+    );
+  }
+}
+
+#[cfg(memspan_tier_probe)]
+mod probe {
+  use memspan::__tier_probe::{self, TIERS, Tier};
+
+  /// Under the narrowest vector gate of every tier (16 bytes), so each scan
+  /// answers it from a scalar arm.
+  const SHORT: usize = 8;
+
+  /// Past the widest 2x-unrolled stride (AVX-512's, 128 bytes) with a partial
+  /// tail after it, so each tier's vector loop and overlap tail both run.
+  const LONG: usize = 200;
+
+  memspan::skip_class! {
+    /// Lowercase letters, digits and `_`, as a caller would define them.
+    fn skip_word(bytes = [b'_'], ranges = [b'a'..=b'z', b'0'..=b'9']);
+  }
+
+  /// `len` copies of `byte`, in a heap allocation of exactly `len` bytes.
+  fn run_of(byte: u8, len: usize) -> Box<[u8]> {
+    vec![byte; len].into_boxed_slice()
+  }
+
+  /// A public scan, and a body that runs it over `len` bytes it has to walk end
+  /// to end and checks the answer.
+  struct Scan {
+    name: &'static str,
+    run: fn(usize),
+  }
+
+  const SCANS: &[Scan] = &[
+    Scan {
+      name: "skip_until, u8",
+      run: |len| {
+        assert_eq!(memspan::skip_until(&run_of(b'a', len), b'z'), None);
+      },
+    },
+    Scan {
+      name: "skip_until, [u8; 4]",
+      run: |len| {
+        assert_eq!(memspan::skip_until(&run_of(b'a', len), *b"wxyz"), None);
+      },
+    },
+    Scan {
+      name: "skip_until, &[u8]",
+      run: |len| {
+        let needles: &[u8] = b"xyz";
+        assert_eq!(memspan::skip_until(&run_of(b'a', len), needles), None);
+      },
+    },
+    Scan {
+      name: "skip_until_or_non_ascii",
+      run: |len| {
+        assert_eq!(
+          memspan::skip_until_or_non_ascii(&run_of(b'a', len), b'"'),
+          None
+        );
+      },
+    },
+    Scan {
+      name: "skip_until_newline",
+      run: |len| {
+        assert_eq!(memspan::skip_until_newline(&run_of(b'a', len)), len);
+      },
+    },
+    Scan {
+      name: "contains_any",
+      run: |len| {
+        assert!(!memspan::contains_any(&run_of(b'a', len), b'z'));
+      },
+    },
+    Scan {
+      name: "skip_while",
+      run: |len| {
+        assert_eq!(memspan::skip_while(&run_of(b'a', len), *b"ab"), len);
+      },
+    },
+    Scan {
+      name: "count_matches",
+      run: |len| {
+        assert_eq!(memspan::count_matches(&run_of(b'a', len), b'a'), len);
+      },
+    },
+    Scan {
+      name: "find_last",
+      run: |len| {
+        assert_eq!(
+          memspan::find_last(&run_of(b'a', len), b'a'),
+          len.checked_sub(1)
+        );
+      },
+    },
+    Scan {
+      name: "skip_binary",
+      run: |len| {
+        assert_eq!(memspan::skip_binary(&run_of(b'1', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_digits",
+      run: |len| {
+        assert_eq!(memspan::skip_digits(&run_of(b'7', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_hex_digits",
+      run: |len| {
+        assert_eq!(memspan::skip_hex_digits(&run_of(b'f', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_octal_digits",
+      run: |len| {
+        assert_eq!(memspan::skip_octal_digits(&run_of(b'7', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_whitespace",
+      run: |len| {
+        assert_eq!(memspan::skip_whitespace(&run_of(b' ', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_alpha",
+      run: |len| {
+        assert_eq!(memspan::skip_alpha(&run_of(b'q', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_alphanumeric",
+      run: |len| {
+        assert_eq!(memspan::skip_alphanumeric(&run_of(b'q', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_ident_start",
+      run: |len| {
+        assert_eq!(memspan::skip_ident_start(&run_of(b'_', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_ident",
+      run: |len| {
+        assert_eq!(memspan::skip_ident(&run_of(b'_', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_lower",
+      run: |len| {
+        assert_eq!(memspan::skip_lower(&run_of(b'q', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_upper",
+      run: |len| {
+        assert_eq!(memspan::skip_upper(&run_of(b'Q', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_ascii",
+      run: |len| {
+        assert_eq!(memspan::skip_ascii(&run_of(b'~', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_non_ascii",
+      run: |len| {
+        assert_eq!(memspan::skip_non_ascii(&run_of(0xFF, len)), len);
+      },
+    },
+    Scan {
+      name: "skip_ascii_graphic",
+      run: |len| {
+        assert_eq!(memspan::skip_ascii_graphic(&run_of(b'!', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_ascii_control",
+      run: |len| {
+        assert_eq!(memspan::skip_ascii_control(&run_of(0x7F, len)), len);
+      },
+    },
+    Scan {
+      name: "skip_class!",
+      run: |len| {
+        assert_eq!(skip_word(&run_of(b'a', len)), len);
+      },
+    },
+  ];
+
+  /// The tiers an expectation admits: itself, and the tiers below it on its
+  /// architecture. Every tier answers short inputs from a scalar arm, and the
+  /// AVX2 and AVX-512 tiers hand inputs too short for their own chunk to SSE4.2.
+  fn admitted(expected: Tier) -> &'static [Tier] {
+    match expected {
+      Tier::Scalar => &[Tier::Scalar],
+      Tier::Sse42 => &[Tier::Scalar, Tier::Sse42],
+      Tier::Avx2 => &[Tier::Scalar, Tier::Sse42, Tier::Avx2],
+      Tier::Avx512 => &[Tier::Scalar, Tier::Sse42, Tier::Avx2, Tier::Avx512],
+      Tier::Neon => &[Tier::Scalar, Tier::Neon],
+      Tier::Simd128 => &[Tier::Scalar, Tier::Simd128],
+    }
+  }
+
+  fn names() -> String {
+    Tier::ALL.map(Tier::name).join(", ")
+  }
+
+  /// The tier `MEMSPAN_EXPECT_TIER` names.
+  fn expected() -> Tier {
+    let Some(value) = std::env::var_os("MEMSPAN_EXPECT_TIER") else {
+      panic!(
+        "this build has `--cfg memspan_tier_probe` but no MEMSPAN_EXPECT_TIER; set it to \
+         the tier the build's flags select, one of: {}",
+        names()
+      );
+    };
+    let value = value.to_string_lossy();
+    Tier::ALL
+      .into_iter()
+      .find(|tier| tier.name() == value)
+      .unwrap_or_else(|| {
+        panic!(
+          "MEMSPAN_EXPECT_TIER={value:?} names no tier; expected one of: {}",
+          names()
+        )
+      })
+  }
+
+  #[test]
+  fn every_scan_runs_at_the_expected_tier() {
+    let expected = expected();
+    let admits = admitted(expected);
+    let mut total = [0usize; TIERS];
+    let mut outside = Vec::new();
+
+    for len in [SHORT, LONG] {
+      for &Scan { name, run } in SCANS {
+        __tier_probe::reset();
+        run(len);
+        let hits = __tier_probe::snapshot();
+        for (sum, count) in total.iter_mut().zip(hits) {
+          *sum += count;
+        }
+        for tier in Tier::ALL {
+          let count = hits[tier as usize];
+          if count > 0 && !admits.contains(&tier) {
+            outside.push(format!(
+              "  {name}, len {len}: ran {} {count} time(s)",
+              tier.name()
+            ));
+          }
+        }
+      }
+    }
+
+    println!("kernels entered per tier, expecting {}:", expected.name());
+    for tier in Tier::ALL {
+      println!("  {:>7}  {}", tier.name(), total[tier as usize]);
+    }
+
+    // A tier above the leg's is the more telling failure, so it is checked
+    // first: the weaker tiers may still have run alongside it.
+    assert!(
+      outside.is_empty(),
+      "MEMSPAN_EXPECT_TIER={} does not admit the tiers these scans ran, so the build's \
+       flags select a tier above the one the leg is named for:\n{}",
+      expected.name(),
+      outside.join("\n")
+    );
+    assert!(
+      total[expected as usize] > 0,
+      "no scan entered a {} kernel, so this build or this runner does not run the tier \
+       MEMSPAN_EXPECT_TIER names",
+      expected.name()
+    );
+  }
+}

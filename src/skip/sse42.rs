@@ -1,12 +1,11 @@
 //! SSE4.2 (128-bit) implementations of `skip_until`, `skip_while`, and the
-// Rust 2024: unsafe_op_in_unsafe_fn is warn-by-default; SIMD helpers call
-// other unsafe fns pervasively — allow it for this module.
-#![allow(unsafe_op_in_unsafe_fn)]
 //! specialized ASCII-class scanners.
 //!
-//! All public functions in this module are `unsafe` because they require the
-//! `sse4.2` target feature (which implies SSE2). The dispatcher in
-//! `skip/mod.rs` gates every call behind a runtime `sse42_available()` check.
+//! Every kernel here is a safe `#[target_feature]` function. Calling one from
+//! code without that feature still takes `unsafe`, so the dispatcher in
+//! `skip/mod.rs` makes each call behind a runtime `sse42_available()` check
+//! and states it. Every vector load goes through `load_at` or `load_last`,
+//! which bounds-check it.
 //!
 //! **Position extraction.** Unlike the NEON path (which uses the
 //! `vshrn`/nibble-mask trick), x86's `_mm_movemask_epi8` extracts one bit per
@@ -19,6 +18,8 @@ use core::arch::x86::*;
 use core::arch::x86_64::*;
 
 use crate::Needles;
+use crate::needles::NeedleSet;
+use crate::needles::arch::x86::eq_any_mask_sse2;
 
 const CHUNK: usize = 16;
 
@@ -81,7 +82,7 @@ const _: () = assert!(
 /// 3. `cmpeq(x, min)` is 0xFF only where `x ≤ hi-lo`, i.e. byte ∈ [lo, hi]
 #[inline]
 #[target_feature(enable = "sse4.1")]
-pub(crate) unsafe fn range_mask(chunk: __m128i, lo: u8, hi: u8) -> __m128i {
+pub(crate) fn range_mask(chunk: __m128i, lo: u8, hi: u8) -> __m128i {
   let x = _mm_sub_epi8(chunk, _mm_set1_epi8(lo as i8));
   let limit = _mm_set1_epi8(hi.wrapping_sub(lo) as i8);
   _mm_cmpeq_epi8(x, _mm_min_epu8(x, limit))
@@ -91,25 +92,25 @@ pub(crate) unsafe fn range_mask(chunk: __m128i, lo: u8, hi: u8) -> __m128i {
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn binary_mask(c: __m128i) -> __m128i {
+fn binary_mask(c: __m128i) -> __m128i {
   range_mask(c, b'0', b'1')
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn octal_digit_mask(c: __m128i) -> __m128i {
+fn octal_digit_mask(c: __m128i) -> __m128i {
   range_mask(c, b'0', b'7')
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn digit_mask(c: __m128i) -> __m128i {
+fn digit_mask(c: __m128i) -> __m128i {
   range_mask(c, b'0', b'9')
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn hex_digit_mask(c: __m128i) -> __m128i {
+fn hex_digit_mask(c: __m128i) -> __m128i {
   let digit = digit_mask(c);
   let lower = _mm_or_si128(c, _mm_set1_epi8(0x20u8 as i8));
   let alpha = range_mask(lower, b'a', b'f');
@@ -118,7 +119,7 @@ unsafe fn hex_digit_mask(c: __m128i) -> __m128i {
 
 #[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn whitespace_mask(c: __m128i) -> __m128i {
+fn whitespace_mask(c: __m128i) -> __m128i {
   let sp = _mm_cmpeq_epi8(c, _mm_set1_epi8(b' ' as i8));
   let tab = _mm_cmpeq_epi8(c, _mm_set1_epi8(b'\t' as i8));
   let nl = _mm_cmpeq_epi8(c, _mm_set1_epi8(b'\n' as i8));
@@ -128,26 +129,26 @@ unsafe fn whitespace_mask(c: __m128i) -> __m128i {
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn alpha_mask(c: __m128i) -> __m128i {
+fn alpha_mask(c: __m128i) -> __m128i {
   let lower = _mm_or_si128(c, _mm_set1_epi8(0x20u8 as i8));
   range_mask(lower, b'a', b'z')
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn alphanumeric_mask(c: __m128i) -> __m128i {
+fn alphanumeric_mask(c: __m128i) -> __m128i {
   _mm_or_si128(alpha_mask(c), digit_mask(c))
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn ident_start_mask(c: __m128i) -> __m128i {
+fn ident_start_mask(c: __m128i) -> __m128i {
   _mm_or_si128(alpha_mask(c), _mm_cmpeq_epi8(c, _mm_set1_epi8(b'_' as i8)))
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn ident_mask(c: __m128i) -> __m128i {
+fn ident_mask(c: __m128i) -> __m128i {
   _mm_or_si128(
     alphanumeric_mask(c),
     _mm_cmpeq_epi8(c, _mm_set1_epi8(b'_' as i8)),
@@ -156,37 +157,37 @@ unsafe fn ident_mask(c: __m128i) -> __m128i {
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn lower_mask(c: __m128i) -> __m128i {
+fn lower_mask(c: __m128i) -> __m128i {
   range_mask(c, b'a', b'z')
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn upper_mask(c: __m128i) -> __m128i {
+fn upper_mask(c: __m128i) -> __m128i {
   range_mask(c, b'A', b'Z')
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn ascii_mask(c: __m128i) -> __m128i {
+fn ascii_mask(c: __m128i) -> __m128i {
   range_mask(c, 0x00, 0x7F)
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn non_ascii_mask(c: __m128i) -> __m128i {
+fn non_ascii_mask(c: __m128i) -> __m128i {
   range_mask(c, 0x80, 0xFF)
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn ascii_graphic_mask(c: __m128i) -> __m128i {
+fn ascii_graphic_mask(c: __m128i) -> __m128i {
   range_mask(c, 0x21, 0x7E)
 }
 
 #[inline]
 #[target_feature(enable = "sse4.1")]
-unsafe fn ascii_control_mask(c: __m128i) -> __m128i {
+fn ascii_control_mask(c: __m128i) -> __m128i {
   let ctrl = range_mask(c, 0x00, 0x1F);
   let del = _mm_cmpeq_epi8(c, _mm_set1_epi8(0x7F_u8 as i8));
   _mm_or_si128(ctrl, del)
@@ -195,22 +196,45 @@ unsafe fn ascii_control_mask(c: __m128i) -> __m128i {
 /// Extracts a 16-bit match bitmask (1 bit per lane, bit 0 = lane 0).
 #[inline]
 #[target_feature(enable = "sse2")]
-unsafe fn movemask(m: __m128i) -> u32 {
+fn movemask(m: __m128i) -> u32 {
   _mm_movemask_epi8(m) as u32
+}
+
+/// The `CHUNK` bytes of `input` from `at`, or `None` when fewer remain.
+///
+/// Every vector load in this module goes through this or [`load_last`], so each
+/// read is bounds-checked by construction. The kernels' loop conditions already
+/// prove the bound: the check folds into them, and each kernel's `else` arm is
+/// unreachable. That arm still returns the scalar answer, so it would be correct
+/// if it were reached.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn load_at(input: &[u8], at: usize) -> Option<__m128i> {
+  let bytes: &[u8; CHUNK] = input.get(at..)?.first_chunk()?;
+  // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `_mm_loadu_si128`
+  // reads, and the load needs no alignment.
+  Some(unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) })
+}
+
+/// The last `CHUNK` bytes of `input`, or `None` when it is shorter: the load the
+/// overlap tails make, through the same check as [`load_at`].
+#[inline]
+#[target_feature(enable = "sse2")]
+fn load_last(input: &[u8]) -> Option<__m128i> {
+  let bytes: &[u8; CHUNK] = input.last_chunk()?;
+  // SAFETY: as in `load_at`: `CHUNK` readable bytes, and no alignment needed.
+  Some(unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) })
 }
 
 macro_rules! skip_ascii_class {
   ($name:ident, $prefix_len:ident, $mask:ident, $feature:literal) => {
     #[inline]
     #[target_feature(enable = $feature)]
-    pub(super) unsafe fn $name(input: &[u8]) -> usize {
+    pub(super) fn $name(input: &[u8]) -> usize {
       let len = input.len();
       if len < CHUNK {
         return super::$prefix_len(input);
       }
-
-      let ptr = input.as_ptr();
-
       let first = super::$prefix_len(&input[..CLASS_PROBE]);
       if first != CLASS_PROBE {
         return first;
@@ -225,8 +249,9 @@ macro_rules! skip_ascii_class {
 
       // 2× unrolled: AND both match masks; all-ones ⟹ both chunks clean.
       while cur + 2 * CHUNK <= len {
-        let c0 = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-        let c1 = _mm_loadu_si128(ptr.add(cur + CHUNK) as *const __m128i);
+        let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
         let m0 = $mask(c0);
         let m1 = $mask(c1);
         let combined = movemask(_mm_and_si128(m0, m1));
@@ -242,7 +267,9 @@ macro_rules! skip_ascii_class {
       }
 
       while cur + CHUNK <= len {
-        let chunk = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
+        let Some(chunk) = load_at(input, cur) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
         let bits = movemask($mask(chunk));
         if bits != 0xFFFF {
           return cur + ((!bits) & 0xFFFF).trailing_zeros() as usize;
@@ -255,7 +282,9 @@ macro_rules! skip_ascii_class {
       }
 
       let overlap_start = len - CHUNK;
-      let chunk = _mm_loadu_si128(ptr.add(overlap_start) as *const __m128i);
+      let Some(chunk) = load_last(input) else {
+        return super::cold_prefix_len_with(input, super::$prefix_len);
+      };
       let bits = movemask($mask(chunk));
       let already = cur - overlap_start;
       let scan_mask = (!0u32) << already;
@@ -329,10 +358,12 @@ skip_ascii_class!(
 
 #[inline]
 #[target_feature(enable = "sse4.2")]
-pub(super) unsafe fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
+pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < CHUNK {
     return input
@@ -340,32 +371,35 @@ where
       .filter(|&&b| needles.tail_find(core::slice::from_ref(&b)).is_some())
       .count();
   }
-
-  let ptr = input.as_ptr();
   let mut count = 0usize;
   let mut cur = 0;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-    let c1 = _mm_loadu_si128(ptr.add(cur + CHUNK) as *const __m128i);
-    let m0 = movemask(needles.eq_any_mask_sse2(c0));
-    let m1 = movemask(needles.eq_any_mask_sse2(c1));
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return super::cold_count_matches(input, &needles);
+    };
+    let m0 = movemask(eq_any_mask_sse2(set, c0));
+    let m1 = movemask(eq_any_mask_sse2(set, c1));
     count += (m0 & 0xFFFF).count_ones() as usize;
     count += (m1 & 0xFFFF).count_ones() as usize;
     cur += 2 * CHUNK;
   }
 
   while cur + CHUNK <= len {
-    let chunk = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-    let bits = movemask(needles.eq_any_mask_sse2(chunk));
+    let Some(chunk) = load_at(input, cur) else {
+      return super::cold_count_matches(input, &needles);
+    };
+    let bits = movemask(eq_any_mask_sse2(set, chunk));
     count += (bits & 0xFFFF).count_ones() as usize;
     cur += CHUNK;
   }
 
   if cur < len {
     let overlap_start = len - CHUNK;
-    let chunk = _mm_loadu_si128(ptr.add(overlap_start) as *const __m128i);
-    let bits = movemask(needles.eq_any_mask_sse2(chunk));
+    let Some(chunk) = load_last(input) else {
+      return super::cold_count_matches(input, &needles);
+    };
+    let bits = movemask(eq_any_mask_sse2(set, chunk));
     let already = cur - overlap_start;
     let scan_mask = ((!0u32) << already) & 0xFFFF;
     count += (bits & scan_mask).count_ones() as usize;
@@ -376,10 +410,12 @@ where
 
 #[inline]
 #[target_feature(enable = "sse4.2")]
-pub(super) unsafe fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
+pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < CHUNK {
     let mut last = None;
@@ -390,16 +426,15 @@ where
     }
     return last;
   }
-
-  let ptr = input.as_ptr();
   let mut last: Option<usize> = None;
   let mut cur = 0;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-    let c1 = _mm_loadu_si128(ptr.add(cur + CHUNK) as *const __m128i);
-    let b0 = movemask(needles.eq_any_mask_sse2(c0)) & 0xFFFF;
-    let b1 = movemask(needles.eq_any_mask_sse2(c1)) & 0xFFFF;
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return super::cold_find_last(input, &needles);
+    };
+    let b0 = movemask(eq_any_mask_sse2(set, c0)) & 0xFFFF;
+    let b1 = movemask(eq_any_mask_sse2(set, c1)) & 0xFFFF;
     if b0 != 0 {
       last = Some(cur + (31 - b0.leading_zeros()) as usize);
     }
@@ -410,8 +445,10 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-    let bits = movemask(needles.eq_any_mask_sse2(chunk)) & 0xFFFF;
+    let Some(chunk) = load_at(input, cur) else {
+      return super::cold_find_last(input, &needles);
+    };
+    let bits = movemask(eq_any_mask_sse2(set, chunk)) & 0xFFFF;
     if bits != 0 {
       last = Some(cur + (31 - bits.leading_zeros()) as usize);
     }
@@ -420,8 +457,10 @@ where
 
   if cur < len {
     let overlap_start = len - CHUNK;
-    let chunk = _mm_loadu_si128(ptr.add(overlap_start) as *const __m128i);
-    let bits = movemask(needles.eq_any_mask_sse2(chunk));
+    let Some(chunk) = load_last(input) else {
+      return super::cold_find_last(input, &needles);
+    };
+    let bits = movemask(eq_any_mask_sse2(set, chunk));
     let already = cur - overlap_start;
     let scan_mask = ((!0u32) << already) & 0xFFFF;
     let hit_bits = bits & scan_mask;
@@ -437,17 +476,16 @@ where
 
 #[inline]
 #[target_feature(enable = "sse4.2")]
-pub(super) unsafe fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
+pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < CHUNK {
     return needles.tail_find(input);
   }
-
-  let ptr = input.as_ptr();
-
   if let Some(hit) = needles.tail_find(&input[..CHUNK]) {
     return Some(hit);
   }
@@ -455,10 +493,11 @@ where
   let mut cur = CHUNK;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-    let c1 = _mm_loadu_si128(ptr.add(cur + CHUNK) as *const __m128i);
-    let m0 = needles.eq_any_mask_sse2(c0);
-    let m1 = needles.eq_any_mask_sse2(c1);
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let m0 = eq_any_mask_sse2(set, c0);
+    let m1 = eq_any_mask_sse2(set, c1);
     let combined = movemask(_mm_or_si128(m0, m1));
     if combined != 0 {
       let b0 = movemask(m0);
@@ -472,8 +511,10 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-    let bits = movemask(needles.eq_any_mask_sse2(chunk));
+    let Some(chunk) = load_at(input, cur) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let bits = movemask(eq_any_mask_sse2(set, chunk));
     if bits != 0 {
       return Some(cur + bits.trailing_zeros() as usize);
     }
@@ -485,8 +526,10 @@ where
   }
 
   let overlap_start = len - CHUNK;
-  let chunk = _mm_loadu_si128(ptr.add(overlap_start) as *const __m128i);
-  let bits = movemask(needles.eq_any_mask_sse2(chunk));
+  let Some(chunk) = load_last(input) else {
+    return super::cold_tail_find(input, &needles);
+  };
+  let bits = movemask(eq_any_mask_sse2(set, chunk));
   let already = cur - overlap_start;
   let scan_mask = (!0u32) << already;
   let hit_bits = bits & scan_mask & 0xFFFF;
@@ -499,17 +542,16 @@ where
 
 #[inline]
 #[target_feature(enable = "sse4.2")]
-pub(super) unsafe fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
+pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < CHUNK {
     return needles.prefix_len(input);
   }
-
-  let ptr = input.as_ptr();
-
   let first = needles.prefix_len(&input[..CHUNK]);
   if first != CHUNK {
     return first;
@@ -518,10 +560,11 @@ where
   let mut cur = CHUNK;
 
   while cur + 2 * CHUNK <= len {
-    let c0 = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-    let c1 = _mm_loadu_si128(ptr.add(cur + CHUNK) as *const __m128i);
-    let m0 = needles.eq_any_mask_sse2(c0);
-    let m1 = needles.eq_any_mask_sse2(c1);
+    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let m0 = eq_any_mask_sse2(set, c0);
+    let m1 = eq_any_mask_sse2(set, c1);
     let combined = movemask(_mm_and_si128(m0, m1));
     if combined != 0xFFFF {
       let b0 = movemask(m0);
@@ -535,8 +578,10 @@ where
   }
 
   while cur + CHUNK <= len {
-    let chunk = _mm_loadu_si128(ptr.add(cur) as *const __m128i);
-    let bits = movemask(needles.eq_any_mask_sse2(chunk));
+    let Some(chunk) = load_at(input, cur) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let bits = movemask(eq_any_mask_sse2(set, chunk));
     if bits != 0xFFFF {
       return cur + ((!bits) & 0xFFFF).trailing_zeros() as usize;
     }
@@ -548,8 +593,10 @@ where
   }
 
   let overlap_start = len - CHUNK;
-  let chunk = _mm_loadu_si128(ptr.add(overlap_start) as *const __m128i);
-  let bits = movemask(needles.eq_any_mask_sse2(chunk));
+  let Some(chunk) = load_last(input) else {
+    return super::cold_prefix_len(input, &needles);
+  };
+  let bits = movemask(eq_any_mask_sse2(set, chunk));
   let already = cur - overlap_start;
   let scan_mask = (!0u32) << already;
   let non_match = (!bits) & scan_mask & 0xFFFF;

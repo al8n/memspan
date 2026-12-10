@@ -37,11 +37,24 @@
 //! them. Only [`all_256_bytes_classify_identically_past_the_probe`] crosses
 //! every byte value with an offset the vector loop actually classifies.
 //!
+//! Every sweep whose input is not already its own exact-size heap allocation,
+//! a slice of a longer buffer or a stack array, also scans a heap copy of it
+//! that ends where its allocation ends (`common::end_aligned`), with the same
+//! expected answer. A read past the end of a carved slice reads memory its
+//! buffer owns, which no tool can report, and memcheck does not see past the
+//! end of a stack array at all. Past the copy's end there is no allocation,
+//! and miri, ASan and memcheck each report the read. The alignment sweep's
+//! copies start at the same offset into their allocation as the carved slice
+//! does.
+//!
 //! Whichever backend the host dispatches to is the one under test. CI reaches
 //! the rest by re-running with `memspan_force_scalar`, `memspan_disable_avx512`
 //! and friends, and by running the x86 suite under Intel SDE and the wasm suite
 //! under wasmtime.
 
+mod common;
+
+use common::end_aligned;
 use memspan::skip;
 
 // ── oracles ──────────────────────────────────────────────────────────────────
@@ -217,6 +230,12 @@ const MAX_LEN: usize = 129;
 // `miri_schedule_reaches_every_path` asserts that, so the property is checked
 // rather than believed. Do not lower these numbers without re-running it, and
 // do not raise them back: the exhaustion they avoid is real.
+//
+// The end-aligned copies allocate once per case. Under this schedule that is
+// 1186 per class and 17790 across the fifteen, short of the 26560 that
+// `tests/skip_lexer_class.rs` allocates per case under Miri on i686 and passes
+// with. `tests/skip_ascii_classes.rs` keeps one copy per length instead,
+// because one per case there would be the 52283 that did exhaust it.
 
 /// Lengths swept by the boundary tests.
 ///
@@ -388,6 +407,10 @@ fn every_short_length_and_miss_position_agrees_with_the_oracle() {
     // address space on i686 — the only 32-bit target, and so the only one where
     // 4 GiB can run out. Miri does not aggressively reuse addresses, so the
     // count is what matters rather than the size. Coverage is identical.
+    //
+    // The end-aligned copies below are allocated per case all the same: each
+    // has to end where its own allocation does. Under the reduced Miri
+    // schedule that is 131 per class, not 4753.
     let mut buf = [fill; MAX_LEN];
 
     for len in sweep_lengths() {
@@ -408,6 +431,11 @@ fn every_short_length_and_miss_position_agrees_with_the_oracle() {
         oracle(all_match, member),
         "{name}: run reaching the slice end, len={len}"
       );
+      assert_eq!(
+        scanner(&end_aligned(all_match, 0)),
+        len,
+        "{name}: run reaching the allocation's end, len={len}"
+      );
 
       for miss_pos in miss_positions(len) {
         buf[miss_pos] = miss;
@@ -422,6 +450,11 @@ fn every_short_length_and_miss_position_agrees_with_the_oracle() {
           oracle(input, member),
           "{name}: len={len}, miss_pos={miss_pos}"
         );
+        assert_eq!(
+          scanner(&end_aligned(input, 0)),
+          miss_pos,
+          "{name}: end-aligned, len={len}, miss_pos={miss_pos}"
+        );
         buf[miss_pos] = fill;
       }
     }
@@ -430,6 +463,8 @@ fn every_short_length_and_miss_position_agrees_with_the_oracle() {
 
 /// The same sweep, but every slice is carved out of a larger allocation at a
 /// different offset, so no kernel can rely on the base pointer's alignment.
+/// Each case's end-aligned copy starts at the same offset into its own
+/// allocation.
 #[test]
 fn every_alignment_agrees_with_the_oracle() {
   for &Class {
@@ -457,6 +492,12 @@ fn every_alignment_agrees_with_the_oracle() {
             scanner(input),
             oracle(input, member),
             "{name}: offset={offset}, len={len}, miss_pos={miss_pos:?}"
+          );
+          let exact = end_aligned(input, offset);
+          assert_eq!(
+            scanner(&exact[offset..]),
+            oracle(input, member),
+            "{name}: end-aligned, offset={offset}, len={len}, miss_pos={miss_pos:?}"
           );
         }
       }
@@ -510,7 +551,9 @@ fn pseudorandom_long_inputs_agree_with_the_oracle() {
 
         // Also drive the scanner the way a lexer does: from every cursor
         // position, so the run being asked about is short while the slice
-        // stays long.
+        // stays long. Each cursor also scans the same tail of an end-aligned
+        // copy, every one of which ends where the copy's allocation does.
+        let exact = end_aligned(input, 0);
         let mut pos = 0usize;
         while pos < input.len() {
           let tail = &input[pos..];
@@ -518,6 +561,11 @@ fn pseudorandom_long_inputs_agree_with_the_oracle() {
             scanner(tail),
             oracle(tail, member),
             "{name}: sweep at pos={pos}, len={len}, round={round}"
+          );
+          assert_eq!(
+            scanner(&exact[pos..]),
+            oracle(tail, member),
+            "{name}: end-aligned sweep at pos={pos}, len={len}, round={round}"
           );
           pos += scanner(tail) + 1;
         }
@@ -559,6 +607,11 @@ fn fully_random_bytes_agree_with_the_oracle() {
         oracle(input, member),
         "{name}: random bytes, len={len}"
       );
+      assert_eq!(
+        scanner(&end_aligned(input, 0)),
+        oracle(input, member),
+        "{name}: random bytes, end-aligned, len={len}"
+      );
     }
   }
 }
@@ -595,6 +648,11 @@ fn all_256_bytes_classify_identically_at_the_head() {
         got != 0,
         member(byte),
         "{name}: byte={byte:#04x} membership disagrees"
+      );
+      assert_eq!(
+        scanner(&end_aligned(input, 0)),
+        got,
+        "{name}: byte={byte:#04x} at head, end-aligned"
       );
     }
   }

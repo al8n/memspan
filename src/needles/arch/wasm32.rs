@@ -1,5 +1,7 @@
 use core::arch::wasm32::*;
 
+use crate::needles::NeedleSet;
+
 /// Returns a `v128` where each byte lane is `0xFF` if the byte in `chunk`
 /// matches any needle, or `0x00` otherwise.
 #[inline(always)]
@@ -56,4 +58,31 @@ pub(in crate::needles) fn eq_any_mask_const_simd128<const N: usize>(
 #[inline(always)]
 pub(in crate::needles) fn high_bit_mask(chunk: v128) -> v128 {
   i8x16_lt(chunk, i8x16_splat(0))
+}
+
+/// The SIMD128 mask of `needles` over `chunk`: `0xFF` in each lane whose byte
+/// is a needle, and in each non-ASCII lane when the set says so; `0x00`
+/// elsewhere.
+///
+/// `#[inline(always)]` so that it inlines into the kernel that calls it once
+/// per chunk, leaving no call in the vector loop.
+#[inline(always)]
+pub(crate) fn eq_any_mask_simd128(set: NeedleSet<'_>, chunk: v128) -> v128 {
+  let mask = match set.bytes() {
+    [] => eq_any_mask_const_simd128(chunk, []),
+    [a] => eq_any_mask_const_simd128(chunk, [*a]),
+    [a, b] => eq_any_mask_const_simd128(chunk, [*a, *b]),
+    [a, b, c] => eq_any_mask_const_simd128(chunk, [*a, *b, *c]),
+    [a, b, c, d] => eq_any_mask_const_simd128(chunk, [*a, *b, *c, *d]),
+    [a, b, c, d, e] => eq_any_mask_const_simd128(chunk, [*a, *b, *c, *d, *e]),
+    [a, b, c, d, e, f] => eq_any_mask_const_simd128(chunk, [*a, *b, *c, *d, *e, *f]),
+    [a, b, c, d, e, f, g] => eq_any_mask_const_simd128(chunk, [*a, *b, *c, *d, *e, *f, *g]),
+    [a, b, c, d, e, f, g, h] => eq_any_mask_const_simd128(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
+    many => eq_any_mask_dynamic_simd128(chunk, many),
+  };
+  if set.non_ascii() {
+    v128_or(mask, high_bit_mask(chunk))
+  } else {
+    mask
+  }
 }

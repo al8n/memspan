@@ -1,9 +1,9 @@
-#![allow(unsafe_op_in_unsafe_fn)]
-
 #[cfg(target_arch = "x86")]
 use core::arch::x86::*;
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
+
+use crate::needles::NeedleSet;
 
 // ── SSE2 / SSE4.2  (128-bit, __m128i) ───────────────────────────────────────
 
@@ -14,10 +14,7 @@ use core::arch::x86_64::*;
 /// 8 elements where a const-unrolled tree is not available.
 #[inline]
 #[target_feature(enable = "sse2")]
-pub(in crate::needles) unsafe fn eq_any_mask_dynamic_sse2(
-  chunk: __m128i,
-  needles: &[u8],
-) -> __m128i {
+pub(in crate::needles) fn eq_any_mask_dynamic_sse2(chunk: __m128i, needles: &[u8]) -> __m128i {
   let mut acc = _mm_setzero_si128();
   for &n in needles {
     acc = _mm_or_si128(acc, _mm_cmpeq_epi8(chunk, _mm_set1_epi8(n as i8)));
@@ -28,7 +25,7 @@ pub(in crate::needles) unsafe fn eq_any_mask_dynamic_sse2(
 /// Const-dispatch variant: unrolled balanced OR tree for 0–8 needles.
 #[inline]
 #[target_feature(enable = "sse2")]
-pub(in crate::needles) unsafe fn eq_any_mask_const_sse2<const N: usize>(
+pub(in crate::needles) fn eq_any_mask_const_sse2<const N: usize>(
   chunk: __m128i,
   needles: [u8; N],
 ) -> __m128i {
@@ -88,7 +85,7 @@ pub(in crate::needles) unsafe fn eq_any_mask_const_sse2<const N: usize>(
 /// signed compare against zero (`pcmpgtb`) is the whole test.
 #[inline]
 #[target_feature(enable = "sse2")]
-pub(in crate::needles) unsafe fn high_bit_mask_sse2(chunk: __m128i) -> __m128i {
+pub(in crate::needles) fn high_bit_mask_sse2(chunk: __m128i) -> __m128i {
   _mm_cmplt_epi8(chunk, _mm_setzero_si128())
 }
 
@@ -99,10 +96,7 @@ pub(in crate::needles) unsafe fn high_bit_mask_sse2(chunk: __m128i) -> __m128i {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(in crate::needles) unsafe fn eq_any_mask_dynamic_avx2(
-  chunk: __m256i,
-  needles: &[u8],
-) -> __m256i {
+pub(in crate::needles) fn eq_any_mask_dynamic_avx2(chunk: __m256i, needles: &[u8]) -> __m256i {
   let mut acc = _mm256_setzero_si256();
   for &n in needles {
     acc = _mm256_or_si256(acc, _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(n as i8)));
@@ -114,7 +108,7 @@ pub(in crate::needles) unsafe fn eq_any_mask_dynamic_avx2(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(in crate::needles) unsafe fn eq_any_mask_const_avx2<const N: usize>(
+pub(in crate::needles) fn eq_any_mask_const_avx2<const N: usize>(
   chunk: __m256i,
   needles: [u8; N],
 ) -> __m256i {
@@ -172,7 +166,7 @@ pub(in crate::needles) unsafe fn eq_any_mask_const_avx2<const N: usize>(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2")]
-pub(in crate::needles) unsafe fn high_bit_mask_avx2(chunk: __m256i) -> __m256i {
+pub(in crate::needles) fn high_bit_mask_avx2(chunk: __m256i) -> __m256i {
   _mm256_cmpgt_epi8(_mm256_setzero_si256(), chunk)
 }
 
@@ -184,7 +178,7 @@ pub(in crate::needles) unsafe fn high_bit_mask_avx2(chunk: __m256i) -> __m256i {
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx512bw")]
-pub(in crate::needles) unsafe fn eq_any_mask_dynamic_avx512(chunk: __m512i, needles: &[u8]) -> u64 {
+pub(in crate::needles) fn eq_any_mask_dynamic_avx512(chunk: __m512i, needles: &[u8]) -> u64 {
   let mut acc: u64 = 0;
   for &n in needles {
     acc |= _mm512_cmpeq_epi8_mask(chunk, _mm512_set1_epi8(n as i8));
@@ -196,7 +190,7 @@ pub(in crate::needles) unsafe fn eq_any_mask_dynamic_avx512(chunk: __m512i, need
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx512bw")]
-pub(in crate::needles) unsafe fn eq_any_mask_const_avx512<const N: usize>(
+pub(in crate::needles) fn eq_any_mask_const_avx512<const N: usize>(
   chunk: __m512i,
   needles: [u8; N],
 ) -> u64 {
@@ -225,6 +219,149 @@ pub(in crate::needles) unsafe fn eq_any_mask_const_avx512<const N: usize>(
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx512bw")]
-pub(in crate::needles) unsafe fn high_bit_mask_avx512(chunk: __m512i) -> u64 {
+pub(in crate::needles) fn high_bit_mask_avx512(chunk: __m512i) -> u64 {
   _mm512_movepi8_mask(chunk)
+}
+
+// ── The mask of a needle set, per tier ──────────────────────────────────────
+//
+// The kernels in `crate::skip` read a needle set's mask through these, once
+// per chunk. Each is `#[inline(always)]` with no `#[target_feature]` of its
+// own, so it inlines into the kernel that calls it, and the tier's helpers
+// above then inline into that kernel as well, leaving no call in the vector
+// loop. A `#[target_feature]` function cannot be `#[inline(always)]`, and left
+// to the inliner, the slice form, with its ten arms, would stay a call.
+
+/// The SSE2 mask of `needles` over `chunk`: `0xFF` in each lane whose byte is a
+/// needle, and in each non-ASCII lane when the set says so; `0x00` elsewhere.
+#[inline(always)]
+pub(crate) fn eq_any_mask_sse2(set: NeedleSet<'_>, chunk: __m128i) -> __m128i {
+  // SAFETY: this module compiles only where `target_feature = "sse2"` holds for
+  // the whole build (`needles/arch.rs`), so every CPU this code runs on has
+  // SSE2, and SSE2 is all the helpers called here need.
+  unsafe {
+    let mask = match set.bytes() {
+      [] => _mm_setzero_si128(),
+      [a] => eq_any_mask_const_sse2(chunk, [*a]),
+      [a, b] => eq_any_mask_const_sse2(chunk, [*a, *b]),
+      [a, b, c] => eq_any_mask_const_sse2(chunk, [*a, *b, *c]),
+      [a, b, c, d] => eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d]),
+      [a, b, c, d, e] => eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e]),
+      [a, b, c, d, e, f] => eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f]),
+      [a, b, c, d, e, f, g] => eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f, *g]),
+      [a, b, c, d, e, f, g, h] => eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
+      many => eq_any_mask_dynamic_sse2(chunk, many),
+    };
+    if set.non_ascii() {
+      _mm_or_si128(mask, high_bit_mask_sse2(chunk))
+    } else {
+      mask
+    }
+  }
+}
+
+#[cfg(target_arch = "x86_64")]
+pub(crate) use token::{Avx2, Avx512};
+
+/// The proof tokens, in a module of their own: outside it nothing can build one
+/// except through its `new`.
+#[cfg(target_arch = "x86_64")]
+mod token {
+  /// Proof that the CPU has AVX2, for `eq_any_mask_avx2`.
+  ///
+  /// [`Avx2::new`] is the only constructor, and it is a `#[target_feature(enable
+  /// = "avx2")]` function: the compiler lets code call it without `unsafe` only
+  /// from functions compiled with AVX2. So a value exists only where AVX2 is
+  /// present. It is zero-sized and free to pass.
+  ///
+  /// A token proves exactly its constructor's features: a kernel that needs
+  /// more needs a token of its own.
+  #[derive(Clone, Copy)]
+  pub(crate) struct Avx2 {
+    _proof: (),
+  }
+
+  impl Avx2 {
+    /// The proof, made inside code that already runs with AVX2.
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(crate) fn new() -> Self {
+      Self { _proof: () }
+    }
+  }
+
+  /// Proof that the CPU has AVX-512BW, for `eq_any_mask_avx512`, as [`Avx2`]
+  /// is for AVX2.
+  #[derive(Clone, Copy)]
+  pub(crate) struct Avx512 {
+    _proof: (),
+  }
+
+  impl Avx512 {
+    /// The proof, made inside code that already runs with AVX-512BW.
+    #[inline]
+    #[target_feature(enable = "avx512bw")]
+    pub(crate) fn new() -> Self {
+      Self { _proof: () }
+    }
+  }
+}
+
+/// The AVX2 mask of `needles` over `chunk`, as [`eq_any_mask_sse2`] is for
+/// SSE2. The [`Avx2`] proves the CPU has AVX2, so this stays safe and
+/// `#[inline(always)]`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn eq_any_mask_avx2(_avx2: Avx2, set: NeedleSet<'_>, chunk: __m256i) -> __m256i {
+  // SAFETY: an `Avx2` exists only where the CPU has AVX2 (see `Avx2::new`),
+  // and AVX2 is all the helpers called here need.
+  unsafe {
+    let mask = match set.bytes() {
+      [] => _mm256_setzero_si256(),
+      [a] => eq_any_mask_const_avx2(chunk, [*a]),
+      [a, b] => eq_any_mask_const_avx2(chunk, [*a, *b]),
+      [a, b, c] => eq_any_mask_const_avx2(chunk, [*a, *b, *c]),
+      [a, b, c, d] => eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d]),
+      [a, b, c, d, e] => eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e]),
+      [a, b, c, d, e, f] => eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e, *f]),
+      [a, b, c, d, e, f, g] => eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e, *f, *g]),
+      [a, b, c, d, e, f, g, h] => eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
+      many => eq_any_mask_dynamic_avx2(chunk, many),
+    };
+    if set.non_ascii() {
+      _mm256_or_si256(mask, high_bit_mask_avx2(chunk))
+    } else {
+      mask
+    }
+  }
+}
+
+/// The AVX-512BW mask of `needles` over `chunk`, as a bitmask: bit `i` is set
+/// when byte lane `i` is a needle, or is non-ASCII and the set says so. The
+/// [`Avx512`] proves the CPU has AVX-512BW, so this stays safe and
+/// `#[inline(always)]`.
+#[cfg(target_arch = "x86_64")]
+#[inline(always)]
+pub(crate) fn eq_any_mask_avx512(_avx512: Avx512, set: NeedleSet<'_>, chunk: __m512i) -> u64 {
+  // SAFETY: an `Avx512` exists only where the CPU has AVX-512BW (see
+  // `Avx512::new`), and AVX-512BW is all the helpers called here need.
+  unsafe {
+    let mask = match set.bytes() {
+      [] => 0,
+      [a] => eq_any_mask_const_avx512(chunk, [*a]),
+      [a, b] => eq_any_mask_const_avx512(chunk, [*a, *b]),
+      [a, b, c] => eq_any_mask_const_avx512(chunk, [*a, *b, *c]),
+      [a, b, c, d] => eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d]),
+      [a, b, c, d, e] => eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e]),
+      [a, b, c, d, e, f] => eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e, *f]),
+      [a, b, c, d, e, f, g] => eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e, *f, *g]),
+      [a, b, c, d, e, f, g, h] => eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e, *f, *g, *h]),
+      many => eq_any_mask_dynamic_avx512(chunk, many),
+    };
+    if set.non_ascii() {
+      mask | high_bit_mask_avx512(chunk)
+    } else {
+      mask
+    }
+  }
 }

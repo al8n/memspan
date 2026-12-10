@@ -42,19 +42,28 @@
 //! answered by the scalar probe before any vector code runs. Every sweep fills
 //! with `0x7F`, so each lane a mask classifies must at least let that byte pass.
 //!
-//! Whichever backend the host dispatches to is the one under test. The
-//! forced-scalar and SSE4.2-max runs live in `.github/workflows/coverage.yml`
-//! (lines 92-118: the `macos-aarch64-scalar`, `linux-x86_64-sse42-max` and
-//! `linux-x86_64-scalar` legs), not in `ci.yml`. The no-std legs of `ci.yml`'s
-//! `--feature-powerset` test job are the de-facto x86 scalar run: without
-//! `std` the x86 tiers are detected at compile time, and the default targets
-//! enable none of them. Two seams predate this test and stay outside `ci.yml`:
-//! the i686 SSE2 mask is only ever compiled, never run, and the SSE4.2
-//! 2x-unrolled loop runs only in coverage's `sse42-max` leg, because every other
-//! x86 runner takes AVX2 at the lengths that reach it.
+//! Every input is a slice of a longer buffer, so each is also scanned as a heap
+//! copy that ends where its allocation ends (`common::end_aligned`), with the
+//! same expected answer: a read past the end of the slice reads memory its
+//! buffer owns, which no tool can report, while past the copy's end there is
+//! no allocation, and miri, ASan and memcheck each report the read. The
+//! alignment sweep's copies start at the same offset into their allocation as
+//! the carved slice does.
+//!
+//! Whichever backend the host dispatches to is the one under test. `ci.yml`
+//! pins the others, each leg asserting its tier first: `asan` runs this suite
+//! at the scalar, SSE4.2 and AVX2 tiers and on NEON, `test-sde` under an
+//! emulated CPU for each x86 tier, and `miri-tier` at each x86_64 tier.
+//! `.github/workflows/coverage.yml` has forced-scalar and SSE4.2-max legs of
+//! its own (the `macos-aarch64-scalar`, `linux-x86_64-sse42-max` and
+//! `linux-x86_64-scalar` legs). One seam predates this test and stays outside
+//! them all: the i686 SSE2 mask is only ever compiled, never run.
+
+mod common;
 
 use core::fmt;
 
+use common::end_aligned;
 use memspan::skip_until_or_non_ascii;
 
 // ── oracle and cases ─────────────────────────────────────────────────────────
@@ -190,9 +199,23 @@ fn needle_for(case: &Case, pos: usize) -> Option<u8> {
 /// Checks one input: first that it holds exactly the first hit the sweep
 /// planted, which pins the shared buffer (a byte left behind by an earlier step
 /// would change the input without either side noticing), then that the public
-/// function agrees with the oracle.
+/// function agrees with the oracle, on the input and on an end-aligned copy of
+/// it.
 #[track_caller]
 fn check(case: &Case, input: &[u8], planted: Option<usize>, what: fmt::Arguments<'_>) {
+  check_at(case, input, 0, planted, what);
+}
+
+/// [`check`], with the end-aligned copy starting `offset` bytes into its own
+/// allocation, where the carved input starts `offset` bytes into its buffer.
+#[track_caller]
+fn check_at(
+  case: &Case,
+  input: &[u8],
+  offset: usize,
+  planted: Option<usize>,
+  what: fmt::Arguments<'_>,
+) {
   let name = case.name;
   let want = oracle(input, case.needles);
   assert_eq!(
@@ -200,6 +223,12 @@ fn check(case: &Case, input: &[u8], planted: Option<usize>, what: fmt::Arguments
     "{name}: the input does not hold what the sweep planted ({what})"
   );
   assert_eq!((case.scan)(input), want, "{name}: {what}");
+  let copy = end_aligned(input, offset);
+  assert_eq!(
+    (case.scan)(&copy[offset..]),
+    want,
+    "{name}: {what}, end-aligned at offset {offset}"
+  );
 }
 
 // ── volume under Miri ────────────────────────────────────────────────────────
@@ -213,6 +242,12 @@ fn check(case: &Case, input: &[u8], planted: Option<usize>, what: fmt::Arguments
 // each backend width — not every input. `miri_schedule_reaches_every_path`
 // checks that it does. Every sweep below reuses one buffer per case instead of
 // allocating per step, which is what exhausted Miri's address space on i686.
+//
+// The end-aligned copies are the exception: each has to end where its own
+// allocation does, so every input the sweeps build gets one. Under this
+// schedule that is 3410 copies across the eleven cases, short of the 26560
+// that `tests/skip_lexer_class.rs` allocates per case under Miri on i686 and
+// passes with.
 
 /// Longest slice the structured sweeps build.
 const MAX_LEN: usize = 200;
@@ -519,7 +554,8 @@ fn every_length_and_first_hit_agrees_with_the_oracle() {
 }
 
 /// A reduced sweep over slices carved at every offset of a larger allocation,
-/// so no kernel can rely on the alignment of its base pointer.
+/// so no kernel can rely on the alignment of its base pointer. Each end-aligned
+/// copy starts at the same offset into its own allocation.
 #[test]
 fn every_alignment_agrees_with_the_oracle() {
   for case in CASES {
@@ -528,9 +564,10 @@ fn every_alignment_agrees_with_the_oracle() {
     for offset in alignment_offsets() {
       for &len in alignment_lengths() {
         let end = offset + len;
-        check(
+        check_at(
           case,
           &backing[offset..end],
+          offset,
           None,
           format_args!("offset={offset}, len={len}, no hit"),
         );
@@ -542,18 +579,20 @@ fn every_alignment_agrees_with_the_oracle() {
           let at = offset + pos;
 
           backing[at] = HIGH_NON_ASCII;
-          check(
+          check_at(
             case,
             &backing[offset..end],
+            offset,
             Some(pos),
             format_args!("offset={offset}, len={len}, non-ASCII at {pos}"),
           );
 
           if let Some(needle) = needle_for(case, pos) {
             backing[at] = needle;
-            check(
+            check_at(
               case,
               &backing[offset..end],
+              offset,
               Some(pos),
               format_args!("offset={offset}, len={len}, needle {needle:#04x} at {pos}"),
             );
@@ -612,6 +651,11 @@ fn all_256_bytes_agree_past_the_probe_on_every_tier() {
             if member { Some(pos) } else { None },
             "{name}: byte={byte:#04x} at pos={pos}, len={len}, membership"
           );
+          assert_eq!(
+            (case.scan)(&end_aligned(input, 0)),
+            got,
+            "{name}: byte={byte:#04x} at pos={pos}, len={len}, end-aligned"
+          );
         }
         buf[pos] = FILL;
       }
@@ -660,8 +704,11 @@ fn pseudorandom_inputs_and_cursor_walks_agree_with_the_oracle() {
 
         // The first step scans the whole input; each later one starts just
         // past the previous hit, so the slice stays long while the run it
-        // asks about is short.
+        // asks about is short. Each cursor also scans the same tail of an
+        // end-aligned copy, every one of which ends where the copy's
+        // allocation does.
         let input = &buf[..len];
+        let exact = end_aligned(input, 0);
         let mut pos = 0usize;
         while pos < len {
           let tail = &input[pos..];
@@ -670,6 +717,11 @@ fn pseudorandom_inputs_and_cursor_walks_agree_with_the_oracle() {
             got,
             oracle(tail, case.needles),
             "{name}: len={len}, round={round}, cursor={pos}"
+          );
+          assert_eq!(
+            (case.scan)(&exact[pos..]),
+            got,
+            "{name}: len={len}, round={round}, cursor={pos}, end-aligned"
           );
           let Some(hit) = got else {
             break;

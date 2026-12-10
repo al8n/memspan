@@ -19,7 +19,7 @@ fn build(len: usize, hit_byte: u8) -> Vec<u8> {
 
 // ── [u8; N] fixed-array needle tests ─────────────────────────────────────────
 // Each call with len >= 16 reaches the NEON path and exercises
-// [u8; N]::eq_any_mask_neon → aarch64::eq_any_mask_const(N).
+// the crate-internal eq_any_mask_neon → aarch64::eq_any_mask_const(N).
 // Each call with len < 16 reaches [u8; N]::tail_find / prefix_len.
 
 #[test]
@@ -129,7 +129,7 @@ fn fixed_array_prefix_len_n8() {
 }
 
 // ── &[u8] slice needle tests ──────────────────────────────────────────────────
-// Long inputs (>= 16) reach [u8]::eq_any_mask_neon; short inputs reach
+// Long inputs (>= 16) reach the crate-internal eq_any_mask_neon; short inputs reach
 // [u8]::tail_find / prefix_len.  Both paths have per-arm matches in needles.rs.
 
 #[test]
@@ -138,7 +138,7 @@ fn slice_n1_skip_until() {
   // short (scalar tail_find [a] arm)
   assert_eq!(skip::skip_until(b"zzX", n), Some(2));
   assert_eq!(skip::skip_until(b"zzz", n), None);
-  // long (NEON eq_any_mask_neon [a] arm)
+  // long (NEON eq_any_mask_neon, [a] arm)
   for len in [16usize, 32, 64] {
     let input = build(len, b'X');
     assert_eq!(skip::skip_until(&input, n), Some(len - 1), "len={len}");
@@ -172,7 +172,7 @@ fn slice_n6_skip_until() {
   // short → [u8]::tail_find [a,b,c,d,e,f] arm
   assert_eq!(skip::skip_until(b"zzF", n), Some(2));
   assert_eq!(skip::skip_until(b"zzz", n), None);
-  // long → [u8]::eq_any_mask_neon [a,b,c,d,e,f] arm
+  // long → eq_any_mask_neon [a,b,c,d,e,f] arm
   for len in [16usize, 32, 64] {
     let input = build(len, b'F');
     assert_eq!(skip::skip_until(&input, n), Some(len - 1), "len={len}");
@@ -267,8 +267,8 @@ fn ref_delegation_count_find() {
 }
 
 // ── N=0 via count_matches (no needle-count guard in the aarch64 dispatcher) ──
-// This reaches eq_any_mask_neon with [u8; 0], covering the N=0 arm in
-// aarch64::eq_any_mask_const that is otherwise unreachable via skip_until.
+// This reaches the crate-internal eq_any_mask_neon with [u8; 0], covering the N=0
+// arm in aarch64::eq_any_mask_const that is otherwise unreachable via skip_until.
 #[test]
 fn count_matches_zero_needle_array() {
   let n: [u8; 0] = [];

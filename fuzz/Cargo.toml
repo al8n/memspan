@@ -1,0 +1,54 @@
+[package]
+name = "memspan-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+memspan = { path = ".." }
+
+# One binary per target; `cargo fuzz list` reads them from here. Each checks a
+# public scan against a plain scan written inside the target, on a haystack
+# copied into a heap allocation that ends where the haystack does.
+
+[[bin]]
+name = "skip_until"
+path = "fuzz_targets/skip_until.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "skip_while"
+path = "fuzz_targets/skip_while.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "skip_ascii"
+path = "fuzz_targets/skip_ascii.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "skip_until_or_non_ascii"
+path = "fuzz_targets/skip_until_or_non_ascii.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "skip_class"
+path = "fuzz_targets/skip_class.rs"
+test = false
+doc = false
+bench = false
+
+# Standalone: a workspace of its own, so no build of memspan compiles it.
+[workspace]

@@ -2,12 +2,182 @@
 pub mod arch;
 
 mod sealed {
-  pub trait Sealed {}
+  /// Makes [`Sealed`]'s methods uncallable outside the crate. A caller there
+  /// can reach them through a `T: Needles` bound, but cannot name or build a
+  /// `Seal`, so it cannot pass one: the methods stay implementation detail, not
+  /// part of the public API.
+  #[derive(Clone, Copy)]
+  #[cfg_attr(
+    not(any(
+      all(target_arch = "aarch64", target_feature = "neon"),
+      all(
+        any(target_arch = "x86", target_arch = "x86_64"),
+        target_feature = "sse2"
+      ),
+      all(target_arch = "wasm32", target_feature = "simd128"),
+    )),
+    allow(
+      dead_code,
+      reason = "no SIMD tier builds here, so nothing reads a needle set's bytes"
+    )
+  )]
+  pub struct Seal(());
 
-  impl<T> Sealed for &T where T: Sealed + ?Sized {}
-  impl Sealed for u8 {}
-  impl Sealed for [u8] {}
-  impl<const N: usize> Sealed for [u8; N] {}
+  /// The one [`Seal`], for the crate's own calls: the per-tier mask modules in
+  /// [`super::arch`], so it is gated on the union of their gates.
+  #[cfg(any(
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(
+      any(target_arch = "x86", target_arch = "x86_64"),
+      target_feature = "sse2"
+    ),
+    all(target_arch = "wasm32", target_feature = "simd128"),
+  ))]
+  pub(crate) const SEAL: Seal = Seal(());
+
+  /// Seals [`Needles`](super::Needles), and carries what the per-tier mask
+  /// functions in [`super::arch`] read from a needle set.
+  ///
+  /// Both methods are required, so a forwarding impl cannot forget one.
+  pub trait Sealed {
+    /// The needle bytes, in the order the set holds them.
+    fn bytes(&self, seal: Seal) -> &[u8];
+
+    /// Whether every non-ASCII byte (`0x80..=0xFF`) matches too.
+    fn non_ascii(&self, seal: Seal) -> bool;
+  }
+
+  impl<T> Sealed for &T
+  where
+    T: Sealed + ?Sized,
+  {
+    #[inline(always)]
+    fn bytes(&self, seal: Seal) -> &[u8] {
+      (**self).bytes(seal)
+    }
+
+    #[inline(always)]
+    fn non_ascii(&self, seal: Seal) -> bool {
+      (**self).non_ascii(seal)
+    }
+  }
+
+  impl Sealed for u8 {
+    #[inline(always)]
+    fn bytes(&self, _: Seal) -> &[u8] {
+      core::slice::from_ref(self)
+    }
+
+    #[inline(always)]
+    fn non_ascii(&self, _: Seal) -> bool {
+      false
+    }
+  }
+
+  impl Sealed for [u8] {
+    #[inline(always)]
+    fn bytes(&self, _: Seal) -> &[u8] {
+      self
+    }
+
+    #[inline(always)]
+    fn non_ascii(&self, _: Seal) -> bool {
+      false
+    }
+  }
+
+  impl<const N: usize> Sealed for [u8; N] {
+    #[inline(always)]
+    fn bytes(&self, _: Seal) -> &[u8] {
+      self
+    }
+
+    #[inline(always)]
+    fn non_ascii(&self, _: Seal) -> bool {
+      false
+    }
+  }
+}
+
+/// What the per-tier masks read from a needle set: its bytes and whether every
+/// non-ASCII byte matches too.
+///
+/// A kernel resolves it once, on entry, and hands it to the mask of every chunk.
+/// For a concrete needle type the two reads inline to constants. For a `&dyn
+/// Needles` they are two virtual calls per kernel call rather than per chunk.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+#[derive(Clone, Copy)]
+pub(crate) struct NeedleSet<'a> {
+  bytes: &'a [u8],
+  non_ascii: bool,
+}
+
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+impl<'a> NeedleSet<'a> {
+  /// Resolves `needles` once.
+  #[inline(always)]
+  pub(crate) fn of<Nd: Needles + ?Sized>(needles: &'a Nd) -> Self {
+    Self {
+      bytes: needles.bytes(sealed::SEAL),
+      non_ascii: needles.non_ascii(sealed::SEAL),
+    }
+  }
+
+  /// The needle bytes.
+  #[inline(always)]
+  pub(crate) const fn bytes(self) -> &'a [u8] {
+    self.bytes
+  }
+
+  /// Whether every non-ASCII byte matches too.
+  #[inline(always)]
+  pub(crate) const fn non_ascii(self) -> bool {
+    self.non_ascii
+  }
+}
+
+/// Whether `byte` is one of `needles`.
+///
+/// Eight needles at a time, as one `u64`: a needle equal to `byte` is a zero
+/// byte of `word ^ splat`, and the has-zero-byte test below is exact for
+/// whether one exists. A byte-at-a-time scan made sets of 52 to 63 needles up
+/// to five times slower than core's `memchr`.
+///
+/// Not `<[u8]>::contains` itself: it reaches core's `memchr_aligned`, which is
+/// not `#[inline]`, so a caller's link-time panic-freedom proof could not see
+/// through it. This is inline and panic-free.
+#[inline(always)]
+#[allow(
+  clippy::manual_contains,
+  reason = "`<[u8]>::contains` reaches core's non-`#[inline]` `memchr_aligned`"
+)]
+fn holds(needles: &[u8], byte: u8) -> bool {
+  const ONES: u64 = u64::from_ne_bytes([0x01; 8]);
+  const HIGHS: u64 = u64::from_ne_bytes([0x80; 8]);
+  let splat = ONES.wrapping_mul(u64::from(byte));
+  let (words, rest) = needles.as_chunks::<8>();
+  for word in words {
+    // A zero byte of `x` is a needle equal to `byte`.
+    let x = u64::from_ne_bytes(*word) ^ splat;
+    if x.wrapping_sub(ONES) & !x & HIGHS != 0 {
+      return true;
+    }
+  }
+  rest.iter().any(|&needle| needle == byte)
 }
 
 macro_rules! tail_find_fixed {
@@ -79,7 +249,7 @@ pub trait Needles: sealed::Sealed {
   ///
   /// This is the scalar primitive that backs [`crate::skip::skip_until`]'s
   /// fallback path. Uses an unrolled per-byte loop that LLVM auto-vectorizes
-  /// well for 1–8 needles; falls back to a per-byte `contains` check beyond 8.
+  /// well for 1–8 needles; beyond 8 it checks each byte against the whole set.
   ///
   /// Calling this directly bypasses the per-call dispatcher overhead in
   /// [`crate::skip::skip_until`] (one length check + one runtime feature
@@ -94,8 +264,8 @@ pub trait Needles: sealed::Sealed {
   ///
   /// This is the scalar primitive that backs [`crate::skip::skip_while`]'s
   /// fallback path. For 1 needle and for 2–8 needle sets it uses tight,
-  /// LLVM-auto-vectorized per-byte loops; for >8 needles it falls back to a
-  /// per-byte `contains` check.
+  /// LLVM-auto-vectorized per-byte loops; for >8 needles it checks each byte
+  /// against the whole set.
   ///
   /// Calling this directly bypasses the per-call dispatcher overhead in
   /// [`crate::skip::skip_while`]. That overhead is structural — the
@@ -106,40 +276,6 @@ pub trait Needles: sealed::Sealed {
   /// already chunking elsewhere), calling `prefix_len` directly here recovers
   /// roughly 1.7× throughput at len=16. Prefer the dispatcher for general use.
   fn prefix_len(&self, input: &[u8]) -> usize;
-
-  /// Returns a NEON byte mask where matching lanes are `0xFF` and non-matching
-  /// lanes are `0x00`.
-  #[cfg(target_arch = "aarch64")]
-  fn eq_any_mask_neon(
-    &self,
-    chunk: core::arch::aarch64::uint8x16_t,
-  ) -> core::arch::aarch64::uint8x16_t;
-
-  /// Returns an SSE2 byte mask (`__m128i`) where matching lanes are `0xFF` and
-  /// non-matching lanes are `0x00`.
-  #[cfg(target_arch = "x86")]
-  fn eq_any_mask_sse2(&self, chunk: core::arch::x86::__m128i) -> core::arch::x86::__m128i;
-
-  /// Returns an SSE2 byte mask (`__m128i`) where matching lanes are `0xFF` and
-  /// non-matching lanes are `0x00`.
-  #[cfg(target_arch = "x86_64")]
-  fn eq_any_mask_sse2(&self, chunk: core::arch::x86_64::__m128i) -> core::arch::x86_64::__m128i;
-
-  /// Returns an AVX2 byte mask (`__m256i`) where matching lanes are `0xFF` and
-  /// non-matching lanes are `0x00`.
-  #[cfg(target_arch = "x86_64")]
-  fn eq_any_mask_avx2(&self, chunk: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i;
-
-  /// Returns a 64-bit AVX-512BW bitmask where bit `i` is set if byte lane `i`
-  /// of `chunk` matches any needle. Unlike the SSE/AVX variants this is a
-  /// direct `__mmask64` rather than a byte-per-lane vector.
-  #[cfg(target_arch = "x86_64")]
-  fn eq_any_mask_avx512(&self, chunk: core::arch::x86_64::__m512i) -> u64;
-
-  /// Returns a WASM SIMD128 byte mask (`v128`) where matching lanes are `0xFF`
-  /// and non-matching lanes are `0x00`.
-  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-  fn eq_any_mask_simd128(&self, chunk: core::arch::wasm32::v128) -> core::arch::wasm32::v128;
 }
 
 impl<T> Needles for &T
@@ -160,45 +296,6 @@ where
   fn prefix_len(&self, input: &[u8]) -> usize {
     (**self).prefix_len(input)
   }
-
-  #[cfg(target_arch = "aarch64")]
-  #[inline(always)]
-  fn eq_any_mask_neon(
-    &self,
-    chunk: core::arch::aarch64::uint8x16_t,
-  ) -> core::arch::aarch64::uint8x16_t {
-    (**self).eq_any_mask_neon(chunk)
-  }
-
-  #[cfg(target_arch = "x86")]
-  #[inline(always)]
-  fn eq_any_mask_sse2(&self, chunk: core::arch::x86::__m128i) -> core::arch::x86::__m128i {
-    (**self).eq_any_mask_sse2(chunk)
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_sse2(&self, chunk: core::arch::x86_64::__m128i) -> core::arch::x86_64::__m128i {
-    (**self).eq_any_mask_sse2(chunk)
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_avx2(&self, chunk: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
-    (**self).eq_any_mask_avx2(chunk)
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_avx512(&self, chunk: core::arch::x86_64::__m512i) -> u64 {
-    (**self).eq_any_mask_avx512(chunk)
-  }
-
-  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-  #[inline(always)]
-  fn eq_any_mask_simd128(&self, chunk: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
-    (**self).eq_any_mask_simd128(chunk)
-  }
 }
 
 impl Needles for u8 {
@@ -215,59 +312,6 @@ impl Needles for u8 {
   #[inline(always)]
   fn prefix_len(&self, input: &[u8]) -> usize {
     prefix_len1(input, *self)
-  }
-
-  #[cfg(target_arch = "aarch64")]
-  #[inline(always)]
-  fn eq_any_mask_neon(
-    &self,
-    chunk: core::arch::aarch64::uint8x16_t,
-  ) -> core::arch::aarch64::uint8x16_t {
-    let target = unsafe { core::arch::aarch64::vdupq_n_u8(*self) };
-    unsafe { core::arch::aarch64::vceqq_u8(chunk, target) }
-  }
-
-  #[cfg(target_arch = "x86")]
-  #[inline(always)]
-  fn eq_any_mask_sse2(&self, chunk: core::arch::x86::__m128i) -> core::arch::x86::__m128i {
-    unsafe {
-      use core::arch::x86::*;
-      _mm_cmpeq_epi8(chunk, _mm_set1_epi8(*self as i8))
-    }
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_sse2(&self, chunk: core::arch::x86_64::__m128i) -> core::arch::x86_64::__m128i {
-    unsafe {
-      use core::arch::x86_64::*;
-      _mm_cmpeq_epi8(chunk, _mm_set1_epi8(*self as i8))
-    }
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_avx2(&self, chunk: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
-    unsafe {
-      use core::arch::x86_64::*;
-      _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(*self as i8))
-    }
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_avx512(&self, chunk: core::arch::x86_64::__m512i) -> u64 {
-    unsafe {
-      use core::arch::x86_64::*;
-      _mm512_cmpeq_epi8_mask(chunk, _mm512_set1_epi8(*self as i8))
-    }
-  }
-
-  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-  #[inline(always)]
-  fn eq_any_mask_simd128(&self, chunk: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
-    use core::arch::wasm32::*;
-    i8x16_eq(chunk, i8x16_splat(*self as i8))
   }
 }
 
@@ -289,7 +333,7 @@ impl Needles for [u8] {
       [a, b, c, d, e, f] => tail_find6(tail, *a, *b, *c, *d, *e, *f),
       [a, b, c, d, e, f, g] => tail_find7(tail, *a, *b, *c, *d, *e, *f, *g),
       [a, b, c, d, e, f, g, h] => tail_find8(tail, *a, *b, *c, *d, *e, *f, *g, *h),
-      _ => tail.iter().position(|byte| self.contains(byte)),
+      _ => tail.iter().position(|&byte| holds(self, byte)),
     }
   }
 
@@ -307,149 +351,8 @@ impl Needles for [u8] {
       [a, b, c, d, e, f, g, h] => prefix_len8(input, *a, *b, *c, *d, *e, *f, *g, *h),
       _ => input
         .iter()
-        .position(|byte| !self.contains(byte))
+        .position(|&byte| !holds(self, byte))
         .unwrap_or(input.len()),
-    }
-  }
-
-  #[cfg(target_arch = "aarch64")]
-  #[inline(always)]
-  fn eq_any_mask_neon(
-    &self,
-    chunk: core::arch::aarch64::uint8x16_t,
-  ) -> core::arch::aarch64::uint8x16_t {
-    match self {
-      [] => arch::aarch64::eq_any_mask_const(chunk, []),
-      [a] => arch::aarch64::eq_any_mask_const(chunk, [*a]),
-      [a, b] => arch::aarch64::eq_any_mask_const(chunk, [*a, *b]),
-      [a, b, c] => arch::aarch64::eq_any_mask_const(chunk, [*a, *b, *c]),
-      [a, b, c, d] => arch::aarch64::eq_any_mask_const(chunk, [*a, *b, *c, *d]),
-      [a, b, c, d, e] => arch::aarch64::eq_any_mask_const(chunk, [*a, *b, *c, *d, *e]),
-      [a, b, c, d, e, f] => arch::aarch64::eq_any_mask_const(chunk, [*a, *b, *c, *d, *e, *f]),
-      [a, b, c, d, e, f, g] => {
-        arch::aarch64::eq_any_mask_const(chunk, [*a, *b, *c, *d, *e, *f, *g])
-      }
-      [a, b, c, d, e, f, g, h] => {
-        arch::aarch64::eq_any_mask_const(chunk, [*a, *b, *c, *d, *e, *f, *g, *h])
-      }
-      _ => arch::aarch64::eq_any_mask_dynamic(chunk, self),
-    }
-  }
-
-  #[cfg(target_arch = "x86")]
-  #[inline(always)]
-  fn eq_any_mask_sse2(&self, chunk: core::arch::x86::__m128i) -> core::arch::x86::__m128i {
-    match self {
-      [] => unsafe { core::arch::x86::_mm_setzero_si128() },
-      [a] => unsafe { arch::x86::eq_any_mask_const_sse2(chunk, [*a]) },
-      [a, b] => unsafe { arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b]) },
-      [a, b, c] => unsafe { arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b, *c]) },
-      [a, b, c, d] => unsafe { arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d]) },
-      [a, b, c, d, e] => unsafe { arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e]) },
-      [a, b, c, d, e, f] => unsafe {
-        arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f])
-      },
-      [a, b, c, d, e, f, g] => unsafe {
-        arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f, *g])
-      },
-      [a, b, c, d, e, f, g, h] => unsafe {
-        arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f, *g, *h])
-      },
-      _ => unsafe { arch::x86::eq_any_mask_dynamic_sse2(chunk, self) },
-    }
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_sse2(&self, chunk: core::arch::x86_64::__m128i) -> core::arch::x86_64::__m128i {
-    match self {
-      [] => unsafe { core::arch::x86_64::_mm_setzero_si128() },
-      [a] => unsafe { arch::x86::eq_any_mask_const_sse2(chunk, [*a]) },
-      [a, b] => unsafe { arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b]) },
-      [a, b, c] => unsafe { arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b, *c]) },
-      [a, b, c, d] => unsafe { arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d]) },
-      [a, b, c, d, e] => unsafe { arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e]) },
-      [a, b, c, d, e, f] => unsafe {
-        arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f])
-      },
-      [a, b, c, d, e, f, g] => unsafe {
-        arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f, *g])
-      },
-      [a, b, c, d, e, f, g, h] => unsafe {
-        arch::x86::eq_any_mask_const_sse2(chunk, [*a, *b, *c, *d, *e, *f, *g, *h])
-      },
-      _ => unsafe { arch::x86::eq_any_mask_dynamic_sse2(chunk, self) },
-    }
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_avx2(&self, chunk: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
-    match self {
-      [] => unsafe { core::arch::x86_64::_mm256_setzero_si256() },
-      [a] => unsafe { arch::x86::eq_any_mask_const_avx2(chunk, [*a]) },
-      [a, b] => unsafe { arch::x86::eq_any_mask_const_avx2(chunk, [*a, *b]) },
-      [a, b, c] => unsafe { arch::x86::eq_any_mask_const_avx2(chunk, [*a, *b, *c]) },
-      [a, b, c, d] => unsafe { arch::x86::eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d]) },
-      [a, b, c, d, e] => unsafe { arch::x86::eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e]) },
-      [a, b, c, d, e, f] => unsafe {
-        arch::x86::eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e, *f])
-      },
-      [a, b, c, d, e, f, g] => unsafe {
-        arch::x86::eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e, *f, *g])
-      },
-      [a, b, c, d, e, f, g, h] => unsafe {
-        arch::x86::eq_any_mask_const_avx2(chunk, [*a, *b, *c, *d, *e, *f, *g, *h])
-      },
-      _ => unsafe { arch::x86::eq_any_mask_dynamic_avx2(chunk, self) },
-    }
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_avx512(&self, chunk: core::arch::x86_64::__m512i) -> u64 {
-    match self {
-      [] => 0u64,
-      [a] => unsafe { arch::x86::eq_any_mask_const_avx512(chunk, [*a]) },
-      [a, b] => unsafe { arch::x86::eq_any_mask_const_avx512(chunk, [*a, *b]) },
-      [a, b, c] => unsafe { arch::x86::eq_any_mask_const_avx512(chunk, [*a, *b, *c]) },
-      [a, b, c, d] => unsafe { arch::x86::eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d]) },
-      [a, b, c, d, e] => unsafe {
-        arch::x86::eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e])
-      },
-      [a, b, c, d, e, f] => unsafe {
-        arch::x86::eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e, *f])
-      },
-      [a, b, c, d, e, f, g] => unsafe {
-        arch::x86::eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e, *f, *g])
-      },
-      [a, b, c, d, e, f, g, h] => unsafe {
-        arch::x86::eq_any_mask_const_avx512(chunk, [*a, *b, *c, *d, *e, *f, *g, *h])
-      },
-      _ => unsafe { arch::x86::eq_any_mask_dynamic_avx512(chunk, self) },
-    }
-  }
-
-  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-  #[inline(always)]
-  fn eq_any_mask_simd128(&self, chunk: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
-    match self {
-      [] => arch::wasm32::eq_any_mask_const_simd128(chunk, []),
-      [a] => arch::wasm32::eq_any_mask_const_simd128(chunk, [*a]),
-      [a, b] => arch::wasm32::eq_any_mask_const_simd128(chunk, [*a, *b]),
-      [a, b, c] => arch::wasm32::eq_any_mask_const_simd128(chunk, [*a, *b, *c]),
-      [a, b, c, d] => arch::wasm32::eq_any_mask_const_simd128(chunk, [*a, *b, *c, *d]),
-      [a, b, c, d, e] => arch::wasm32::eq_any_mask_const_simd128(chunk, [*a, *b, *c, *d, *e]),
-      [a, b, c, d, e, f] => {
-        arch::wasm32::eq_any_mask_const_simd128(chunk, [*a, *b, *c, *d, *e, *f])
-      }
-      [a, b, c, d, e, f, g] => {
-        arch::wasm32::eq_any_mask_const_simd128(chunk, [*a, *b, *c, *d, *e, *f, *g])
-      }
-      [a, b, c, d, e, f, g, h] => {
-        arch::wasm32::eq_any_mask_const_simd128(chunk, [*a, *b, *c, *d, *e, *f, *g, *h])
-      }
-      _ => arch::wasm32::eq_any_mask_dynamic_simd128(chunk, self),
     }
   }
 }
@@ -472,7 +375,7 @@ impl<const N: usize> Needles for [u8; N] {
       [a, b, c, d, e, f] => tail_find6(tail, *a, *b, *c, *d, *e, *f),
       [a, b, c, d, e, f, g] => tail_find7(tail, *a, *b, *c, *d, *e, *f, *g),
       [a, b, c, d, e, f, g, h] => tail_find8(tail, *a, *b, *c, *d, *e, *f, *g, *h),
-      _ => tail.iter().position(|byte| self.contains(byte)),
+      _ => tail.iter().position(|&byte| holds(self, byte)),
     }
   }
 
@@ -490,48 +393,9 @@ impl<const N: usize> Needles for [u8; N] {
       [a, b, c, d, e, f, g, h] => prefix_len8(input, *a, *b, *c, *d, *e, *f, *g, *h),
       _ => input
         .iter()
-        .position(|byte| !self.contains(byte))
+        .position(|&byte| !holds(self, byte))
         .unwrap_or(input.len()),
     }
-  }
-
-  #[cfg(target_arch = "aarch64")]
-  #[inline(always)]
-  fn eq_any_mask_neon(
-    &self,
-    chunk: core::arch::aarch64::uint8x16_t,
-  ) -> core::arch::aarch64::uint8x16_t {
-    arch::aarch64::eq_any_mask_const(chunk, *self)
-  }
-
-  #[cfg(target_arch = "x86")]
-  #[inline(always)]
-  fn eq_any_mask_sse2(&self, chunk: core::arch::x86::__m128i) -> core::arch::x86::__m128i {
-    unsafe { arch::x86::eq_any_mask_const_sse2(chunk, *self) }
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_sse2(&self, chunk: core::arch::x86_64::__m128i) -> core::arch::x86_64::__m128i {
-    unsafe { arch::x86::eq_any_mask_const_sse2(chunk, *self) }
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_avx2(&self, chunk: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
-    unsafe { arch::x86::eq_any_mask_const_avx2(chunk, *self) }
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_avx512(&self, chunk: core::arch::x86_64::__m512i) -> u64 {
-    unsafe { arch::x86::eq_any_mask_const_avx512(chunk, *self) }
-  }
-
-  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-  #[inline(always)]
-  fn eq_any_mask_simd128(&self, chunk: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
-    arch::wasm32::eq_any_mask_const_simd128(chunk, *self)
   }
 }
 
@@ -539,12 +403,23 @@ impl<const N: usize> Needles for [u8; N] {
 ///
 /// This backs [`crate::skip::skip_until_or_non_ascii`]. Every backend's
 /// `skip_until` reaches its needles only through [`Needles::tail_find`] and the
-/// `eq_any_mask_*` methods, so wrapping the caller's set here reuses the
-/// dispatcher, the scalar probe, the vector loops and the overlap tails
-/// unchanged; each mask is the inner mask OR'ed with a high-bit mask.
+/// per-tier mask functions in [`arch`], which read [`sealed::Sealed`]. So
+/// wrapping the caller's set here reuses the dispatcher, the scalar probe, the
+/// vector loops and the overlap tails unchanged: each mask is the inner mask
+/// OR'ed with a high-bit mask.
 pub(crate) struct OrNonAscii<Nd>(pub(crate) Nd);
 
-impl<Nd: Needles> sealed::Sealed for OrNonAscii<Nd> {}
+impl<Nd: Needles> sealed::Sealed for OrNonAscii<Nd> {
+  #[inline(always)]
+  fn bytes(&self, seal: sealed::Seal) -> &[u8] {
+    self.0.bytes(seal)
+  }
+
+  #[inline(always)]
+  fn non_ascii(&self, _: sealed::Seal) -> bool {
+    true
+  }
+}
 
 impl<Nd: Needles> Needles for OrNonAscii<Nd> {
   #[inline(always)]
@@ -565,70 +440,34 @@ impl<Nd: Needles> Needles for OrNonAscii<Nd> {
     // first needle ends the ASCII prefix of `tail[..limit]` early and is the
     // answer; otherwise nothing before that needle is non-ASCII, so the answer
     // is the needle, or `None` when there is neither.
+    //
+    // A hit is an index into `tail`, so `limit <= len` and `get` always
+    // succeeds. It stands in for `&tail[..limit]`, whose bounds check the
+    // optimizer cannot remove when the inner set is opaque to it.
     let len = tail.len();
     let hit = self.0.tail_find(tail);
     let limit = hit.unwrap_or(len);
-    let end = crate::skip::prefix_len_ascii(&tail[..limit]);
+    let end = crate::skip::prefix_len_ascii(tail.get(..limit).unwrap_or(tail));
     if end < limit { Some(end) } else { hit }
   }
 
   #[inline(always)]
   fn prefix_len(&self, input: &[u8]) -> usize {
     // Terminates: every iteration that does not return advances `i` by at least one.
+    //
+    // Each prefix length is at most what it was handed, so `i <= input.len()`
+    // and `get` always succeeds. It stands in for `&input[i..]`, whose bounds
+    // check the optimizer cannot remove when the inner set is opaque to it.
     let mut i = 0;
     loop {
-      let a = self.0.prefix_len(&input[i..]);
+      let a = self.0.prefix_len(input.get(i..).unwrap_or_default());
       i += a;
-      let b = crate::skip::prefix_len_non_ascii(&input[i..]);
+      let b = crate::skip::prefix_len_non_ascii(input.get(i..).unwrap_or_default());
       i += b;
       if a == 0 && b == 0 {
         return i;
       }
     }
-  }
-
-  #[cfg(target_arch = "aarch64")]
-  #[inline(always)]
-  fn eq_any_mask_neon(
-    &self,
-    chunk: core::arch::aarch64::uint8x16_t,
-  ) -> core::arch::aarch64::uint8x16_t {
-    let needles = self.0.eq_any_mask_neon(chunk);
-    unsafe { core::arch::aarch64::vorrq_u8(needles, arch::aarch64::high_bit_mask(chunk)) }
-  }
-
-  #[cfg(target_arch = "x86")]
-  #[inline(always)]
-  fn eq_any_mask_sse2(&self, chunk: core::arch::x86::__m128i) -> core::arch::x86::__m128i {
-    let needles = self.0.eq_any_mask_sse2(chunk);
-    unsafe { core::arch::x86::_mm_or_si128(needles, arch::x86::high_bit_mask_sse2(chunk)) }
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_sse2(&self, chunk: core::arch::x86_64::__m128i) -> core::arch::x86_64::__m128i {
-    let needles = self.0.eq_any_mask_sse2(chunk);
-    unsafe { core::arch::x86_64::_mm_or_si128(needles, arch::x86::high_bit_mask_sse2(chunk)) }
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_avx2(&self, chunk: core::arch::x86_64::__m256i) -> core::arch::x86_64::__m256i {
-    let needles = self.0.eq_any_mask_avx2(chunk);
-    unsafe { core::arch::x86_64::_mm256_or_si256(needles, arch::x86::high_bit_mask_avx2(chunk)) }
-  }
-
-  #[cfg(target_arch = "x86_64")]
-  #[inline(always)]
-  fn eq_any_mask_avx512(&self, chunk: core::arch::x86_64::__m512i) -> u64 {
-    self.0.eq_any_mask_avx512(chunk) | unsafe { arch::x86::high_bit_mask_avx512(chunk) }
-  }
-
-  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-  #[inline(always)]
-  fn eq_any_mask_simd128(&self, chunk: core::arch::wasm32::v128) -> core::arch::wasm32::v128 {
-    let needles = self.0.eq_any_mask_simd128(chunk);
-    core::arch::wasm32::v128_or(needles, arch::wasm32::high_bit_mask(chunk))
   }
 }
 

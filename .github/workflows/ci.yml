@@ -279,6 +279,66 @@ jobs:
             --rounds "$ROUNDS" \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
+  # `tests/tier_probe.rs` is the assertion every dynamic leg below makes before
+  # anything else, through `ci/tier_probe.sh`: the kernels a build enters are
+  # counted per tier, and the leg fails unless its named tier ran and nothing
+  # above it did. This job runs that probe natively at each tier a hosted x86
+  # runner can be pinned to, and at the runner's own best tier.
+  #
+  # It also proves the two ways the probe has to fail. A misspelt pinning flag
+  # disables nothing (`--cfg` names are defined by being passed, and
+  # `check-cfg` does not lint them), so the build runs a tier above the leg's.
+  # A misspelt probe cfg counts nothing, so the probe would see no tier at all.
+  # Each step below passes only when the probe fails, for its own reason.
+  tier-probe:
+    name: tier-probe
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Require SSE4.2 and AVX2, which the pinned tiers need
+        shell: bash
+        run: |
+          for flag in sse4_2 avx2; do
+            if ! grep -qw "$flag" /proc/cpuinfo; then
+              echo "::error::this runner reports no $flag, so a tier pinned at or above it cannot run"
+              exit 1
+            fi
+          done
+      - name: The probe at each pinned tier, and at the runner's best
+        shell: bash
+        run: |
+          set -euo pipefail
+          probe() {
+            echo "::group::$1: $2"
+            RUSTFLAGS="-Dwarnings --cfg memspan_tier_probe $2" \
+              bash ci/tier_probe.sh "$1" cargo test --target x86_64-unknown-linux-gnu
+            echo "::endgroup::"
+          }
+          probe scalar "--cfg memspan_force_scalar"
+          probe sse42 "--cfg memspan_disable_avx512 --cfg memspan_disable_avx2"
+          probe avx2 "--cfg memspan_disable_avx512"
+          if grep -qw avx512bw /proc/cpuinfo; then best=avx512; else best=avx2; fi
+          probe "$best" ""
+      # An SSE4.2 leg whose AVX2 pin is misspelt `memspan_disable_avx22`.
+      - name: A misspelt pinning flag runs a tier above the leg's (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe --cfg memspan_disable_avx512 --cfg memspan_disable_avx22
+        run: >-
+          bash ci/must_fail.sh "the probe of a misspelt AVX2 pin"
+          'does not admit' 'ran avx2'
+          -- bash ci/tier_probe.sh sse42 cargo test --target x86_64-unknown-linux-gnu
+      # A leg whose probe cfg is misspelt `memspan_tier_prob`.
+      - name: A misspelt probe cfg counts nothing (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_tier_prob
+        run: >-
+          bash ci/must_fail.sh "the probe of a misspelt probe cfg"
+          'but this build lacks' 'so it counts nothing'
+          -- bash ci/tier_probe.sh scalar cargo test --target x86_64-unknown-linux-gnu
+
   # Apply clippy lints
   clippy:
     name: clippy
@@ -304,6 +364,57 @@ jobs:
       # than left to the workflow-level RUSTFLAGS so the gate's intent is legible
       # where the gate is.
       run: cargo hack clippy --each-feature --no-deps --all-targets -- -D warnings
+
+  # `clippy` above lints the three host targets, so it never compiles the code
+  # behind `target_arch = "x86"` or the wasm `simd128` module, and it lints the
+  # NEON paths only as macOS builds them. These legs lint all three, with
+  # `clippy`'s feature sets (`--each-feature`) and `-D warnings`.
+  #
+  # The i686 and aarch64 legs lint `--all-targets`, as `clippy` does, so they
+  # build the dev-dependencies, and criterion's `alloca` dependency compiles C
+  # through a `cc` build script. Each installs the C compiler for its target,
+  # as `ci/miri_sb.sh` does. The wasm leg lints `--lib --tests`: criterion is
+  # not a dev-dependency on wasm (`Cargo.toml`), so the benches cannot build
+  # there.
+  clippy-target:
+    name: clippy-${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: i686-unknown-linux-gnu
+            apt: gcc-multilib
+            targets: --all-targets
+            rustflags: -Dwarnings
+          - target: aarch64-unknown-linux-gnu
+            apt: gcc-aarch64-linux-gnu
+            targets: --all-targets
+            rustflags: -Dwarnings
+          - target: wasm32-unknown-unknown
+            apt: ''
+            targets: --lib --tests
+            rustflags: -Dwarnings -C target-feature=+simd128
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          rustup target add ${{ matrix.target }}
+      - name: Install the C compiler for ${{ matrix.target }}
+        if: matrix.apt != ''
+        run: sudo apt-get update && sudo apt-get install -y ${{ matrix.apt }}
+      - name: Install cargo-hack
+        run: cargo install cargo-hack
+      - name: Apply clippy lints for ${{ matrix.target }}
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: >-
+          cargo hack clippy --each-feature --no-deps ${{ matrix.targets }}
+          --target ${{ matrix.target }} -- -D warnings
 
   # Run tests on some extra platforms
   cross:
@@ -345,6 +456,68 @@ jobs:
         run: |
           rustup target add ${{ matrix.target }}
           cargo build --target ${{ matrix.target }}
+
+  # The targets with no SIMD baseline, and two without SIMD at all.
+  # `x86_64-unknown-none` enables no SSE2, `i586-unknown-linux-gnu` is 32-bit
+  # x86 without SSE2, and `aarch64-unknown-none-softfloat` enables no NEON, so
+  # these three build only while every x86 and NEON item is gated on its target
+  # feature as well as its arch. The thumb targets compile no SIMD code. Each
+  # leg builds the library alone, without `std`, which is what a bare-metal
+  # target links.
+  bare-metal:
+    name: bare-metal-${{ matrix.target }}
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - x86_64-unknown-none
+          - i586-unknown-linux-gnu
+          - aarch64-unknown-none-softfloat
+          - thumbv6m-none-eabi
+          - thumbv7em-none-eabihf
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup target add ${{ matrix.target }}
+      - name: cargo build --lib --no-default-features --target ${{ matrix.target }}
+        run: cargo build --lib --no-default-features --target ${{ matrix.target }}
+
+  # The oldest toolchain the crate promises, `rust-version` in `Cargo.toml`
+  # (1.95.0). Every other job builds with stable or nightly, so nothing else
+  # would notice a newer API or syntax reaching the library. The version is
+  # read from the manifest, so the job cannot drift from the promise.
+  #
+  # Only the library is built, with every feature and with none. Tests and
+  # benches are not part of the promise: their dev-dependencies, criterion
+  # among them, may need a newer toolchain.
+  msrv:
+    name: msrv-${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the toolchain `rust-version` names
+        shell: bash
+        run: |
+          msrv="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["rust-version"])')"
+          echo "rust-version: $msrv"
+          echo "MSRV=$msrv" >> "$GITHUB_ENV"
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+      - name: cargo +${{ env.MSRV }} build --lib --all-features
+        run: cargo +"$MSRV" build --lib --all-features
+      - name: cargo +${{ env.MSRV }} build --lib --no-default-features
+        run: cargo +"$MSRV" build --lib --no-default-features
 
   build:
     name: build
@@ -404,20 +577,52 @@ jobs:
     - name: Run test
       run: cargo hack test --feature-powerset
 
-  # Run the x86_64 test suite under Intel SDE with Ice Lake (`-icx`)
-  # emulation. The standard ubuntu-latest runner is AMD Milan (no
-  # native AVX-512), so without SDE the AVX-512 kernel's
-  # `is_x86_feature_detected!("avx512bw")` gate returns false and the
-  # AVX-512 dispatch branch never executes. With SDE, `-icx` reports
-  # AVX-512F/BW/DQ/VL via its CPUID intercept, so every x86 SIMD tier
-  # (SSE4.2, AVX2, AVX-512BW) executes and is verified against the scalar
-  # reference.
+  # Run the x86_64 test suite under Intel SDE, once per emulated CPU. The
+  # standard ubuntu-latest runner is AMD Milan (no native AVX-512), so without
+  # SDE the AVX-512 kernel's `is_x86_feature_detected!("avx512bw")` gate
+  # returns false and the AVX-512 dispatch branch never executes. SDE's CPUID
+  # intercept reports the emulated chip's features instead, so each leg runs
+  # the dispatcher as that chip would, and its tier probe asserts which tier
+  # that is:
   #
-  # SDE slowdown is ~5-10×, so the test suite runs in ~30-60s instead
-  # of ~1s — still well within the free-runner budget.
+  #   -p4p  Pentium 4 Prescott: SSE3, no SSE4.2, so scalar (no SSE2 tier yet)
+  #   -nhm  Nehalem: SSE4.2, no AVX
+  #   -hsw  Haswell: AVX2, no AVX-512
+  #   -icl  Ice Lake: AVX-512F/BW/DQ/VL
+  #
+  # The two chips without AVX build for x86_64-unknown-linux-musl; the other
+  # two build for gnu. The runner's glibc dynamic loader executes AVX code
+  # whatever CPUID reports: run 48469499025 stopped `-p4p` and `-nhm` at
+  # `vpxor xmm0, xmm0, xmm0` in `/lib64/ld-linux-x86-64.so.2`, before the
+  # first test ran. A musl test binary is static, so it has no dynamic loader,
+  # and Rust links it against its own copy of musl, built for the x86-64
+  # baseline. `musl-tools` provides `musl-gcc`, which the `cc` build script of
+  # criterion's `alloca` dependency compiles C with.
+  #
+  # Under SDE the suite runs for minutes rather than seconds: the `-hsw` leg
+  # of run 48469499025 took 168 s to run it, still well within the
+  # free-runner budget.
   test-sde:
-    name: test-sde-avx512
+    name: test-sde-${{ matrix.chip }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - chip: p4p
+            tier: scalar
+            target: x86_64-unknown-linux-musl
+          - chip: nhm
+            tier: sse42
+            target: x86_64-unknown-linux-musl
+          - chip: hsw
+            tier: avx2
+            target: x86_64-unknown-linux-gnu
+          - chip: icl
+            tier: avx512
+            target: x86_64-unknown-linux-gnu
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo build and registry
@@ -427,11 +632,18 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-test-sde-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-test-sde-${{ matrix.target }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-test-sde-
+            ${{ runner.os }}-test-sde-${{ matrix.target }}-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
+      - name: Install the musl target and musl-gcc
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          rustup target add ${{ matrix.target }}
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+          musl-gcc --version
       - name: Install Intel SDE
         # No `sdeVersion:` on purpose — take the action's default.
         #
@@ -450,15 +662,30 @@ jobs:
         uses: petarpetrovt/setup-sde@v6.0
         with:
           environmentVariableName: SDE_PATH
-      - name: Run tests under SDE (-icx, Ice Lake AVX-512)
-        # The `petarpetrovt/setup-sde` action exports `SDE_PATH` but
-        # does not add the extracted directory to `PATH`, so `sde64`
-        # isn't on PATH directly. Resolve the full path via shell
-        # expansion before handing it to cargo as the runner.
+      # The `petarpetrovt/setup-sde` action exports `SDE_PATH` but does not
+      # add the extracted directory to `PATH`, so `sde64` isn't on PATH
+      # directly. This step resolves the full path and makes it the runner for
+      # the leg's target triple, `CARGO_TARGET_<TRIPLE>_RUNNER`, which is the
+      # one cargo consults under `--target`.
+      - name: Make SDE (-${{ matrix.chip }}) the runner for ${{ matrix.target }}
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          CHIP: ${{ matrix.chip }}
         run: |
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -icx --"
-          cargo test --all-features
+          runner="CARGO_TARGET_$(echo "$TARGET" | tr '[:lower:]-' '[:upper:]_')_RUNNER"
+          echo "$runner=$SDE_PATH/sde64 -$CHIP --" | tee -a "$GITHUB_ENV"
+      - name: The tier probe under SDE (-${{ matrix.chip }})
+        run: bash ci/tier_probe.sh ${{ matrix.tier }} cargo test --all-features --target ${{ matrix.target }}
+      - name: Run tests under SDE (-${{ matrix.chip }})
+        shell: bash
+        env:
+          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --all-features --target ${{ matrix.target }} 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
 
   # Run the wasm32 simd128 integration tests under wasmtime. The `cross`
   # job above only builds for wasm targets; without this job the simd128
@@ -489,19 +716,29 @@ jobs:
           rustup update stable --no-self-update
           rustup default stable
           rustup target add wasm32-wasip1
-      # `shell: bash` turns pipefail on (GitHub's unstated default is
-      # `bash -e {0}`, which does not have it): without it, `curl | bash`
-      # reports bash's exit status, not curl's, so a failed download still
-      # exits 0 and the install goes green. The `wasmtime --version` check
-      # backs that up by naming the actual binary the next step depends on,
-      # so a broken install fails here with its own cause instead of
-      # surfacing two steps later as the test step's runner exec error.
+      # The official setup action, with the action and wasmtime both pinned.
+      # `curl https://wasmtime.dev/install.sh | bash` installed whichever
+      # release it read as the latest, asking GitHub's API anonymously. On run
+      # 48479761301 that read yielded no version ("Installing latest version
+      # of Wasmtime ({)"), and the install failed. The action asks the API once,
+      # for the pinned tag, with the job's token, then verifies the binary with
+      # `wasmtime --version` and puts it on PATH.
+      #
+      # v48.0.10 (2026-11-19) is on the v48 line that the last passing run
+      # used (48.0.11), whose runner the steps below use unchanged
+      # (`wasmtime run --env NAME=VAL --`), and it is old enough for the
+      # two-week rule on pins.
       - name: Install wasmtime
-        shell: bash
-        run: |
-          curl https://wasmtime.dev/install.sh -sSf | bash
-          echo "$HOME/.wasmtime/bin" >> "$GITHUB_PATH"
-          "$HOME/.wasmtime/bin/wasmtime" --version
+        uses: bytecodealliance/actions/wasmtime/setup@v1.1.3
+        with:
+          version: v48.0.10
+      # wasmtime hands the guest no environment of its own accord, so the
+      # runner passes the expectation in explicitly.
+      - name: The tier probe under wasmtime (simd128)
+        env:
+          CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --env MEMSPAN_EXPECT_TIER=simd128 --
+          RUSTFLAGS: -C target-feature=+simd128 --cfg memspan_tier_probe
+        run: bash ci/tier_probe.sh simd128 cargo test --target wasm32-wasip1
       - name: Run integration tests under wasmtime (simd128)
         env:
           CARGO_TARGET_WASM32_WASIP1_RUNNER: wasmtime run --
@@ -529,6 +766,81 @@ jobs:
         run: rustup component add rust-src
       - name: ASAN / LSAN / MSAN / TSAN
         run: bash ci/sanitizer.sh
+
+  # AddressSanitizer at each tier a hosted x86 runner can be pinned to, and on
+  # an Apple-silicon runner for NEON. `sanitizer` above runs ASan at the x86
+  # runner's best tier only, where every input of 32 bytes or more takes AVX2,
+  # so the SSE4.2 and scalar loops never see one. Each leg runs the tier probe
+  # first, with its own pins, then every test binary.
+  #
+  # `--target` keeps RUSTFLAGS off build scripts and proc macros, which must
+  # not be built with a sanitizer.
+  asan:
+    name: asan-${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: x86_64-scalar
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: scalar
+            cfgs: --cfg memspan_force_scalar
+          - label: x86_64-sse42
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: sse42
+            cfgs: --cfg memspan_disable_avx512 --cfg memspan_disable_avx2
+          - label: x86_64-avx2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx2
+            cfgs: --cfg memspan_disable_avx512
+          - label: aarch64-darwin-neon
+            os: macos-latest
+            target: aarch64-apple-darwin
+            tier: neon
+            cfgs: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memspan_tier_probe ${{ matrix.cfgs }}
+      ASAN_OPTIONS: detect_odr_violation=0 detect_leaks=0
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-asan-${{ matrix.label }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-asan-${{ matrix.label }}-
+      - name: Install Rust nightly
+        run: rustup update nightly --no-self-update && rustup default nightly
+      - name: The tier probe at ${{ matrix.tier }}
+        run: bash ci/tier_probe.sh ${{ matrix.tier }} cargo test --target ${{ matrix.target }}
+      - name: Every test binary at ${{ matrix.tier }}
+        shell: bash
+        env:
+          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test --target ${{ matrix.target }} --tests 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      # compiler-rt names an access in a heap block's right redzone
+      # `heap-buffer-overflow` and prints it as `READ of size 1`.
+      - name: The over-read canary under ASan (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memspan_tier_probe --cfg memspan_canary_overread ${{ matrix.cfgs }}
+          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
+        run: >-
+          bash ci/must_fail.sh "the over-read canary under ASan"
+          'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1'
+          -- cargo test --target ${{ matrix.target }} --test tier_probe
 
   miri-tb:
     name: miri-tb-${{ matrix.target }}
@@ -601,3 +913,273 @@ jobs:
       - name: Miri
         run: |
           bash ci/miri_sb.sh "${{ matrix.target }}"
+
+  # One x86_64 miri leg per tier. Under miri `is_x86_feature_detected!` reports
+  # only the features the build enables, so the `miri-*` legs above run the
+  # scalar code alone on x86_64, and here `-C target-feature` picks the tier:
+  # the SSE2 baseline (scalar, until an SSE2 tier exists), `+sse4.2`, `+avx2`
+  # and `+avx512f,+avx512bw`. Each tier needs a leg of its own, because a build
+  # with AVX2 hands only 16- to 31-byte inputs to its SSE4.2 kernels.
+  #
+  # Each leg runs the tier probe first, then a bounded set of differential
+  # suites that between them enter every kernel family, under Stacked and under
+  # Tree Borrows with strict provenance:
+  #
+  #   short_run_differential    the ASCII-class kernels
+  #   skip_until_or_non_ascii   skip_until's kernels, over the non-ASCII masks
+  #   coverage_gaps             skip_until, skip_while, count_matches and
+  #                             find_last over slice and array needles, into
+  #                             the 2x-unrolled loop of every width
+  #   skip_class_macro          the kernels `skip_class!` generates
+  #
+  # An intrinsic miri does not implement stops the leg with miri's error, which
+  # names it.
+  miri-tier:
+    name: miri-${{ matrix.borrows }}-${{ matrix.tier }}
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [scalar, sse42, avx2, avx512]
+        borrows: [stacked, tree]
+        include:
+          - tier: scalar
+            features: ''
+          - tier: sse42
+            features: -C target-feature=+sse4.2
+          - tier: avx2
+            features: -C target-feature=+avx2
+          - tier: avx512
+            features: -C target-feature=+avx512f,+avx512bw
+          - borrows: stacked
+            borrows_flag: ''
+          - borrows: tree
+            borrows_flag: -Zmiri-tree-borrows
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe ${{ matrix.features }}
+      MIRIFLAGS: >-
+        -Zmiri-strict-provenance -Zmiri-disable-isolation
+        -Zmiri-symbolic-alignment-check ${{ matrix.borrows_flag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-miri-tier-${{ matrix.tier }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-miri-tier-${{ matrix.tier }}-
+      - name: Install Rust nightly with miri
+        run: |
+          rustup toolchain install nightly --component miri
+          rustup override set nightly
+          cargo miri setup
+      - name: The tier probe at ${{ matrix.tier }}
+        run: bash ci/tier_probe.sh ${{ matrix.tier }} cargo miri test --target x86_64-unknown-linux-gnu
+      - name: The differential suites at ${{ matrix.tier }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo miri test --target x86_64-unknown-linux-gnu \
+            --test short_run_differential --test skip_until_or_non_ascii \
+            --test coverage_gaps --test skip_class_macro 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      # The canary reads one byte past an 8-byte heap block, at offset 8. miri
+      # words that `... which is at or beyond the end of the allocation of size
+      # 8 bytes` (`UndefinedBehaviorInfo`'s Display in rust-lang/rust
+      # `compiler/rustc_middle/src/mir/interpret/error.rs`, 4d56d8a; miri's
+      # `tests/fail/dangling_pointers/out_of_bounds_read.stderr`, 7f9e24d).
+      - name: The over-read canary under miri (MUST FAIL)
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe --cfg memspan_canary_overread ${{ matrix.features }}
+          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
+        run: >-
+          bash ci/must_fail.sh "the over-read canary under miri"
+          'Undefined Behavior' 'at or beyond the end of the allocation'
+          -- cargo miri test --target x86_64-unknown-linux-gnu --test tier_probe
+
+  # The cargo-fuzz targets in `fuzz/`: each checks a public scan against a plain
+  # scan written inside the target, on a haystack copied into a heap allocation
+  # that ends where the haystack does. cargo-fuzz builds them under
+  # AddressSanitizer, so a read past that end stops the run. One leg per tier a
+  # hosted x86 runner can be pinned to, and one at the runner's best; each runs
+  # the tier probe first, with the leg's pins under ASan, then every target for
+  # a bounded budget of 60 seconds or a million runs.
+  #
+  # The target is pinned to gnu: recent cargo-fuzz defaults to musl on Linux,
+  # where ASan does not work with the statically linked libc.
+  fuzz:
+    name: fuzz-${{ matrix.tier }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - tier: scalar
+            cfgs: --cfg memspan_force_scalar
+          - tier: sse42
+            cfgs: --cfg memspan_disable_avx512 --cfg memspan_disable_avx2
+          - tier: avx2
+            cfgs: --cfg memspan_disable_avx512
+          - tier: best
+            cfgs: ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+            fuzz/target
+          key: ${{ runner.os }}-fuzz-${{ matrix.tier }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-fuzz-${{ matrix.tier }}-
+      - name: Install Rust nightly
+        run: |
+          rustup toolchain install nightly
+          rustup override set nightly
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-fuzz
+      # `best` is whatever this runner has; the pinned legs require theirs, so
+      # a runner without it fails here instead of reporting a lower tier.
+      - name: Resolve the tier this leg expects
+        shell: bash
+        env:
+          TIER: ${{ matrix.tier }}
+        run: |
+          if [ "$TIER" = best ]; then
+            if grep -qw avx512bw /proc/cpuinfo; then TIER=avx512
+            elif grep -qw avx2 /proc/cpuinfo; then TIER=avx2
+            elif grep -qw sse4_2 /proc/cpuinfo; then TIER=sse42
+            else TIER=scalar
+            fi
+          elif [ "$TIER" != scalar ]; then
+            flag=$([ "$TIER" = sse42 ] && echo sse4_2 || echo "$TIER")
+            if ! grep -qw "$flag" /proc/cpuinfo; then
+              echo "::error::this runner reports no $flag, so the $TIER leg cannot run"
+              exit 1
+            fi
+          fi
+          echo "EXPECT_TIER=$TIER" >> "$GITHUB_ENV"
+          echo "this leg expects $TIER"
+      - name: The tier probe, with this leg's pins under ASan
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memspan_tier_probe ${{ matrix.cfgs }}
+          ASAN_OPTIONS: detect_odr_violation=0 detect_leaks=0
+        run: bash ci/tier_probe.sh "$EXPECT_TIER" cargo test --target x86_64-unknown-linux-gnu
+      - name: Every fuzz target, for its budget
+        working-directory: fuzz
+        shell: bash
+        env:
+          # cargo-fuzz appends these to the flags it builds with.
+          RUSTFLAGS: -Dwarnings ${{ matrix.cfgs }}
+        run: |
+          set -euo pipefail
+          targets="$(cargo fuzz list)"
+          if [ -z "$targets" ]; then
+            echo "::error::cargo fuzz list printed no target"
+            exit 1
+          fi
+          for target in $targets; do
+            echo "::group::$target"
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- \
+              -max_total_time=60 -runs=1000000
+            echo "::endgroup::"
+          done
+      # A seed long enough to leave a non-empty haystack after the 16 needle
+      # bytes, so the first input the target runs reaches the canary, rather
+      # than whichever input the mutator happens to grow to that length.
+      - name: The over-read canary under the fuzz build (MUST FAIL)
+        working-directory: fuzz
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_canary_overread ${{ matrix.cfgs }}
+        run: |
+          seed="$RUNNER_TEMP/canary-seed"
+          mkdir -p "$seed"
+          printf '%s' '0123456789abcdefghijklmnopqrstuvwxyz' >"$seed/input"
+          bash ../ci/must_fail.sh "the over-read canary under cargo-fuzz" \
+            'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1' \
+            -- cargo fuzz run skip_until "$seed" --target x86_64-unknown-linux-gnu -- -runs=100
+      - name: Upload the crashing inputs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: fuzz-artifacts-${{ matrix.tier }}
+          path: fuzz/artifacts/
+          if-no-files-found: ignore
+
+  # memcheck over the release test binaries, which are the optimised kernels a
+  # caller ships. Valgrind's CPUID hides AVX-512, so the dispatcher takes AVX2
+  # on any hosted runner, and the probe expects it.
+  #
+  # cargo runs each test binary through the runner it is given for the target
+  # triple. `--error-exitcode=1` turns a report into a failure; with
+  # `--leak-check=full --errors-for-leak-kinds=definite` a definite leak is an
+  # error and a possible one is reported but is not.
+  valgrind:
+    name: valgrind
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe
+      MEMCHECK: >-
+        valgrind --tool=memcheck --error-exitcode=1 --leak-check=full
+        --errors-for-leak-kinds=definite --track-origins=yes
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-valgrind-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-valgrind-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Install valgrind
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y valgrind
+          valgrind --version
+      - name: The tier probe under memcheck
+        shell: bash
+        run: |
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            bash ci/tier_probe.sh avx2 cargo test --release --target x86_64-unknown-linux-gnu
+      - name: Every release test binary under memcheck
+        shell: bash
+        env:
+          MEMSPAN_EXPECT_TIER: avx2
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            cargo test --release --target x86_64-unknown-linux-gnu --tests 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      # The canary is a volatile read, so the release build keeps it. memcheck
+      # reports it as `Invalid read of size 1`, at an address `0 bytes after a
+      # block of size 8 alloc'd`. Its flags are the loop's, so it proves the
+      # command the loop runs.
+      - name: The over-read canary under memcheck (MUST FAIL)
+        shell: bash
+        env:
+          RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe --cfg memspan_canary_overread
+          MEMSPAN_EXPECT_TIER: avx2
+        run: |
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+            bash ci/must_fail.sh "the over-read canary under memcheck" \
+            'Invalid read of size 1' '0 bytes after a block of size' \
+            -- cargo test --release --target x86_64-unknown-linux-gnu --test tier_probe

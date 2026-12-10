@@ -17,6 +17,9 @@ pub mod utils;
 
 mod needles;
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon_safe;
+
 pub use needles::Needles;
 
 /// Internal items re-exported for use by the [`skip_class!`] macro. Not part
@@ -37,7 +40,7 @@ pub mod __macro {
   /// and the built-in `skip_*` fns.
   pub const SCALAR_THRESHOLD: usize = 32;
 
-  #[cfg(target_arch = "aarch64")]
+  #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
   pub use crate::skip::neon::{nibble_mask, range_mask};
 
   #[cfg(target_arch = "aarch64")]
@@ -83,6 +86,110 @@ pub mod __macro {
     i8x16_bitmask, i8x16_eq, i8x16_splat, i8x16_sub, u8x16_lt, u8x16_splat, v128, v128_and,
     v128_load, v128_or,
   };
+}
+
+/// Test hook: counts, per dispatch tier, the kernels the dispatchers enter.
+///
+/// It exists only under `--cfg memspan_tier_probe`, which no shipped build
+/// sets. `tests/tier_probe.rs` reads it to assert that a CI leg's flags select
+/// the tier the leg is named for. Every other build compiles neither this
+/// module nor the statements that feed it.
+#[cfg(memspan_tier_probe)]
+#[doc(hidden)]
+pub mod __tier_probe {
+  use core::sync::atomic::{AtomicUsize, Ordering};
+
+  /// How many tiers there are.
+  pub const TIERS: usize = 6;
+
+  /// A dispatch tier. Its discriminant is its index in [`snapshot`].
+  #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+  pub enum Tier {
+    /// The scalar loops.
+    Scalar,
+    /// The SSE4.2 kernels, on x86 and x86_64.
+    Sse42,
+    /// The AVX2 kernels, on x86_64.
+    Avx2,
+    /// The AVX-512BW kernels, on x86_64.
+    Avx512,
+    /// The NEON kernels, on aarch64.
+    Neon,
+    /// The SIMD128 kernels, on wasm32.
+    Simd128,
+  }
+
+  impl Tier {
+    /// Every tier, in counter order.
+    pub const ALL: [Tier; TIERS] = [
+      Tier::Scalar,
+      Tier::Sse42,
+      Tier::Avx2,
+      Tier::Avx512,
+      Tier::Neon,
+      Tier::Simd128,
+    ];
+
+    /// The tier's name, as `MEMSPAN_EXPECT_TIER` spells it.
+    pub const fn name(self) -> &'static str {
+      match self {
+        Tier::Scalar => "scalar",
+        Tier::Sse42 => "sse42",
+        Tier::Avx2 => "avx2",
+        Tier::Avx512 => "avx512",
+        Tier::Neon => "neon",
+        Tier::Simd128 => "simd128",
+      }
+    }
+  }
+
+  static HITS: [AtomicUsize; TIERS] = [const { AtomicUsize::new(0) }; TIERS];
+
+  /// Counts one kernel entered at `tier`.
+  #[inline(always)]
+  pub fn hit(tier: Tier) {
+    HITS[tier as usize].fetch_add(1, Ordering::Relaxed);
+  }
+
+  /// Sets every counter to zero.
+  pub fn reset() {
+    for count in &HITS {
+      count.store(0, Ordering::Relaxed);
+    }
+  }
+
+  /// Each tier's count, indexed by `Tier as usize`.
+  pub fn snapshot() -> [usize; TIERS] {
+    core::array::from_fn(|index| HITS[index].load(Ordering::Relaxed))
+  }
+}
+
+/// Counts a kernel entry for the tier probe, from code that [`skip_class!`]
+/// expands in another crate.
+///
+/// A `#[cfg]` in that expansion would be evaluated against the calling crate's
+/// cfgs rather than memspan's, and would trip `unexpected_cfgs` in every
+/// caller. This macro is chosen by memspan's own cfg instead: with
+/// `--cfg memspan_tier_probe` it calls `__tier_probe::hit`.
+#[cfg(memspan_tier_probe)]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tier_probe_hit {
+  ($tier:ident) => {
+    $crate::__tier_probe::hit($crate::__tier_probe::Tier::$tier)
+  };
+}
+
+/// Counts a kernel entry for the tier probe, from code that [`skip_class!`]
+/// expands in another crate.
+///
+/// Without `--cfg memspan_tier_probe`, which is every shipped build, it
+/// expands to nothing.
+#[cfg(not(memspan_tier_probe))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __tier_probe_hit {
+  ($tier:ident) => {};
 }
 
 /// Define a custom `skip_*` function for an ASCII byte class, generating the
@@ -198,26 +305,30 @@ macro_rules! skip_class {
       }
 
       if input.len() < $crate::__macro::SCALAR_THRESHOLD {
+        $crate::__tier_probe_hit!(Scalar);
         return prefix_len_scalar(input);
       }
 
-      #[cfg(target_arch = "aarch64")]
+      #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
       {
         if $crate::__macro::neon_available() {
+          $crate::__tier_probe_hit!(Neon);
           return neon_path(input);
         }
       }
 
-      #[cfg(target_arch = "x86_64")]
+      #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
       {
         if $crate::__macro::avx2_available() {
+          $crate::__tier_probe_hit!(Avx2);
           return unsafe { avx2_path(input) };
         }
       }
 
-      #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+      #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
       {
         if $crate::__macro::sse42_available() {
+          $crate::__tier_probe_hit!(Sse42);
           return unsafe { sse_path(input) };
         }
       }
@@ -225,13 +336,15 @@ macro_rules! skip_class {
       #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
       {
         if $crate::__macro::simd128_available() {
+          $crate::__tier_probe_hit!(Simd128);
           return simd128_path(input);
         }
       }
 
+      $crate::__tier_probe_hit!(Scalar);
       return prefix_len_scalar(input);
 
-      #[cfg(target_arch = "aarch64")]
+      #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
       #[inline(always)]
       fn neon_path(input: &[u8]) -> usize {
         use $crate::__macro::{
@@ -298,7 +411,7 @@ macro_rules! skip_class {
         }
       }
 
-      #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+      #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
       #[target_feature(enable = "sse4.1")]
       unsafe fn sse_path(input: &[u8]) -> usize {
         use $crate::__macro::{
@@ -380,7 +493,7 @@ macro_rules! skip_class {
         }
       }
 
-      #[cfg(target_arch = "x86_64")]
+      #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
       #[target_feature(enable = "avx2")]
       unsafe fn avx2_path(input: &[u8]) -> usize {
         use $crate::__macro::{
