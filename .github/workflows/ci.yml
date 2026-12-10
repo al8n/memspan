@@ -457,11 +457,13 @@ jobs:
           rustup target add ${{ matrix.target }}
           cargo build --target ${{ matrix.target }}
 
-  # The no_std targets with no SIMD baseline, and two without SIMD at all.
-  # `x86_64-unknown-none` enables no SSE2 and `aarch64-unknown-none-softfloat`
-  # no NEON, so these two build only while every x86 and NEON item is gated on
-  # its target feature as well as its arch. The thumb targets compile no SIMD
-  # code. The library alone, without `std`, is what such a target links.
+  # The targets with no SIMD baseline, and two without SIMD at all.
+  # `x86_64-unknown-none` enables no SSE2, `i586-unknown-linux-gnu` is 32-bit
+  # x86 without SSE2, and `aarch64-unknown-none-softfloat` enables no NEON, so
+  # these three build only while every x86 and NEON item is gated on its target
+  # feature as well as its arch. The thumb targets compile no SIMD code. Each
+  # leg builds the library alone, without `std`, which is what a bare-metal
+  # target links.
   bare-metal:
     name: bare-metal-${{ matrix.target }}
     strategy:
@@ -469,6 +471,7 @@ jobs:
       matrix:
         target:
           - x86_64-unknown-none
+          - i586-unknown-linux-gnu
           - aarch64-unknown-none-softfloat
           - thumbv6m-none-eabi
           - thumbv7em-none-eabihf
