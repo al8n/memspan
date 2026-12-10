@@ -761,3 +761,79 @@ jobs:
       - name: Miri
         run: |
           bash ci/miri_sb.sh "${{ matrix.target }}"
+
+  # One x86_64 miri leg per tier. Under miri `is_x86_feature_detected!` reports
+  # only the features the build enables, so the `miri-*` legs above run the
+  # scalar code alone on x86_64, and here `-C target-feature` picks the tier:
+  # the SSE2 baseline (scalar, until an SSE2 tier exists), `+sse4.2`, `+avx2`
+  # and `+avx512f,+avx512bw`. Each tier needs a leg of its own, because a build
+  # with AVX2 hands only 16- to 31-byte inputs to its SSE4.2 kernels.
+  #
+  # Each leg runs the tier probe first, then a bounded set of differential
+  # suites that between them enter every kernel family, under Stacked and under
+  # Tree Borrows with strict provenance:
+  #
+  #   short_run_differential    the ASCII-class kernels
+  #   skip_until_or_non_ascii   skip_until's kernels, over the non-ASCII masks
+  #   coverage_gaps             skip_until, skip_while, count_matches and
+  #                             find_last over slice and array needles, into
+  #                             the 2x-unrolled loop of every width
+  #   skip_class_macro          the kernels `skip_class!` generates
+  #
+  # An intrinsic miri does not implement stops the leg with miri's error, which
+  # names it.
+  miri-tier:
+    name: miri-${{ matrix.borrows }}-${{ matrix.tier }}
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [scalar, sse42, avx2, avx512]
+        borrows: [stacked, tree]
+        include:
+          - tier: scalar
+            features: ''
+          - tier: sse42
+            features: -C target-feature=+sse4.2
+          - tier: avx2
+            features: -C target-feature=+avx2
+          - tier: avx512
+            features: -C target-feature=+avx512f,+avx512bw
+          - borrows: stacked
+            borrows_flag: ''
+          - borrows: tree
+            borrows_flag: -Zmiri-tree-borrows
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    env:
+      RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe ${{ matrix.features }}
+      MIRIFLAGS: >-
+        -Zmiri-strict-provenance -Zmiri-disable-isolation
+        -Zmiri-symbolic-alignment-check ${{ matrix.borrows_flag }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-miri-tier-${{ matrix.tier }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-miri-tier-${{ matrix.tier }}-
+      - name: Install Rust nightly with miri
+        run: |
+          rustup toolchain install nightly --component miri
+          rustup override set nightly
+          cargo miri setup
+      - name: The tier probe at ${{ matrix.tier }}
+        run: bash ci/tier_probe.sh ${{ matrix.tier }} cargo miri test --target x86_64-unknown-linux-gnu
+      - name: The differential suites at ${{ matrix.tier }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo miri test --target x86_64-unknown-linux-gnu \
+            --test short_run_differential --test skip_until_or_non_ascii \
+            --test coverage_gaps --test skip_class_macro 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
