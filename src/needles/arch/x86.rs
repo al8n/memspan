@@ -260,22 +260,58 @@ pub(crate) fn eq_any_mask_sse2<Nd: Needles + ?Sized>(needles: &Nd, chunk: __m128
   }
 }
 
+/// Proof that the CPU has AVX2, for [`eq_any_mask_avx2`].
+///
+/// [`Avx2::new`] is the only constructor, and it is a `#[target_feature(enable
+/// = "avx2")]` function: the compiler lets code call it without `unsafe` only
+/// from functions compiled with AVX2. So a value exists only where AVX2 is
+/// present. It is zero-sized and free to pass.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+pub(crate) struct Avx2 {
+  _proof: (),
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Avx2 {
+  /// The proof, made inside code that already runs with AVX2.
+  #[inline]
+  #[target_feature(enable = "avx2")]
+  pub(crate) fn new() -> Self {
+    Self { _proof: () }
+  }
+}
+
+/// Proof that the CPU has AVX-512BW, for [`eq_any_mask_avx512`], as [`Avx2`] is
+/// for AVX2.
+#[cfg(target_arch = "x86_64")]
+#[derive(Clone, Copy)]
+pub(crate) struct Avx512 {
+  _proof: (),
+}
+
+#[cfg(target_arch = "x86_64")]
+impl Avx512 {
+  /// The proof, made inside code that already runs with AVX-512BW.
+  #[inline]
+  #[target_feature(enable = "avx512bw")]
+  pub(crate) fn new() -> Self {
+    Self { _proof: () }
+  }
+}
+
 /// The AVX2 mask of `needles` over `chunk`, as [`eq_any_mask_sse2`] is for
-/// SSE2.
-///
-/// # Safety
-///
-/// The CPU must have AVX2: call this only from code compiled with
-/// `#[target_feature(enable = "avx2")]`, or a tier above it, that was entered
-/// after AVX2 was detected.
+/// SSE2. The [`Avx2`] proves the CPU has AVX2, so this stays safe and
+/// `#[inline(always)]`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(crate) unsafe fn eq_any_mask_avx2<Nd: Needles + ?Sized>(
+pub(crate) fn eq_any_mask_avx2<Nd: Needles + ?Sized>(
+  _avx2: Avx2,
   needles: &Nd,
   chunk: __m256i,
 ) -> __m256i {
-  // SAFETY: the caller guarantees AVX2, by this function's contract, and AVX2
-  // is all the helpers called here need.
+  // SAFETY: an `Avx2` exists only where the CPU has AVX2 (see `Avx2::new`),
+  // and AVX2 is all the helpers called here need.
   unsafe {
     let mask = match needles.bytes() {
       [] => _mm256_setzero_si256(),
@@ -298,18 +334,18 @@ pub(crate) unsafe fn eq_any_mask_avx2<Nd: Needles + ?Sized>(
 }
 
 /// The AVX-512BW mask of `needles` over `chunk`, as a bitmask: bit `i` is set
-/// when byte lane `i` is a needle, or is non-ASCII and the set says so.
-///
-/// # Safety
-///
-/// The CPU must have AVX-512BW: call this only from code compiled with
-/// `#[target_feature(enable = "avx512bw")]` that was entered after AVX-512BW
-/// was detected.
+/// when byte lane `i` is a needle, or is non-ASCII and the set says so. The
+/// [`Avx512`] proves the CPU has AVX-512BW, so this stays safe and
+/// `#[inline(always)]`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
-pub(crate) unsafe fn eq_any_mask_avx512<Nd: Needles + ?Sized>(needles: &Nd, chunk: __m512i) -> u64 {
-  // SAFETY: the caller guarantees AVX-512BW, by this function's contract, and
-  // AVX-512BW is all the helpers called here need.
+pub(crate) fn eq_any_mask_avx512<Nd: Needles + ?Sized>(
+  _avx512: Avx512,
+  needles: &Nd,
+  chunk: __m512i,
+) -> u64 {
+  // SAFETY: an `Avx512` exists only where the CPU has AVX-512BW (see
+  // `Avx512::new`), and AVX-512BW is all the helpers called here need.
   unsafe {
     let mask = match needles.bytes() {
       [] => 0,

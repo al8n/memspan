@@ -9,7 +9,7 @@
 use core::arch::x86_64::*;
 
 use crate::Needles;
-use crate::needles::arch::x86::eq_any_mask_avx2;
+use crate::needles::arch::x86::{Avx2, eq_any_mask_avx2};
 
 const CHUNK: usize = 32;
 
@@ -320,6 +320,8 @@ pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
+  // Made once: this kernel runs with the tier, so the proof is free.
+  let avx2 = Avx2::new();
   let len = input.len();
   if len < CHUNK {
     return input
@@ -334,8 +336,8 @@ where
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::count_matches_scalar(input, needles);
     };
-    let m0 = movemask(eq_any_mask_avx2(&needles, c0));
-    let m1 = movemask(eq_any_mask_avx2(&needles, c1));
+    let m0 = movemask(eq_any_mask_avx2(avx2, &needles, c0));
+    let m1 = movemask(eq_any_mask_avx2(avx2, &needles, c1));
     count += m0.count_ones() as usize;
     count += m1.count_ones() as usize;
     cur += 2 * CHUNK;
@@ -345,7 +347,7 @@ where
     let Some(chunk) = load_at(input, cur) else {
       return super::count_matches_scalar(input, needles);
     };
-    let bits = movemask(eq_any_mask_avx2(&needles, chunk));
+    let bits = movemask(eq_any_mask_avx2(avx2, &needles, chunk));
     count += bits.count_ones() as usize;
     cur += CHUNK;
   }
@@ -355,7 +357,7 @@ where
     let Some(chunk) = load_last(input) else {
       return super::count_matches_scalar(input, needles);
     };
-    let bits = movemask(eq_any_mask_avx2(&needles, chunk));
+    let bits = movemask(eq_any_mask_avx2(avx2, &needles, chunk));
     let already = cur - overlap_start;
     let scan_mask = (!0u32) << already;
     count += (bits & scan_mask).count_ones() as usize;
@@ -370,6 +372,8 @@ pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
+  // Made once: this kernel runs with the tier, so the proof is free.
+  let avx2 = Avx2::new();
   let len = input.len();
   if len < CHUNK {
     let mut last = None;
@@ -387,8 +391,8 @@ where
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::find_last_scalar(input, needles);
     };
-    let b0 = movemask(eq_any_mask_avx2(&needles, c0));
-    let b1 = movemask(eq_any_mask_avx2(&needles, c1));
+    let b0 = movemask(eq_any_mask_avx2(avx2, &needles, c0));
+    let b1 = movemask(eq_any_mask_avx2(avx2, &needles, c1));
     if b0 != 0 {
       last = Some(cur + (31 - b0.leading_zeros()) as usize);
     }
@@ -402,7 +406,7 @@ where
     let Some(chunk) = load_at(input, cur) else {
       return super::find_last_scalar(input, needles);
     };
-    let bits = movemask(eq_any_mask_avx2(&needles, chunk));
+    let bits = movemask(eq_any_mask_avx2(avx2, &needles, chunk));
     if bits != 0 {
       last = Some(cur + (31 - bits.leading_zeros()) as usize);
     }
@@ -414,7 +418,7 @@ where
     let Some(chunk) = load_last(input) else {
       return super::find_last_scalar(input, needles);
     };
-    let bits = movemask(eq_any_mask_avx2(&needles, chunk));
+    let bits = movemask(eq_any_mask_avx2(avx2, &needles, chunk));
     let already = cur - overlap_start;
     let scan_mask = (!0u32) << already;
     let hit_bits = bits & scan_mask;
@@ -434,6 +438,8 @@ pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
+  // Made once: this kernel runs with the tier, so the proof is free.
+  let avx2 = Avx2::new();
   let len = input.len();
   if len < CHUNK {
     return needles.tail_find(input);
@@ -448,8 +454,8 @@ where
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return needles.tail_find(input);
     };
-    let m0 = eq_any_mask_avx2(&needles, c0);
-    let m1 = eq_any_mask_avx2(&needles, c1);
+    let m0 = eq_any_mask_avx2(avx2, &needles, c0);
+    let m1 = eq_any_mask_avx2(avx2, &needles, c1);
     let combined = movemask(_mm256_or_si256(m0, m1));
     if combined != 0 {
       let b0 = movemask(m0);
@@ -466,7 +472,7 @@ where
     let Some(chunk) = load_at(input, cur) else {
       return needles.tail_find(input);
     };
-    let bits = movemask(eq_any_mask_avx2(&needles, chunk));
+    let bits = movemask(eq_any_mask_avx2(avx2, &needles, chunk));
     if bits != 0 {
       return Some(cur + bits.trailing_zeros() as usize);
     }
@@ -481,7 +487,7 @@ where
   let Some(chunk) = load_last(input) else {
     return needles.tail_find(input);
   };
-  let bits = movemask(eq_any_mask_avx2(&needles, chunk));
+  let bits = movemask(eq_any_mask_avx2(avx2, &needles, chunk));
   let already = cur - overlap_start;
   let scan_mask = (!0u32) << already;
   let hit_bits = bits & scan_mask;
@@ -498,6 +504,8 @@ pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
+  // Made once: this kernel runs with the tier, so the proof is free.
+  let avx2 = Avx2::new();
   let len = input.len();
   if len < CHUNK {
     return needles.prefix_len(input);
@@ -513,8 +521,8 @@ where
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return needles.prefix_len(input);
     };
-    let m0 = eq_any_mask_avx2(&needles, c0);
-    let m1 = eq_any_mask_avx2(&needles, c1);
+    let m0 = eq_any_mask_avx2(avx2, &needles, c0);
+    let m1 = eq_any_mask_avx2(avx2, &needles, c1);
     let combined = movemask(_mm256_and_si256(m0, m1));
     if combined != !0u32 {
       let b0 = movemask(m0);
@@ -531,7 +539,7 @@ where
     let Some(chunk) = load_at(input, cur) else {
       return needles.prefix_len(input);
     };
-    let bits = movemask(eq_any_mask_avx2(&needles, chunk));
+    let bits = movemask(eq_any_mask_avx2(avx2, &needles, chunk));
     if bits != !0u32 {
       return cur + (!bits).trailing_zeros() as usize;
     }
@@ -546,7 +554,7 @@ where
   let Some(chunk) = load_last(input) else {
     return needles.prefix_len(input);
   };
-  let bits = movemask(eq_any_mask_avx2(&needles, chunk));
+  let bits = movemask(eq_any_mask_avx2(avx2, &needles, chunk));
   let already = cur - overlap_start;
   let scan_mask = (!0u32) << already;
   let non_match = (!bits) & scan_mask;
