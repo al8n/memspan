@@ -1,4 +1,8 @@
-use crate::{Needles, Tier, needles::OrNonAscii};
+use crate::{
+  ClassSpec, Needles, Tier,
+  class::{FieldContent, Tchar},
+  needles::OrNonAscii,
+};
 
 // Only the targets with a SIMD tier match on the kind.
 #[cfg(any(
@@ -83,6 +87,20 @@ fn prefix_len_by(input: &[u8], is_match: impl Fn(u8) -> bool) -> usize {
     .iter()
     .position(|&byte| !is_match(byte))
     .unwrap_or(input.len())
+}
+
+/// The length of the leading run of `input` in `C`'s class: the scalar loop of
+/// [`skip_while_class`].
+#[inline(always)]
+pub(crate) fn prefix_len_class<C: ClassSpec>(input: &[u8]) -> usize {
+  prefix_len_by(input, |byte| C::CLASS.contains(byte))
+}
+
+/// The index of the first byte of `input` in `C`'s class: the scalar loop of
+/// [`skip_until_class`].
+#[inline(always)]
+pub(crate) fn find_class<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  input.iter().position(|&byte| C::CLASS.contains(byte))
 }
 
 #[inline(always)]
@@ -411,7 +429,11 @@ fn find_last_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
 // inlined scalar loop, so the kernels keep their size and their short-input
 // overhead. They are gated on the union of the SIMD backend modules' gates.
 
-/// The `else` arm of an ASCII-class kernel: `prefix_len(input)`.
+/// The `else` arm of a class kernel: `prefix_len(input)`.
+///
+/// Generic over the scan, not a `fn` pointer, so each kernel's copy is
+/// compiled with its caller and the optimiser sees that it cannot unwind: the
+/// link-time no-panic proofs then hold without fat LTO.
 #[cfg(any(
   all(target_arch = "aarch64", target_feature = "neon"),
   all(
@@ -422,8 +444,27 @@ fn find_last_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
 ))]
 #[cold]
 #[inline(never)]
-pub(crate) fn cold_prefix_len_with(input: &[u8], prefix_len: fn(&[u8]) -> usize) -> usize {
+pub(crate) fn cold_prefix_len_with<F: Fn(&[u8]) -> usize>(input: &[u8], prefix_len: F) -> usize {
   prefix_len(input)
+}
+
+/// The `else` arm of a `skip_until_class` kernel: `find(input)`. Generic for
+/// the same reason as [`cold_prefix_len_with`].
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+#[cold]
+#[inline(never)]
+pub(crate) fn cold_find_with<F: Fn(&[u8]) -> Option<usize>>(
+  input: &[u8],
+  find: F,
+) -> Option<usize> {
+  find(input)
 }
 
 /// The `else` arm of a `skip_until` kernel.
@@ -564,7 +605,7 @@ fn dispatch_find_last_x86<Nd: Needles>(tier: Tier, input: &[u8], needles: Nd) ->
   target_feature = "sse2"
 ))]
 macro_rules! x86_class_dispatch {
-  ($tier:expr, $input:expr, $scalar:ident, $sse2_fn:path, $avx2_fn:path, $avx512_fn:path) => {{
+  ($tier:expr, $input:expr, $scalar:expr, $sse2_fn:expr, $avx2_fn:expr, $avx512_fn:expr) => {{
     let kind = $tier.select();
     #[cfg(target_arch = "x86_64")]
     {
@@ -1716,6 +1757,164 @@ pub fn skip_ascii_control_with(tier: Tier, input: &[u8]) -> usize {
       prefix_len_ascii_control(input)
     }
   }
+}
+
+/// Returns the length of the leading run of `input` whose bytes are all in
+/// `C`'s class: the index of the first byte not in it, or `input.len()`.
+///
+/// The class is a type ([`ClassSpec`]), so each kernel is compiled for it and
+/// its compares fold to constants.
+///
+/// Runs at [`Tier::current`]; [`skip_while_class_with`] takes the tier.
+#[inline(always)]
+pub fn skip_while_class<C: ClassSpec>(input: &[u8]) -> usize {
+  skip_while_class_with::<C>(Tier::current(), input)
+}
+
+/// [`skip_while_class`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_while_class_with<C: ClassSpec>(tier: Tier, input: &[u8]) -> usize {
+  cfg_select! {
+    all(target_arch = "aarch64", target_feature = "neon") => {
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_class::<C>(input);
+      }
+      if matches!(tier.select(), Kind::Neon) {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_while_class::<C>(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_class::<C>(input)
+    }
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
+      x86_class_dispatch!(tier, input, prefix_len_class::<C>, sse2::skip_while_class::<C>, avx2::skip_while_class::<C>, avx512::skip_while_class::<C>)
+    }
+    target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_class::<C>(input);
+      }
+      #[cfg(target_feature = "simd128")]
+      if matches!(tier.select(), Kind::Simd128) {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_while_class::<C>(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_class::<C>(input)
+    }
+    _ => {
+      let _ = tier;
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_class::<C>(input)
+    }
+  }
+}
+
+/// Returns the index of the first byte of `input` in `C`'s class, or `None`
+/// when no byte is in it.
+///
+/// The class is a type ([`ClassSpec`]), so each kernel is compiled for it and
+/// its compares fold to constants.
+///
+/// Runs at [`Tier::current`]; [`skip_until_class_with`] takes the tier.
+#[inline(always)]
+pub fn skip_until_class<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  skip_until_class_with::<C>(Tier::current(), input)
+}
+
+/// [`skip_until_class`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_until_class_with<C: ClassSpec>(tier: Tier, input: &[u8]) -> Option<usize> {
+  cfg_select! {
+    all(target_arch = "aarch64", target_feature = "neon") => {
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return find_class::<C>(input);
+      }
+      if matches!(tier.select(), Kind::Neon) {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_until_class::<C>(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      find_class::<C>(input)
+    }
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
+      x86_class_dispatch!(tier, input, find_class::<C>, sse2::skip_until_class::<C>, avx2::skip_until_class::<C>, avx512::skip_until_class::<C>)
+    }
+    target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return find_class::<C>(input);
+      }
+      #[cfg(target_feature = "simd128")]
+      if matches!(tier.select(), Kind::Simd128) {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_until_class::<C>(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      find_class::<C>(input)
+    }
+    _ => {
+      let _ = tier;
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      find_class::<C>(input)
+    }
+  }
+}
+
+/// Returns the length of the leading run of RFC 9110 section 5.6.2 `tchar`
+/// bytes: the bytes of a token (`!#$%&'*+-.^_` and backtick, `|`, `~`, DIGIT
+/// and ALPHA).
+///
+/// Runs at [`Tier::current`]; [`skip_tchar_with`] takes the tier.
+#[inline(always)]
+pub fn skip_tchar(input: &[u8]) -> usize {
+  skip_while_class::<Tchar>(input)
+}
+
+/// [`skip_tchar`] at an explicit [`Tier`].
+#[inline(always)]
+pub fn skip_tchar_with(tier: Tier, input: &[u8]) -> usize {
+  skip_while_class_with::<Tchar>(tier, input)
+}
+
+/// Returns the length of the leading run of RFC 9110 section 5.5 field-content
+/// bytes: HTAB, SP, VCHAR and obs-text. The run ends at the first other
+/// control byte, CR and LF included.
+///
+/// Runs at [`Tier::current`]; [`skip_field_content_with`] takes the tier.
+#[inline(always)]
+pub fn skip_field_content(input: &[u8]) -> usize {
+  skip_while_class::<FieldContent>(input)
+}
+
+/// [`skip_field_content`] at an explicit [`Tier`].
+#[inline(always)]
+pub fn skip_field_content_with(tier: Tier, input: &[u8]) -> usize {
+  skip_while_class_with::<FieldContent>(tier, input)
 }
 
 /// Returns the number of bytes in `input` that match any of `needles`.

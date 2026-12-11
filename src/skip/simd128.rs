@@ -181,70 +181,163 @@ macro_rules! skip_ascii_class {
   ($name:ident, $prefix_len:ident, $mask:ident) => {
     #[inline(always)]
     pub(super) fn $name(input: &[u8]) -> usize {
-      let len = input.len();
-      if len < CHUNK {
-        return super::$prefix_len(input);
-      }
-      let first = super::$prefix_len(&input[..CLASS_PROBE]);
-      if first != CLASS_PROBE {
-        return first;
-      }
-
-      // A probe narrower than a chunk cannot be credited against the vector
-      // loop's grid, so the loop restarts at zero and re-reads the probed
-      // bytes. With the shipped chunk-width probe this folds to `CHUNK` and
-      // the generated code is unchanged.
-      let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
-
-      while cur + 2 * CHUNK <= len {
-        let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let m0 = $mask(c0);
-        let m1 = $mask(c1);
-        let combined = bitmask(v128_and(m0, m1));
-        if combined != 0xFFFF {
-          let b0 = bitmask(m0);
-          if b0 != 0xFFFF {
-            return cur + ((!b0) & 0xFFFF).trailing_zeros() as usize;
-          }
-          let b1 = bitmask(m1);
-          return cur + CHUNK + ((!b1) & 0xFFFF).trailing_zeros() as usize;
-        }
-        cur += 2 * CHUNK;
-      }
-
-      while cur + CHUNK <= len {
-        let Some(chunk) = load_at(input, cur) else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let bits = bitmask($mask(chunk));
-        if bits != 0xFFFF {
-          return cur + ((!bits) & 0xFFFF).trailing_zeros() as usize;
-        }
-        cur += CHUNK;
-      }
-
-      if cur == len {
-        return len;
-      }
-
-      let overlap_start = len - CHUNK;
-      let Some(chunk) = load_last(input) else {
-        return super::cold_prefix_len_with(input, super::$prefix_len);
-      };
-      let bits = bitmask($mask(chunk));
-      let already = cur - overlap_start;
-      let scan_mask = (!0u32) << already;
-      let non_match = (!bits) & scan_mask & 0xFFFF;
-      if non_match != 0 {
-        overlap_start + non_match.trailing_zeros() as usize
-      } else {
-        len
-      }
+      skip_ascii_class!(@while input, super::$prefix_len, $mask)
     }
   };
+  (generic_while $name:ident) => {
+    #[inline(always)]
+    pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> usize {
+      skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
+    }
+  };
+  (generic_until $name:ident) => {
+    #[inline(always)]
+    pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
+      skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
+    }
+  };
+  (@while $input:ident, $prefix_len:expr, $mask:expr) => {{
+    let input = $input;
+    let len = input.len();
+    if len < CHUNK {
+      return $prefix_len(input);
+    }
+    let first = $prefix_len(&input[..CLASS_PROBE]);
+    if first != CLASS_PROBE {
+      return first;
+    }
+
+    // A probe narrower than a chunk cannot be credited against the vector
+    // loop's grid, so the loop restarts at zero and re-reads the probed
+    // bytes. With the shipped chunk-width probe this folds to `CHUNK` and
+    // the generated code is unchanged.
+    let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
+
+    while cur + 2 * CHUNK <= len {
+      let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+        return super::cold_prefix_len_with(input, $prefix_len);
+      };
+      let m0 = $mask(c0);
+      let m1 = $mask(c1);
+      let combined = bitmask(v128_and(m0, m1));
+      if combined != 0xFFFF {
+        let b0 = bitmask(m0);
+        if b0 != 0xFFFF {
+          return cur + ((!b0) & 0xFFFF).trailing_zeros() as usize;
+        }
+        let b1 = bitmask(m1);
+        return cur + CHUNK + ((!b1) & 0xFFFF).trailing_zeros() as usize;
+      }
+      cur += 2 * CHUNK;
+    }
+
+    while cur + CHUNK <= len {
+      let Some(chunk) = load_at(input, cur) else {
+        return super::cold_prefix_len_with(input, $prefix_len);
+      };
+      let bits = bitmask($mask(chunk));
+      if bits != 0xFFFF {
+        return cur + ((!bits) & 0xFFFF).trailing_zeros() as usize;
+      }
+      cur += CHUNK;
+    }
+
+    if cur == len {
+      return len;
+    }
+
+    let overlap_start = len - CHUNK;
+    let Some(chunk) = load_last(input) else {
+      return super::cold_prefix_len_with(input, $prefix_len);
+    };
+    let bits = bitmask($mask(chunk));
+    let already = cur - overlap_start;
+    let scan_mask = (!0u32) << already;
+    let non_match = (!bits) & scan_mask & 0xFFFF;
+    if non_match != 0 {
+      overlap_start + non_match.trailing_zeros() as usize
+    } else {
+      len
+    }
+  }};
+  (@until $input:ident, $find:expr, $mask:expr) => {{
+    let input = $input;
+    let len = input.len();
+    if len < CHUNK {
+      return $find(input);
+    }
+    if let Some(hit) = $find(&input[..CLASS_PROBE]) {
+      return Some(hit);
+    }
+
+    let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
+
+    while cur + 2 * CHUNK <= len {
+      let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+        return super::cold_find_with(input, $find);
+      };
+      let m0 = $mask(c0);
+      let m1 = $mask(c1);
+      if bitmask(v128_or(m0, m1)) != 0 {
+        let b0 = bitmask(m0);
+        if b0 != 0 {
+          return Some(cur + b0.trailing_zeros() as usize);
+        }
+        let b1 = bitmask(m1);
+        return Some(cur + CHUNK + b1.trailing_zeros() as usize);
+      }
+      cur += 2 * CHUNK;
+    }
+
+    while cur + CHUNK <= len {
+      let Some(chunk) = load_at(input, cur) else {
+        return super::cold_find_with(input, $find);
+      };
+      let bits = bitmask($mask(chunk));
+      if bits != 0 {
+        return Some(cur + bits.trailing_zeros() as usize);
+      }
+      cur += CHUNK;
+    }
+
+    if cur == len {
+      return None;
+    }
+
+    let overlap_start = len - CHUNK;
+    let Some(chunk) = load_last(input) else {
+      return super::cold_find_with(input, $find);
+    };
+    let bits = bitmask($mask(chunk));
+    let already = cur - overlap_start;
+    let hit = bits & ((!0u32) << already);
+    if hit != 0 {
+      Some(overlap_start + hit.trailing_zeros() as usize)
+    } else {
+      None
+    }
+  }};
 }
+
+/// Lanes whose byte is in `C`'s class are all-ones: one compare per single
+/// byte and one range test per range. `C::CLASS` is a constant here, so both
+/// loops unroll and every splat folds.
+#[inline(always)]
+fn class_mask<C: crate::ClassSpec>(chunk: v128) -> v128 {
+  let class = C::CLASS;
+  let mut acc = u8x16_splat(0);
+  for &byte in class.bytes() {
+    acc = v128_or(acc, u8x16_eq(chunk, u8x16_splat(byte)));
+  }
+  for &(lo, hi) in class.ranges() {
+    acc = v128_or(acc, range_mask(chunk, lo, hi));
+  }
+  acc
+}
+
+// The generic class kernels: `skip_while_class` and `skip_until_class`.
+skip_ascii_class!(generic_while skip_while_class);
+skip_ascii_class!(generic_until skip_until_class);
 
 skip_ascii_class!(skip_binary, prefix_len_binary, binary_mask);
 skip_ascii_class!(skip_octal_digits, prefix_len_octal_digits, octal_digit_mask);
