@@ -94,14 +94,14 @@ jobs:
             rustflags: '--cfg memspan_disable_avx512'
             label: ubuntu-x86_64-avx2-max
 
-          # x86_64 with AVX-512 and AVX2 both disabled: forces the SSE4.2
-          # dispatch branch. Every x86_64 CPU since ~2008 has SSE4.2, so
-          # this tier exercises the SSE4.2 kernel on every runner.
+          # x86_64 with AVX-512 and AVX2 both disabled: forces the SSE2
+          # dispatch branch. SSE2 is part of the x86_64 baseline, so this
+          # tier exercises the SSE2 kernel on every runner.
           - os: ubuntu-latest
             arch: x86_64
-            tier: sse42-max
+            tier: sse2-max
             rustflags: '--cfg memspan_disable_avx512 --cfg memspan_disable_avx2'
-            label: ubuntu-x86_64-sse42-max
+            label: ubuntu-x86_64-sse2-max
 
           # x86_64 with every SIMD backend short-circuited: scalar-only
           # baseline. Pairs with `ubuntu-x86_64-default` to measure the

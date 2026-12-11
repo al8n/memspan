@@ -11,7 +11,7 @@ constant:
 
     const _: () = assert!(super::CLASS_PROBE_OVERRIDE != 0 || CLASS_PROBE == 8);
 
-rustc evaluates that on every build of the crate -- SSE4.2, AVX2 and AVX-512 in
+rustc evaluates that on every build of the crate -- SSE2, AVX2 and AVX-512 in
 every x86 job, NEON in `cross` and the aarch64 `miri` legs, wasm `simd128` in
 `test-wasm-simd128` -- so a widened probe is a failed build rather than a red
 script. Four review rounds were spent teaching a Python parser what the compiler

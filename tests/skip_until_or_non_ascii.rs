@@ -52,12 +52,13 @@
 //!
 //! Whichever backend the host dispatches to is the one under test. `ci.yml`
 //! pins the others, each leg asserting its tier first: `asan` runs this suite
-//! at the scalar, SSE4.2 and AVX2 tiers and on NEON, `test-sde` under an
-//! emulated CPU for each x86 tier, and `miri-tier` at each x86_64 tier.
-//! `.github/workflows/coverage.yml` has forced-scalar and SSE4.2-max legs of
-//! its own (the `macos-aarch64-scalar`, `linux-x86_64-sse42-max` and
-//! `linux-x86_64-scalar` legs). One seam predates this test and stays outside
-//! them all: the i686 SSE2 mask is only ever compiled, never run.
+//! at the scalar, SSE2 and AVX2 tiers and on NEON, `test-sde` under an
+//! emulated CPU for each x86 tier, and `miri-tier` at each x86_64 SIMD tier.
+//! `.github/workflows/coverage.yml` has forced-scalar and SSE2-max legs of
+//! its own (the `macos-aarch64-scalar`, `linux-x86_64-sse2-max` and
+//! `linux-x86_64-scalar` legs). The 32-bit x86 build runs only under miri: SSE2
+//! is a compile-time feature of i686, so the `miri-sb` and `miri-tb` i686 legs
+//! run its SSE2 masks.
 
 mod common;
 
@@ -327,7 +328,7 @@ fn alignment_lengths() -> &'static [usize] {
   }
 }
 
-/// SSE4.2 on x86_64, NEON and simd128: the 16-byte probe, then one overlap tail.
+/// SSE2 on x86_64, NEON and simd128: the 16-byte probe, then one overlap tail.
 const TIER_16_LENGTHS: &[usize] = &[16, 17, 31];
 
 /// AVX2 on x86_64, where offsets below 32 are still its probe, so 32 and up are

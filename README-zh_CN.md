@@ -39,8 +39,8 @@ assert_eq!(comma, Some(8));
 
 | 架构 | 分发顺序 |
 |---|---|
-| x86\_64 | AVX-512BW → AVX2 → SSE4.2 → 标量 |
-| x86 | SSE4.2 → 标量 |
+| x86\_64 | AVX-512（Ice Lake 级）→ AVX2 → SSE2 → 标量 |
+| x86 | SSE2 → 标量 |
 | aarch64 | NEON → 标量 |
 | wasm32 | SIMD128 → 标量 |
 | 其他 | 标量 |
@@ -106,6 +106,33 @@ assert_eq!(lines, 3);
 let last = memspan::find_last(b"\"hello\"", b'"');
 assert_eq!(last, Some(6));
 ```
+
+## 层级（Tier）
+
+上面的扫描都运行在 `Tier::current()` 上。启用 `std` 时，它是 CPU 支持的最高层级，首次使用时检测并缓存；不启用 `std` 时，它是构建的目标特性所能证明的最高层级。每个扫描函数都有一个 `*_with` 版本，以 `Tier` 为第一个参数，因此热循环可以只取一次层级，再传给每次扫描：
+
+```rust
+use memspan::{Tier, TierKind, skip_until_with, skip_whitespace_with};
+
+// 在循环外取一次。封顶是可选的：这里排除 AVX-512 内核，
+// 在本来就不会运行它们的地方不起作用。
+let tier = Tier::current().at_most(TierKind::Avx2);
+
+let fields: [&[u8]; 2] = [b"Host: example.com", b"Accept:  */*"];
+let values: [&[u8]; 2] = [b"example.com", b"*/*"];
+for (field, value) in fields.into_iter().zip(values) {
+    let colon = skip_until_with(tier, field, b':').unwrap();
+    let rest = &field[colon + 1..];
+    assert_eq!(&rest[skip_whitespace_with(tier, rest)..], value);
+}
+
+// 层级只决定运行哪些内核，从不改变结果。
+assert_eq!(skip_until_with(Tier::scalar(), b"Host: example.com", b':'), Some(4));
+```
+
+其他安全的构造函数有：`Tier::scalar()`，在所有目标上都能运行；`Tier::baseline()`，编译期目标特性所能证明的最高层级；以及启用 `std` 时的 `Tier::detect()`，每次调用都询问 CPU。在 x86\_64 上，`unsafe` 的 `Tier::assume_avx2()` 和 `Tier::assume_avx512()` 跳过检测：调用方保证运行这些扫描的每个 CPU 都具备该层级的特性。
+
+AVX-512 层级需要 Ice Lake 特性集：AVX2、AVX-512F、AVX-512BW 和 AVX-512VBMI2。更早的 AVX-512 CPU（Skylake-SP、Cascade Lake）在 512 位负载下会降频，它们运行 AVX2 层级。
 
 ## 使用 `skip_class!` 自定义字节类
 

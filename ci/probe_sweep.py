@@ -61,7 +61,7 @@ GROUP_PREFIX = "lexer_sweep_"
 # scanners exist is read from these files rather than restated here.
 BACKEND_SOURCES = {
     "neon": "src/skip/neon.rs",
-    "sse42": "src/skip/sse42.rs",
+    "sse2": "src/skip/sse2.rs",
     "avx2": "src/skip/avx2.rs",
     "avx512": "src/skip/avx512.rs",
     "simd128": "src/skip/simd128.rs",

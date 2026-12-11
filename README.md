@@ -43,8 +43,8 @@ available SIMD backend at runtime:
 
 | Architecture | Dispatch order |
 |---|---|
-| x86\_64 | AVX-512BW → AVX2 → SSE4.2 → scalar (scalar only without `sse2`, e.g. `x86_64-unknown-none`) |
-| x86 | SSE4.2 → scalar (scalar only without `sse2` at compile time, e.g. i586) |
+| x86\_64 | AVX-512 (Ice Lake class) → AVX2 → SSE2 → scalar (scalar only without `sse2`, e.g. `x86_64-unknown-none`) |
+| x86 | SSE2 → scalar (scalar only without `sse2` at compile time, e.g. i586) |
 | aarch64 | NEON → scalar (scalar only without `neon` at compile time, e.g. `aarch64-unknown-none-softfloat`) |
 | wasm32 | SIMD128 → scalar |
 | other | scalar |
@@ -113,6 +113,44 @@ assert_eq!(lines, 3);
 let last = memspan::find_last(b"\"hello\"", b'"');
 assert_eq!(last, Some(6));
 ```
+
+## Tiers
+
+The scans above run at `Tier::current()`. Under `std` that is the highest tier
+the CPU supports, detected on first use and then cached; without `std` it is
+the highest tier the build's target features prove. Every scan has a `*_with`
+twin that takes the `Tier` as its first argument, so a hot loop can take the
+tier once and pass it to every scan:
+
+```rust
+use memspan::{Tier, TierKind, skip_until_with, skip_whitespace_with};
+
+// Once, outside the loop. Capping is optional: this one rules out the
+// AVX-512 kernels, and changes nothing where they would not run anyway.
+let tier = Tier::current().at_most(TierKind::Avx2);
+
+let fields: [&[u8]; 2] = [b"Host: example.com", b"Accept:  */*"];
+let values: [&[u8]; 2] = [b"example.com", b"*/*"];
+for (field, value) in fields.into_iter().zip(values) {
+    let colon = skip_until_with(tier, field, b':').unwrap();
+    let rest = &field[colon + 1..];
+    assert_eq!(&rest[skip_whitespace_with(tier, rest)..], value);
+}
+
+// A tier changes which kernels run, never the answer.
+assert_eq!(skip_until_with(Tier::scalar(), b"Host: example.com", b':'), Some(4));
+```
+
+The other safe constructors are `Tier::scalar()`, which runs on every target,
+`Tier::baseline()`, the highest tier the compile-time target features prove,
+and, under `std`, `Tier::detect()`, which asks the CPU on every call. On
+x86\_64 the `unsafe` `Tier::assume_avx2()` and `Tier::assume_avx512()` skip the
+check: the caller promises that every CPU that runs the scans has the tier's
+features.
+
+The AVX-512 tier needs the Ice Lake set: AVX2, AVX-512F, AVX-512BW and
+AVX-512VBMI2. The earlier AVX-512 CPUs, which lower their clock under 512-bit
+work (Skylake-SP, Cascade Lake), run the AVX2 tier.
 
 ## Custom classes with `skip_class!`
 

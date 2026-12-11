@@ -4,7 +4,7 @@
 # Usage: ci/tier_probe.sh <tier> <cargo command...>
 #
 # <tier> becomes MEMSPAN_EXPECT_TIER: the tier the build's flags select, one of
-# scalar, sse42, avx2, avx512, neon or simd128. The cargo command is the leg's
+# scalar, sse2, avx2, avx512, neon or simd128. The cargo command is the leg's
 # own, such as `cargo test --target x86_64-unknown-linux-gnu` or
 # `cargo miri test --target x86_64-unknown-linux-gnu`, and the caller's
 # RUSTFLAGS must carry `--cfg memspan_tier_probe`. Without that cfg the test

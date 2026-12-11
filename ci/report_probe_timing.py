@@ -62,18 +62,18 @@ Against those margins, the spread each constraining cell actually shows.
 Max over min across every recorded observation of that class at the shipped
 width, per tier:
 
-| class | `sse42` spread | `avx2` spread |
+| class | `sse2` spread | `avx2` spread |
 |---|---|---|
 | `skip_ident` | 0.7% | 0.3% |
 | `skip_ident_start` | 5.4% | 1.1% |
 
-`skip_ident_start` on SSE4.2 moves 5.4% between runs and constrains nothing --
+`skip_ident_start` on SSE2 moves 5.4% between runs and constrains nothing --
 it sits near 0.67, far under either line. The cells that do constrain the lines
 reproduce to a percent or better.
 
 # What the numbers are not
 
-They are **not** a scalar-parity claim. At the shipped width SSE4.2 `skip_ident`
+They are **not** a scalar-parity claim. At the shipped width SSE2 `skip_ident`
 measures 1.18 and AVX2 `skip_ident_start` 1.11, both above parity, and both are
 the best configuration the probe sweep found. No line here sits at 1.00, and
 none is positioned to answer a parity question; each backend's `CLASS_PROBE` doc
@@ -123,22 +123,26 @@ DEFAULT_ROUNDS = 5
 # hosted pool in CI run `31318907511`, same CPU model. The chunk-width tuples are
 # the sweep's two rounds at that width.
 #
+# The `sse2` tuples were recorded while the 128-bit tier was compiled for SSE4.2
+# and named `sse42`. Its kernels are the same code compiled for SSE2 now, and
+# the observations stand until the next probe sweep measures that build.
+#
 # These are the reference lines' only inputs. `reference_lines()` derives the
 # lines from them, and the selftest derives both docstring tables from them, so
 # adding an observation moves the documentation with the data.
-SHIPPED_SSE42 = {
+SHIPPED_SSE2 = {
     "skip_ident": (1.186, 1.181, 1.178, 1.183),
     "skip_ident_start": (0.670, 0.681, 0.658, 0.646),
 }
-CHUNK_SSE42 = {"skip_ident": (1.412, 1.417), "skip_ident_start": (1.279, 1.256)}
+CHUNK_SSE2 = {"skip_ident": (1.412, 1.417), "skip_ident_start": (1.279, 1.256)}
 SHIPPED_AVX2 = {
     "skip_ident": (0.961, 0.959, 0.960, 0.958),
     "skip_ident_start": (1.116, 1.110, 1.113, 1.122),
 }
 CHUNK_AVX2 = {"skip_ident": (1.591, 1.591), "skip_ident_start": (1.245, 1.242)}
 
-SHIPPED_BY_TIER = {"sse42": SHIPPED_SSE42, "avx2": SHIPPED_AVX2}
-CHUNK_BY_TIER = {"sse42": CHUNK_SSE42, "avx2": CHUNK_AVX2}
+SHIPPED_BY_TIER = {"sse2": SHIPPED_SSE2, "avx2": SHIPPED_AVX2}
+CHUNK_BY_TIER = {"sse2": CHUNK_SSE2, "avx2": CHUNK_AVX2}
 
 
 def die(message: str) -> None:
@@ -148,7 +152,7 @@ def die(message: str) -> None:
 
 def monitored() -> list[str]:
     """The classes every recorded table covers, refusing a partial record."""
-    tables = (SHIPPED_SSE42, SHIPPED_AVX2, CHUNK_SSE42, CHUNK_AVX2)
+    tables = (SHIPPED_SSE2, SHIPPED_AVX2, CHUNK_SSE2, CHUNK_AVX2)
     classes = set(tables[0])
     for table in tables[1:]:
         if set(table) != classes:
@@ -429,7 +433,7 @@ def doc_rows(header: str) -> list[list[str]]:
 REFERENCE_HEADER = (
     "| class | reference | worst shipped | nearest chunk | over shipped | under chunk |"
 )
-SPREAD_HEADER = "| class | `sse42` spread | `avx2` spread |"
+SPREAD_HEADER = "| class | `sse2` spread | `avx2` spread |"
 
 
 def check_documented_tables() -> list[str]:
@@ -478,7 +482,7 @@ def check_documented_tables() -> list[str]:
             name = row[0]
             derived = [
                 f"{spread(SHIPPED_BY_TIER[tier][name]) * 100:.1f}%"
-                for tier in ("sse42", "avx2")
+                for tier in ("sse2", "avx2")
             ]
             if row[1:] != derived:
                 wrong.append(
@@ -566,8 +570,8 @@ def selftest() -> int:
     # is a breach message therefore also asserts that the run passed.
     cases: list[tuple[str, str, list[str] | None, bool, str]] = [
         (
-            "the recorded shipped SSE4.2 ratios report clean, 1.18 included",
-            tree(SHIPPED_SSE42),
+            "the recorded shipped SSE2 ratios report clean, 1.18 included",
+            tree(SHIPPED_SSE2),
             None,
             True,
             "kept its median inside its reference line",
@@ -580,15 +584,15 @@ def selftest() -> int:
             "kept its median inside its reference line",
         ),
         (
-            "a chunk-width SSE4.2 probe is reported as over, and does not fail",
-            tree(CHUNK_SSE42),
+            "a chunk-width SSE2 probe is reported as over, and does not fail",
+            tree(CHUNK_SSE2),
             None,
             True,
             "::warning::",
         ),
         (
-            "a chunk-width SSE4.2 probe names the class and the median",
-            tree(CHUNK_SSE42),
+            "a chunk-width SSE2 probe names the class and the median",
+            tree(CHUNK_SSE2),
             None,
             True,
             "`skip_ident` has a median of 1.412",
@@ -661,42 +665,42 @@ def selftest() -> int:
         (
             "the lines are load-bearing in the report: at 1.00 the shipped tree "
             "is marked, so they are not a parity claim",
-            tree(SHIPPED_SSE42),
+            tree(SHIPPED_SSE2),
             ["--selftest-reference", f"{ident}=1.00,{start}=1.00"],
             True,
             "`skip_ident` has a median of 1.18",
         ),
         (
             "an even round count is refused",
-            tree(SHIPPED_SSE42, rounds=4),
+            tree(SHIPPED_SSE2, rounds=4),
             ["--rounds", "4"],
             False,
             "must be odd and at least 3",
         ),
         (
             "a single round is refused",
-            tree(SHIPPED_SSE42, rounds=1),
+            tree(SHIPPED_SSE2, rounds=1),
             ["--rounds", "1"],
             False,
             "must be odd and at least 3",
         ),
         (
             "a missing `scalar` series is an error, not a pass",
-            tree(SHIPPED_SSE42, drop=(3, ident, DENOMINATOR)),
+            tree(SHIPPED_SSE2, drop=(3, ident, DENOMINATOR)),
             None,
             False,
             "no `scalar` result for `skip_ident`",
         ),
         (
             "a missing `memspan` series is an error, not a pass",
-            tree(SHIPPED_SSE42, drop=(1, start, NUMERATOR)),
+            tree(SHIPPED_SSE2, drop=(1, start, NUMERATOR)),
             None,
             False,
             "no `memspan` result for `skip_ident_start`",
         ),
         (
             "a round that never ran is an error, not a pass",
-            tree(SHIPPED_SSE42, rounds=3),
+            tree(SHIPPED_SSE2, rounds=3),
             None,
             False,
             f"no criterion results at all under baseline `{BASELINE_PREFIX}4`",
@@ -710,21 +714,21 @@ def selftest() -> int:
         ),
         (
             "a class the bench never produced is an error, not a pass",
-            tree(SHIPPED_SSE42),
+            tree(SHIPPED_SSE2),
             ["--selftest-reference", f"{ident}=1.29,skip_never_benched=1.29"],
             False,
             "no `memspan` result for `skip_never_benched`",
         ),
         (
             "a `--selftest-reference` entry that is not `class=ratio` is refused",
-            tree(SHIPPED_SSE42),
+            tree(SHIPPED_SSE2),
             ["--selftest-reference", "skip_ident"],
             False,
             "is not `class=ratio`",
         ),
         (
             "an empty `--selftest-reference` is refused",
-            tree(SHIPPED_SSE42),
+            tree(SHIPPED_SSE2),
             ["--selftest-reference", ","],
             False,
             "`--selftest-reference` is empty",

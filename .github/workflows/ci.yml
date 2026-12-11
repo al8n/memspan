@@ -64,7 +64,7 @@ jobs:
   # looks exactly like a correct one.
   #
   # The same job also drives the sweep's two measurement assertions, which no
-  # ordinary run can exercise: every hosted x86 runner has SSE4.2 and AVX2, so
+  # ordinary run can exercise: every hosted x86 runner has SSE2 and AVX2, so
   # their failing branch never executes, and none has AVX-512, so that leg's
   # passing branch never executes either. A green sweep is no evidence that
   # either assertion would fail when it should.
@@ -190,18 +190,16 @@ jobs:
           # to a report as much as it did to a gate: an unpinned leg publishes
           # one tier's timings under another tier's name.
           #
-          # Nothing else would. Under-pinning is silent and total — an SSE4.2
+          # Nothing else would. Under-pinning is silent and total — an SSE2
           # leg that forgot `memspan_disable_avx2` would time the AVX2 kernel
-          # and publish it as SSE4.2 — and a *misspelt* flag is worse, because
+          # and publish it as SSE2 — and a *misspelt* flag is worse, because
           # a `--cfg` name is defined by being passed. `check-cfg` lints the
           # cfg names written in the source, not the ones handed to rustc:
           # `--cfg memspan_disable_avx22` was tried under `-Dwarnings` and
           # compiled clean.
-          - tier: sse42
-            cpu_flag: sse4_2
+          - tier: sse2
             isolate: --cfg memspan_disable_avx512 --cfg memspan_disable_avx2
           - tier: avx2
-            cpu_flag: avx2
             isolate: --cfg memspan_disable_avx512
     steps:
       - uses: actions/checkout@v7
@@ -225,21 +223,22 @@ jobs:
         run: python3 ci/report_probe_timing.py --selftest
 
       # Not a skip, and not a claim about which machine this is. `ubuntu-latest`
-      # selects a generic hosted x64 VM; the flag is required because without it
-      # the dispatcher would fall back below the tier this leg labels, so the
-      # rows would be published under the wrong name. A leg that quietly stands
-      # down when it cannot measure is the failure this repository already had
-      # once, in probe-sweep.yml.
+      # selects a generic hosted x64 VM; the tier's flags are required because
+      # without them the dispatcher would fall back below the tier this leg
+      # labels, so the rows would be published under the wrong name. A leg that
+      # quietly stands down when it cannot measure is the failure this
+      # repository already had once, in probe-sweep.yml. `ci/cpu_tier.sh` holds
+      # the flags each tier needs.
       #
       # The model is recorded rather than required: it is passed to the report
       # as `--host`, so every row says what ran it, and a reader can see whether
       # this run is comparable to the AMD EPYC 7763 the reference lines came
       # from.
-      - name: Require the tier's CPU flag, and record the model
+      - name: Require the tier's CPU flags, and record the model
         shell: bash
         run: |
-          if ! grep -qw "${{ matrix.cpu_flag }}" /proc/cpuinfo; then
-            echo "::error::this runner reports no ${{ matrix.cpu_flag }}, so a ${{ matrix.tier }} row would name a tier this host cannot run"
+          if ! missing="$(bash ci/cpu_tier.sh missing "${{ matrix.tier }}")"; then
+            echo "::error::this runner reports no ${missing:-flags line}, so a ${{ matrix.tier }} row would name a tier this host cannot run"
             grep -m1 'model name' /proc/cpuinfo || true
             exit 1
           fi
@@ -298,15 +297,16 @@ jobs:
       - uses: actions/checkout@v7
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
-      - name: Require SSE4.2 and AVX2, which the pinned tiers need
+      - name: Require SSE2 and AVX2, which the pinned tiers need
         shell: bash
         run: |
-          for flag in sse4_2 avx2; do
-            if ! grep -qw "$flag" /proc/cpuinfo; then
-              echo "::error::this runner reports no $flag, so a tier pinned at or above it cannot run"
-              exit 1
-            fi
-          done
+          if ! missing="$(bash ci/cpu_tier.sh missing avx2)"; then
+            echo "::error::this runner reports no ${missing:-flags line}, so a tier pinned at or above it cannot run"
+            exit 1
+          fi
+      # The runner's best is AVX-512 only with the whole Ice Lake set, which
+      # `ci/cpu_tier.sh` checks: a runner with AVX-512BW but no AVX-512VBMI2
+      # runs the AVX2 tier, and its probe expects AVX2.
       - name: The probe at each pinned tier, and at the runner's best
         shell: bash
         run: |
@@ -318,18 +318,18 @@ jobs:
             echo "::endgroup::"
           }
           probe scalar "--cfg memspan_force_scalar"
-          probe sse42 "--cfg memspan_disable_avx512 --cfg memspan_disable_avx2"
+          probe sse2 "--cfg memspan_disable_avx512 --cfg memspan_disable_avx2"
           probe avx2 "--cfg memspan_disable_avx512"
-          if grep -qw avx512bw /proc/cpuinfo; then best=avx512; else best=avx2; fi
+          best="$(bash ci/cpu_tier.sh best)"
           probe "$best" ""
-      # An SSE4.2 leg whose AVX2 pin is misspelt `memspan_disable_avx22`.
+      # An SSE2 leg whose AVX2 pin is misspelt `memspan_disable_avx22`.
       - name: A misspelt pinning flag runs a tier above the leg's (MUST FAIL)
         env:
           RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe --cfg memspan_disable_avx512 --cfg memspan_disable_avx22
         run: >-
           bash ci/must_fail.sh "the probe of a misspelt AVX2 pin"
           'does not admit' 'ran avx2'
-          -- bash ci/tier_probe.sh sse42 cargo test --target x86_64-unknown-linux-gnu
+          -- bash ci/tier_probe.sh sse2 cargo test --target x86_64-unknown-linux-gnu
       # A leg whose probe cfg is misspelt `memspan_tier_prob`.
       - name: A misspelt probe cfg counts nothing (MUST FAIL)
         env:
@@ -579,19 +579,21 @@ jobs:
 
   # Run the x86_64 test suite under Intel SDE, once per emulated CPU. The
   # standard ubuntu-latest runner is AMD Milan (no native AVX-512), so without
-  # SDE the AVX-512 kernel's `is_x86_feature_detected!("avx512bw")` gate
-  # returns false and the AVX-512 dispatch branch never executes. SDE's CPUID
-  # intercept reports the emulated chip's features instead, so each leg runs
-  # the dispatcher as that chip would, and its tier probe asserts which tier
-  # that is:
+  # SDE `Tier::detect` never finds the AVX-512 tier's Ice Lake set (AVX2,
+  # AVX-512F, AVX-512BW and AVX-512VBMI2) and the AVX-512 dispatch branch never
+  # executes. SDE's CPUID intercept reports the emulated chip's features
+  # instead, so each leg runs the dispatcher as that chip would, and its tier
+  # probe asserts which tier that is:
   #
-  #   -p4p  Pentium 4 Prescott: SSE3, no SSE4.2, so scalar (no SSE2 tier yet)
-  #   -nhm  Nehalem: SSE4.2, no AVX
-  #   -hsw  Haswell: AVX2, no AVX-512
-  #   -icl  Ice Lake: AVX-512F/BW/DQ/VL
+  #   -p4p  Pentium 4 Prescott: SSE2 and SSE3, no SSSE3, so SSE2
+  #   -nhm  Nehalem: SSE4.2, no AVX, so SSE2, the tier SSE4.2 CPUs now run
+  #   -hsw  Haswell: AVX2, no AVX-512, so AVX2
+  #   -skx  Skylake-SP: AVX-512F/BW/DQ/VL but no AVX-512VBMI2, so AVX2: the
+  #         leg that shows the Ice Lake predicate holding an AVX-512 chip back
+  #   -icl  Ice Lake: AVX-512F/BW/DQ/VL and AVX-512VBMI2, so AVX-512
   #
   # The two chips without AVX build for x86_64-unknown-linux-musl; the other
-  # two build for gnu. The runner's glibc dynamic loader executes AVX code
+  # three build for gnu. The runner's glibc dynamic loader executes AVX code
   # whatever CPUID reports: run 48469499025 stopped `-p4p` and `-nhm` at
   # `vpxor xmm0, xmm0, xmm0` in `/lib64/ld-linux-x86-64.so.2`, before the
   # first test ran. A musl test binary is static, so it has no dynamic loader,
@@ -609,12 +611,15 @@ jobs:
       matrix:
         include:
           - chip: p4p
-            tier: scalar
+            tier: sse2
             target: x86_64-unknown-linux-musl
           - chip: nhm
-            tier: sse42
+            tier: sse2
             target: x86_64-unknown-linux-musl
           - chip: hsw
+            tier: avx2
+            target: x86_64-unknown-linux-gnu
+          - chip: skx
             tier: avx2
             target: x86_64-unknown-linux-gnu
           - chip: icl
@@ -770,7 +775,7 @@ jobs:
   # AddressSanitizer at each tier a hosted x86 runner can be pinned to, and on
   # an Apple-silicon runner for NEON. `sanitizer` above runs ASan at the x86
   # runner's best tier only, where every input of 32 bytes or more takes AVX2,
-  # so the SSE4.2 and scalar loops never see one. Each leg runs the tier probe
+  # so the SSE2 and scalar loops never see one. Each leg runs the tier probe
   # first, with its own pins, then every test binary.
   #
   # `--target` keeps RUSTFLAGS off build scripts and proc macros, which must
@@ -786,10 +791,10 @@ jobs:
             target: x86_64-unknown-linux-gnu
             tier: scalar
             cfgs: --cfg memspan_force_scalar
-          - label: x86_64-sse42
+          - label: x86_64-sse2
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
-            tier: sse42
+            tier: sse2
             cfgs: --cfg memspan_disable_avx512 --cfg memspan_disable_avx2
           - label: x86_64-avx2
             os: ubuntu-latest
@@ -914,12 +919,17 @@ jobs:
         run: |
           bash ci/miri_sb.sh "${{ matrix.target }}"
 
-  # One x86_64 miri leg per tier. Under miri `is_x86_feature_detected!` reports
-  # only the features the build enables, so the `miri-*` legs above run the
-  # scalar code alone on x86_64, and here `-C target-feature` picks the tier:
-  # the SSE2 baseline (scalar, until an SSE2 tier exists), `+sse4.2`, `+avx2`
-  # and `+avx512f,+avx512bw`. Each tier needs a leg of its own, because a build
-  # with AVX2 hands only 16- to 31-byte inputs to its SSE4.2 kernels.
+  # One x86_64 miri leg per SIMD tier. Under miri `is_x86_feature_detected!`
+  # reports only the features the build enables, so the `miri-*` legs above
+  # run the SSE2 tier on x86_64, which is the hosted baseline, and here
+  # `-C target-feature` picks the tier: the SSE2 baseline, `+avx2`, and the
+  # Ice Lake set `+avx2,+avx512f,+avx512bw,+avx512vbmi2`, without any one of
+  # which neither `Tier::baseline` nor `Tier::detect` is AVX-512. Each tier
+  # needs a leg of its own, because a build with AVX2 hands only 16- to
+  # 31-byte inputs to its SSE2 kernels. No kernel is compiled with SSE4.2, so
+  # a `+sse4.2` leg would run the baseline's SSE2 tier a second time. The
+  # scalar loops are safe code, and the `miri-*` legs above run them on the
+  # targets without a SIMD tier.
   #
   # Each leg runs the tier probe first, then a bounded set of differential
   # suites that between them enter every kernel family, under Stacked and under
@@ -939,17 +949,15 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        tier: [scalar, sse42, avx2, avx512]
+        tier: [sse2, avx2, avx512]
         borrows: [stacked, tree]
         include:
-          - tier: scalar
+          - tier: sse2
             features: ''
-          - tier: sse42
-            features: -C target-feature=+sse4.2
           - tier: avx2
             features: -C target-feature=+avx2
           - tier: avx512
-            features: -C target-feature=+avx512f,+avx512bw
+            features: -C target-feature=+avx2,+avx512f,+avx512bw,+avx512vbmi2
           - borrows: stacked
             borrows_flag: ''
           - borrows: tree
@@ -1021,7 +1029,7 @@ jobs:
         include:
           - tier: scalar
             cfgs: --cfg memspan_force_scalar
-          - tier: sse42
+          - tier: sse2
             cfgs: --cfg memspan_disable_avx512 --cfg memspan_disable_avx2
           - tier: avx2
             cfgs: --cfg memspan_disable_avx512
@@ -1051,23 +1059,18 @@ jobs:
           tool: cargo-fuzz
       # `best` is whatever this runner has; the pinned legs require theirs, so
       # a runner without it fails here instead of reporting a lower tier.
+      # `ci/cpu_tier.sh` holds each tier's flags: `best` is AVX-512 only with
+      # the whole Ice Lake set, and AVX2 on a runner with AVX-512BW alone.
       - name: Resolve the tier this leg expects
         shell: bash
         env:
           TIER: ${{ matrix.tier }}
         run: |
           if [ "$TIER" = best ]; then
-            if grep -qw avx512bw /proc/cpuinfo; then TIER=avx512
-            elif grep -qw avx2 /proc/cpuinfo; then TIER=avx2
-            elif grep -qw sse4_2 /proc/cpuinfo; then TIER=sse42
-            else TIER=scalar
-            fi
-          elif [ "$TIER" != scalar ]; then
-            flag=$([ "$TIER" = sse42 ] && echo sse4_2 || echo "$TIER")
-            if ! grep -qw "$flag" /proc/cpuinfo; then
-              echo "::error::this runner reports no $flag, so the $TIER leg cannot run"
-              exit 1
-            fi
+            TIER="$(bash ci/cpu_tier.sh best)"
+          elif ! missing="$(bash ci/cpu_tier.sh missing "$TIER")"; then
+            echo "::error::this runner reports no ${missing:-flags line}, so the $TIER leg cannot run"
+            exit 1
           fi
           echo "EXPECT_TIER=$TIER" >> "$GITHUB_ENV"
           echo "this leg expects $TIER"

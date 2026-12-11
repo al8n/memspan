@@ -14,7 +14,7 @@ sweep, render and upload -- was skipped by one shared `available == 'true'`
 condition, and the leg exited green having measured nothing.
 
 Neither assertion can be exercised by a normal run. Every hosted x86 runner has
-SSE4.2 and AVX2, so the failing branch never executes; no hosted runner has
+SSE2 and AVX2, so the failing branch never executes; no hosted runner has
 AVX-512, so the passing branch of that leg never executes either. A green
 workflow is therefore no evidence at all that these two would fail when they
 should -- which is precisely the mistake being corrected. This script supplies
@@ -143,23 +143,23 @@ def run_bash(script: str, env: dict[str, str], cwd: str) -> subprocess.Completed
 
 # (label, tier, required_measurement, summary contents or None, expected rc)
 TIER_CASES = [
-    ("required tier, nothing rendered", "sse42", "true", None, 1),
-    ("required tier, an empty file", "sse42", "true", "", 1),
+    ("required tier, nothing rendered", "sse2", "true", None, 1),
+    ("required tier, an empty file", "sse2", "true", "", 1),
     (
         "required tier, the reporter refused into the same path",
-        "sse42", "true",
+        "sse2", "true",
         "**probe-sweep failed:** 3 scored row(s) provably cannot distinguish\n",
         1,
     ),
     (
         "required tier, a real table",
-        "sse42", "true",
-        "CPU: `x`\n\n### `sse42` probe-length sweep\n\n| class | probe 8 |\n",
+        "sse2", "true",
+        "CPU: `x`\n\n### `sse2` probe-length sweep\n\n| class | probe 8 |\n",
         0,
     ),
     (
         "required tier, another tier's table under its name",
-        "avx2", "true", "### `sse42` probe-length sweep\n", 1,
+        "avx2", "true", "### `sse2` probe-length sweep\n", 1,
     ),
     ("the optional tier, nothing rendered", "avx512", "false", None, 0),
     (
@@ -171,20 +171,20 @@ TIER_CASES = [
 # (label, artifact names the run has, sweep job result, expected rc)
 MATRIX_CASES = [
     ("both required tiers uploaded, sweep green",
-     ["probe-sweep-sse42", "probe-sweep-avx2"], "success", 0),
+     ["probe-sweep-sse2", "probe-sweep-avx2"], "success", 0),
     ("both required tiers plus the optional one",
-     ["probe-sweep-sse42", "probe-sweep-avx2", "probe-sweep-avx512"], "success", 0),
+     ["probe-sweep-sse2", "probe-sweep-avx2", "probe-sweep-avx512"], "success", 0),
     ("a required tier uploaded nothing",
-     ["probe-sweep-sse42"], "success", 1),
+     ["probe-sweep-sse2"], "success", 1),
     ("only the optional tier uploaded",
      ["probe-sweep-avx512"], "success", 1),
     ("the run produced no artifacts at all", [], "success", 1),
     ("required tiers uploaded but a leg failed",
-     ["probe-sweep-sse42", "probe-sweep-avx2"], "failure", 1),
+     ["probe-sweep-sse2", "probe-sweep-avx2"], "failure", 1),
     ("a leg was cancelled",
-     ["probe-sweep-sse42", "probe-sweep-avx2"], "cancelled", 1),
+     ["probe-sweep-sse2", "probe-sweep-avx2"], "cancelled", 1),
     ("a near-miss artifact name does not count",
-     ["probe-sweep-sse42", "probe-sweep-avx2-partial"], "success", 1),
+     ["probe-sweep-sse2", "probe-sweep-avx2-partial"], "success", 1),
 ]
 
 
@@ -208,7 +208,6 @@ def check_tier(script: str) -> list[str]:
                     {
                         "github.workspace": workspace,
                         "matrix.tier": tier,
-                        "matrix.cpu_flag": f"{tier}_flag",
                         "matrix.required_measurement": required,
                     },
                     "per-tier assertion",

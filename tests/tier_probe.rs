@@ -11,7 +11,7 @@
 //!
 //! That turns a misspelt flag into a failure. A `--cfg` name is defined by being
 //! passed, so `--cfg memspan_disable_avx22` disables nothing and compiles clean:
-//! a leg meant to pin SSE4.2 would run AVX2 and pass. Here AVX2's counter moves
+//! a leg meant to pin SSE2 would run AVX2 and pass. Here AVX2's counter moves
 //! and the leg fails. A runner without the tier a leg names fails the other way,
 //! with that tier's counter at zero.
 //!
@@ -228,13 +228,13 @@ mod probe {
 
   /// The tiers an expectation admits: itself, and the tiers below it on its
   /// architecture. Every tier answers short inputs from a scalar arm, and the
-  /// AVX2 and AVX-512 tiers hand inputs too short for their own chunk to SSE4.2.
+  /// AVX2 and AVX-512 tiers hand inputs too short for their own chunk to SSE2.
   fn admitted(expected: Tier) -> &'static [Tier] {
     match expected {
       Tier::Scalar => &[Tier::Scalar],
-      Tier::Sse42 => &[Tier::Scalar, Tier::Sse42],
-      Tier::Avx2 => &[Tier::Scalar, Tier::Sse42, Tier::Avx2],
-      Tier::Avx512 => &[Tier::Scalar, Tier::Sse42, Tier::Avx2, Tier::Avx512],
+      Tier::Sse2 => &[Tier::Scalar, Tier::Sse2],
+      Tier::Avx2 => &[Tier::Scalar, Tier::Sse2, Tier::Avx2],
+      Tier::Avx512 => &[Tier::Scalar, Tier::Sse2, Tier::Avx2, Tier::Avx512],
       Tier::Neon => &[Tier::Scalar, Tier::Neon],
       Tier::Simd128 => &[Tier::Scalar, Tier::Simd128],
     }
