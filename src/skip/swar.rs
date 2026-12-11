@@ -103,7 +103,12 @@ fn is_hit(needles: &[u8], non_ascii: bool, byte: u8) -> bool {
 /// bytes after the last one, one at a time.
 #[inline(always)]
 fn find<const N: usize>(input: &[u8], needles: [u8; N], non_ascii: bool) -> Option<usize> {
-  let splats = needles.map(splat);
+  // A plain loop, not `<[u8; N]>::map`: core's `map` is not `#[inline]`, and
+  // an out-of-line call would leave the no-panic proofs an unwind edge.
+  let mut splats = [0u64; N];
+  for (slot, &needle) in splats.iter_mut().zip(needles.iter()) {
+    *slot = splat(needle);
+  }
   let high = if non_ascii { HI } else { 0 };
   let (words, rest) = input.as_chunks::<8>();
   // The index of the word's first byte in `input`.

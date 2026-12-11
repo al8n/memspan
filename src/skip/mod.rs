@@ -428,6 +428,7 @@ fn dispatch_skip_while_x86<Nd: Needles>(tier: Tier, input: &[u8], needles: Nd) -
   unsafe { sse2::skip_while(input, needles) }
 }
 
+#[inline]
 fn count_matches_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   input
     .iter()
@@ -435,6 +436,7 @@ fn count_matches_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
     .count()
 }
 
+#[inline]
 fn find_last_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   let mut last = None;
   for (i, &b) in input.iter().enumerate() {
@@ -450,15 +452,19 @@ fn find_last_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
 // Every vector load in a kernel goes through a bounds-checked helper whose
 // `None` the kernel's loop condition already rules out. The `else` arm still
 // returns the scalar answer, so it would be correct if it were reached. These
-// keep it out of line and `#[cold]`: each arm costs one call instead of an
-// inlined scalar loop, so the kernels keep their size and their short-input
-// overhead. They are gated on the union of the SIMD backend modules' gates.
+// are `#[cold]`: LLVM does not inline a cold call site unless the callee is
+// tiny, so each arm stays one call and the kernels keep their size and their
+// short-input overhead. They are `#[inline]`, not `inline(never)`: that gives
+// every caller's codegen unit its own copy with internal linkage, where LLVM
+// infers that it cannot unwind, so the link-time no-panic proofs hold without
+// fat LTO. A shared `inline(never)` copy lives in another unit and keeps an
+// unwind edge. They are gated on the union of the SIMD backend modules'
+// gates.
 
 /// The `else` arm of a class kernel: `prefix_len(input)`.
 ///
-/// Generic over the scan, not a `fn` pointer, so each kernel's copy is
-/// compiled with its caller and the optimiser sees that it cannot unwind: the
-/// link-time no-panic proofs then hold without fat LTO.
+/// Generic over the scan, not a `fn` pointer, so the optimiser sees the scan it
+/// calls; with `#[inline]`, each caller's unit holds its own copy (see above).
 #[cfg(any(
   all(target_arch = "aarch64", target_feature = "neon"),
   all(
@@ -468,7 +474,7 @@ fn find_last_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[cold]
-#[inline(never)]
+#[inline]
 pub(crate) fn cold_prefix_len_with<F: Fn(&[u8]) -> usize>(input: &[u8], prefix_len: F) -> usize {
   prefix_len(input)
 }
@@ -484,7 +490,7 @@ pub(crate) fn cold_prefix_len_with<F: Fn(&[u8]) -> usize>(input: &[u8], prefix_l
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[cold]
-#[inline(never)]
+#[inline]
 pub(crate) fn cold_find_with<F: Fn(&[u8]) -> Option<usize>>(
   input: &[u8],
   find: F,
@@ -502,7 +508,7 @@ pub(crate) fn cold_find_with<F: Fn(&[u8]) -> Option<usize>>(
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[cold]
-#[inline(never)]
+#[inline]
 pub(crate) fn cold_tail_find<Nd: Needles>(input: &[u8], needles: &Nd) -> Option<usize> {
   needles.tail_find(input)
 }
@@ -517,7 +523,7 @@ pub(crate) fn cold_tail_find<Nd: Needles>(input: &[u8], needles: &Nd) -> Option<
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[cold]
-#[inline(never)]
+#[inline]
 pub(crate) fn cold_prefix_len<Nd: Needles>(input: &[u8], needles: &Nd) -> usize {
   needles.prefix_len(input)
 }
@@ -532,7 +538,7 @@ pub(crate) fn cold_prefix_len<Nd: Needles>(input: &[u8], needles: &Nd) -> usize 
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[cold]
-#[inline(never)]
+#[inline]
 pub(crate) fn cold_count_matches<Nd: Needles>(input: &[u8], needles: &Nd) -> usize {
   count_matches_scalar(input, needles)
 }
@@ -547,7 +553,7 @@ pub(crate) fn cold_count_matches<Nd: Needles>(input: &[u8], needles: &Nd) -> usi
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[cold]
-#[inline(never)]
+#[inline]
 pub(crate) fn cold_find_last<Nd: Needles>(input: &[u8], needles: &Nd) -> Option<usize> {
   find_last_scalar(input, needles)
 }

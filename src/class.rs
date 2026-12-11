@@ -36,11 +36,13 @@ impl Class {
   }
 
   /// The single bytes of the class.
+  #[inline]
   pub const fn bytes(&self) -> &'static [u8] {
     self.bytes
   }
 
   /// The inclusive ranges of the class, each with `lo <= hi`.
+  #[inline]
   pub const fn ranges(&self) -> &'static [(u8, u8)] {
     self.ranges
   }
