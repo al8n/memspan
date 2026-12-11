@@ -1,0 +1,273 @@
+//! The link-time half of memspan's panic-freedom contract.
+//!
+//! Each `*_with` scan is wrapped below in a `#[no_panic]` shim. A shim whose
+//! body still holds a panic edge after optimization refers to a symbol nothing
+//! defines, so the release build of this binary fails to link, and the error
+//! names the shim. The five needle scans are crossed with seven needle shapes,
+//! since a shape picks the mask code a scan runs; `contains_any_with`, which is
+//! `skip_until_with` and a comparison, takes one. Every shim takes its `Tier`,
+//! its input and its needles through `black_box`, so every dispatch arm is
+//! compiled into it and none can be folded away. No shim calls `Tier::detect`
+//! or `Tier::current`: no `*_with` scan may contain a detection call.
+//!
+//! A link proves something only about the shims the linker was handed, so:
+//!
+//! - every shim is called, by `call_every_shim`, which the macro that declares
+//!   the shims also writes, so no shim can be declared and left uncalled;
+//! - every shim is `#[inline(never)]` and returns its answer through
+//!   `black_box`, so it stays a function of its own that the optimizer cannot
+//!   delete, and `ci/no_panic_shims.py` finds each one by name in the symbol
+//!   table;
+//! - the `lie` feature adds `shim_lie`, which does panic, and CI requires that
+//!   build to fail to link naming it.
+//!
+//! In a debug build the attribute is off, because unoptimized code keeps panic
+//! edges the optimizer removes, and the binary only runs the shims. Run as CI
+//! does, once per LTO shape:
+//!
+//! ```text
+//! python3 ci/no_panic_shims.py
+//! CARGO_PROFILE_RELEASE_LTO=fat python3 ci/no_panic_shims.py
+//! ```
+
+use std::process::ExitCode;
+
+use memspan::Tier;
+
+/// One shim: `#[no_panic]` in a release build, never inlined, and its answer
+/// through `black_box`, so the call to it cannot be deleted.
+macro_rules! shim {
+  ($(#[$meta:meta])* fn $name:ident($($arg:ident: $ty:ty),* $(,)?) -> $ret:ty $body:block) => {
+    $(#[$meta])*
+    #[cfg_attr(not(debug_assertions), no_panic::no_panic)]
+    #[inline(never)]
+    fn $name($($arg: $ty),*) -> $ret {
+      ::std::hint::black_box($body)
+    }
+  };
+}
+
+/// Declares a shim per needle scan and needle shape and one per prefix scan,
+/// then `SHIMS`, their names, and `call_every_shim`, which calls each of them.
+macro_rules! shims {
+  (
+    needles {
+      $(
+        $scan:ident -> $ret:ty {
+          $($needle_shim:ident: $needles:ty = $value:expr),* $(,)?
+        }
+      )*
+    }
+    prefixes {
+      $($prefix_shim:ident: $prefix_scan:ident),* $(,)?
+    }
+  ) => {
+    $($(
+      shim! {
+        fn $needle_shim(tier: Tier, input: &[u8], needles: $needles) -> $ret {
+          memspan::$scan(tier, input, needles)
+        }
+      }
+    )*)*
+
+    $(
+      shim! {
+        fn $prefix_shim(tier: Tier, input: &[u8]) -> usize {
+          memspan::$prefix_scan(tier, input)
+        }
+      }
+    )*
+
+    /// Every shim's name, in declaration order.
+    const SHIMS: &[&str] = &[
+      $($(stringify!($needle_shim),)*)*
+      $(stringify!($prefix_shim),)*
+    ];
+
+    /// Calls every shim once, each argument through `black_box`, and returns
+    /// their answers in `SHIMS`'s order.
+    fn call_every_shim(tier: Tier, input: &[u8]) -> Vec<usize> {
+      vec![
+        $($(
+          Answer::code($needle_shim(
+            ::std::hint::black_box(tier),
+            ::std::hint::black_box(input),
+            ::std::hint::black_box($value),
+          )),
+        )*)*
+        $(
+          Answer::code($prefix_shim(
+            ::std::hint::black_box(tier),
+            ::std::hint::black_box(input),
+          )),
+        )*
+      ]
+    }
+  };
+}
+
+// The needle sets, one per shape. A set's length picks the mask code its scans
+// run; its bytes do not, since they reach a shim through `black_box`.
+const ARR1: [u8; 1] = *b"\"";
+const ARR8: [u8; 8] = *b"\"\\{}[]()";
+const ARR9: [u8; 9] = *b"\"\\{}[]()<";
+const ARR15: [u8; 15] = *b"\"\\{}[]()<>;:,=+";
+const ARR16: [u8; 16] = *b"\"\\{}[]()<>;:,=+-";
+const SLICE: &[u8] = b"\"\\{";
+
+shims! {
+  needles {
+    skip_until_with -> Option<usize> {
+      shim_skip_until_u8: u8 = b'"',
+      shim_skip_until_arr1: [u8; 1] = ARR1,
+      shim_skip_until_arr8: [u8; 8] = ARR8,
+      shim_skip_until_arr9: [u8; 9] = ARR9,
+      shim_skip_until_arr15: [u8; 15] = ARR15,
+      shim_skip_until_arr16: [u8; 16] = ARR16,
+      shim_skip_until_slice: &[u8] = SLICE,
+    }
+    skip_until_or_non_ascii_with -> Option<usize> {
+      shim_skip_until_or_non_ascii_u8: u8 = b'"',
+      shim_skip_until_or_non_ascii_arr1: [u8; 1] = ARR1,
+      shim_skip_until_or_non_ascii_arr8: [u8; 8] = ARR8,
+      shim_skip_until_or_non_ascii_arr9: [u8; 9] = ARR9,
+      shim_skip_until_or_non_ascii_arr15: [u8; 15] = ARR15,
+      shim_skip_until_or_non_ascii_arr16: [u8; 16] = ARR16,
+      shim_skip_until_or_non_ascii_slice: &[u8] = SLICE,
+    }
+    skip_while_with -> usize {
+      shim_skip_while_u8: u8 = b'"',
+      shim_skip_while_arr1: [u8; 1] = ARR1,
+      shim_skip_while_arr8: [u8; 8] = ARR8,
+      shim_skip_while_arr9: [u8; 9] = ARR9,
+      shim_skip_while_arr15: [u8; 15] = ARR15,
+      shim_skip_while_arr16: [u8; 16] = ARR16,
+      shim_skip_while_slice: &[u8] = SLICE,
+    }
+    count_matches_with -> usize {
+      shim_count_matches_u8: u8 = b'"',
+      shim_count_matches_arr1: [u8; 1] = ARR1,
+      shim_count_matches_arr8: [u8; 8] = ARR8,
+      shim_count_matches_arr9: [u8; 9] = ARR9,
+      shim_count_matches_arr15: [u8; 15] = ARR15,
+      shim_count_matches_arr16: [u8; 16] = ARR16,
+      shim_count_matches_slice: &[u8] = SLICE,
+    }
+    find_last_with -> Option<usize> {
+      shim_find_last_u8: u8 = b'"',
+      shim_find_last_arr1: [u8; 1] = ARR1,
+      shim_find_last_arr8: [u8; 8] = ARR8,
+      shim_find_last_arr9: [u8; 9] = ARR9,
+      shim_find_last_arr15: [u8; 15] = ARR15,
+      shim_find_last_arr16: [u8; 16] = ARR16,
+      shim_find_last_slice: &[u8] = SLICE,
+    }
+    contains_any_with -> bool {
+      shim_contains_any_slice: &[u8] = SLICE,
+    }
+  }
+  prefixes {
+    shim_skip_binary: skip_binary_with,
+    shim_skip_digits: skip_digits_with,
+    shim_skip_hex_digits: skip_hex_digits_with,
+    shim_skip_octal_digits: skip_octal_digits_with,
+    shim_skip_whitespace: skip_whitespace_with,
+    shim_skip_alpha: skip_alpha_with,
+    shim_skip_alphanumeric: skip_alphanumeric_with,
+    shim_skip_ident_start: skip_ident_start_with,
+    shim_skip_ident: skip_ident_with,
+    shim_skip_lower: skip_lower_with,
+    shim_skip_upper: skip_upper_with,
+    shim_skip_ascii: skip_ascii_with,
+    shim_skip_non_ascii: skip_non_ascii_with,
+    shim_skip_ascii_graphic: skip_ascii_graphic_with,
+    shim_skip_ascii_control: skip_ascii_control_with,
+    shim_skip_until_newline: skip_until_newline_with,
+  }
+}
+
+#[cfg(feature = "lie")]
+shim! {
+  /// MUST NOT LINK in a release build: indexing a slice whose length the
+  /// optimizer cannot see keeps the bounds check's panic edge. It is fed like
+  /// every real shim, so a build that lets it link proves nothing about them.
+  fn shim_lie(input: &[u8]) -> u8 {
+    input[0]
+  }
+}
+
+/// A shim's answer as one number, so every shim's answers fit in one list.
+trait Answer {
+  fn code(self) -> usize;
+}
+
+impl Answer for usize {
+  fn code(self) -> usize {
+    self
+  }
+}
+
+impl Answer for Option<usize> {
+  fn code(self) -> usize {
+    self.unwrap_or(usize::MAX)
+  }
+}
+
+impl Answer for bool {
+  fn code(self) -> usize {
+    usize::from(self)
+  }
+}
+
+/// Every needle above, letters, digits, whitespace, a newline and non-ASCII
+/// bytes. 37 bytes, so a step of 7 visits each of them in turn.
+const MIX: &[u8] = b"ab\"cd\\ef{} 0123\t[]()<>;:,=+-\nXYZ_\x80\xc3\xa9\xff";
+
+/// `len` bytes of `MIX`, where every scan stops early.
+fn mixed(len: usize) -> Vec<u8> {
+  (0..len).map(|i| MIX[(i * 7) % MIX.len()]).collect()
+}
+
+/// With `--list`, prints every shim's name and exits. Otherwise calls every
+/// shim at the scalar, baseline and current tiers over mixed inputs and over
+/// runs of `a`, which no needle set holds, so the searches walk to the end; and
+/// fails if a tier answers differently from `Tier::scalar()`.
+fn main() -> ExitCode {
+  if std::env::args().nth(1).as_deref() == Some("--list") {
+    for name in SHIMS {
+      println!("{name}");
+    }
+    return ExitCode::SUCCESS;
+  }
+
+  #[cfg(feature = "lie")]
+  std::hint::black_box(shim_lie(std::hint::black_box(b"x")));
+
+  let tiers = [Tier::scalar(), Tier::baseline(), Tier::current()];
+  let (mut calls, mut disagreements) = (0usize, 0usize);
+  for len in (0..=130).chain([1000, 4096]) {
+    for input in [mixed(len), vec![b'a'; len]] {
+      let scalar = call_every_shim(Tier::scalar(), &input);
+      for tier in tiers {
+        let answers = call_every_shim(tier, &input);
+        calls += answers.len();
+        for ((name, got), want) in SHIMS.iter().zip(&answers).zip(&scalar) {
+          if got != want {
+            eprintln!("{name} at {tier:?}, len {len}: {got}, but {want} at Tier::scalar()");
+            disagreements += 1;
+          }
+        }
+      }
+    }
+  }
+
+  println!(
+    "{} shims, {calls} calls at {tiers:?}: {disagreements} answer(s) differ from Tier::scalar()",
+    SHIMS.len()
+  );
+  if disagreements == 0 {
+    ExitCode::SUCCESS
+  } else {
+    ExitCode::FAILURE
+  }
+}

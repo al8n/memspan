@@ -1187,3 +1187,62 @@ jobs:
             bash ci/must_fail.sh "the over-read canary under memcheck" \
             'Invalid read of size 1' '0 bytes after a block of size' \
             -- cargo test --release --target x86_64-unknown-linux-gnu --test tier_probe
+
+  # The link-time half of the panic-freedom contract. `no-panic-shims/` wraps
+  # each `*_with` scan in a `#[no_panic]` shim, the five needle scans once per
+  # needle shape, and feeds every shim its `Tier` through `black_box`, so every
+  # dispatch arm is compiled into it. A shim that keeps a panic edge after
+  # optimization refers to a symbol nothing defines, so the release link fails
+  # and names the shim. A `#[target_feature]` kernel cannot inline into a shim,
+  # so the proof rests on LLVM inferring `nounwind` for its copy of each
+  # `#[inline]` kernel; it is linked with the release profile's own LTO and
+  # with fat LTO.
+  #
+  # A clean link says nothing about a shim the linker never saw: one never
+  # called, folded to a constant, or deleted as dead passes with an empty
+  # proof. So `ci/no_panic_shims.py` also runs the binary and requires each
+  # shim it lists as a defined function in its symbol table, and the `lie`
+  # feature adds a shim that does panic, whose link must fail, naming it, in
+  # each LTO shape.
+  no-panic:
+    name: no-panic
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-no-panic-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-no-panic-
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      # Before anything is built, so a symbol check that cannot fail is caught
+      # even on a run where every shim links.
+      - name: Prove the symbol check bites
+        run: python3 ci/no_panic_shims.py --selftest
+      - name: Every shim links, runs and is a defined function (release)
+        run: python3 ci/no_panic_shims.py
+      - name: Every shim links, runs and is a defined function (release, fat LTO)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: python3 ci/no_panic_shims.py
+      # Checked for its reason, not its exit code: a typo or an unrelated broken
+      # build fails too, and proves nothing.
+      - name: The lie shim does not link (release) (MUST FAIL)
+        run: >-
+          bash ci/must_fail.sh "the lie shim's release link"
+          'ERROR[no-panic]: detected panic in function `shim_lie`'
+          -- cargo build --release -p no-panic-shims --features lie
+      - name: The lie shim does not link (release, fat LTO) (MUST FAIL)
+        env:
+          CARGO_PROFILE_RELEASE_LTO: fat
+        run: >-
+          bash ci/must_fail.sh "the lie shim's fat-LTO release link"
+          'ERROR[no-panic]: detected panic in function `shim_lie`'
+          -- cargo build --release -p no-panic-shims --features lie
