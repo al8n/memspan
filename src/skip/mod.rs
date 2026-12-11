@@ -773,9 +773,11 @@ where
 /// This is [`skip_until`] with every non-ASCII byte added to the needle set,
 /// and it dispatches the same way: the same tiers, thresholds and loops. Each
 /// SIMD chunk costs one vector compare and one OR more than in [`skip_until`],
-/// or one mask extract (`vpmovb2m`) and one OR on AVX-512BW. The scalar path
-/// (inputs under 16 bytes, or no SIMD tier available) runs the needle search,
-/// then an ASCII check of the bytes before the needle it found.
+/// or one mask extract (`vpmovb2m`) and one OR on AVX-512BW. At the scalar
+/// tier, and on a target with no SIMD tier, an input of 16 bytes or more with
+/// at most three needles takes the word search, which tests the needles and
+/// the high bit in one pass. Anything else runs the needle search, then an
+/// ASCII check of the bytes before the needle it found.
 ///
 /// An empty `needles` finds the first non-ASCII byte. A non-ASCII needle is
 /// redundant, because every non-ASCII byte already stops the scan.

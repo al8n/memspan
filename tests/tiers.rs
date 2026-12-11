@@ -504,7 +504,7 @@ impl NeedleCheck for EveryTier<'_> {
   }
 }
 
-/// Each of the 22 `*_with` scans answers at every tier this host can hold as
+/// Each of the 26 `*_with` scans answers at every tier this host can hold as
 /// it answers at `Tier::scalar()`, and that answer is the plain scan's.
 #[test]
 fn every_tier_answers_as_the_scalar_tier() {

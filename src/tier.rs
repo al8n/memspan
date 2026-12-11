@@ -11,16 +11,25 @@
 /// - wasm32: SIMD128 → scalar.
 ///
 /// **The invariant.** A tier of kind K proves every target feature that any
-/// kernel of kind K or below is compiled with. A dispatcher may therefore run
-/// any kernel at or below its tier. The AVX-512 kernels rely on this: they
-/// hand inputs of 32 to 63 bytes to the AVX2 kernels.
+/// kernel of kind K or below is compiled with, in the sense Rust's own model
+/// uses. The features a kernel names in its `#[target_feature]` attribute are
+/// detected at run time (`is_x86_feature_detected!`) or enabled at compile
+/// time. The features rustc lists as implied by a named one (AVX-512BW
+/// implies FMA and F16C, for instance) are taken to follow from it, as std's
+/// own detection takes them.
+///
+/// A dispatcher may therefore run any kernel at or below its tier. The
+/// length-gated dispatchers rely on this: they hand an input too short for
+/// their own chunk to the tier below, so an AVX-512 `skip_until` gives a
+/// 40-byte input to the AVX2 kernel. `count_matches` and `find_last` run
+/// their own tier's kernel at every length.
 ///
 /// The safe constructors keep the invariant on their own:
 ///
 /// - [`scalar`](Self::scalar) proves nothing and needs nothing;
 /// - [`baseline`](Self::baseline) reads only the features this build was
 ///   compiled with, which every CPU that runs it has;
-/// - [`detect`](Self::detect) asks the CPU, under `std`;
+/// - `Tier::detect` asks the CPU, under `std`;
 /// - [`current`](Self::current) is `detect` under `std` and `baseline`
 ///   otherwise.
 ///
@@ -205,7 +214,7 @@ impl Tier {
     Tier(detect_kind())
   }
 
-  /// The tier the scans without a `tier` argument use: [`detect`](Self::detect)
+  /// The tier the scans without a `tier` argument use: `Tier::detect`'s answer
   /// under `std`, cached after the first call, and [`baseline`](Self::baseline)
   /// otherwise.
   ///
@@ -234,11 +243,12 @@ impl Tier {
   ///
   /// # Safety
   ///
-  /// Every CPU that runs a scan given this tier has AVX2 (and SSE2, which this
-  /// build already requires). Calling a scan without it is undefined
-  /// behaviour.
+  /// Every CPU that runs a scan given this tier can use AVX2: it reports the
+  /// feature and its operating system has enabled the AVX register state, which
+  /// is what `is_x86_feature_detected!("avx2")` checks. (SSE2 this build already
+  /// requires.) Calling a scan without that is undefined behaviour.
   #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-  #[cfg_attr(docsrs, doc(cfg(target_arch = "x86_64")))]
+  #[cfg_attr(docsrs, doc(cfg(all(target_arch = "x86_64", target_feature = "sse2"))))]
   pub const unsafe fn assume_avx2() -> Tier {
     Tier(Kind::Avx2)
   }
@@ -247,12 +257,14 @@ impl Tier {
   ///
   /// # Safety
   ///
-  /// Every CPU that runs a scan given this tier has AVX2, AVX-512F, AVX-512BW
-  /// and AVX-512VBMI2: the Ice Lake set [`detect`](Self::detect) asks for. The
+  /// Every CPU that runs a scan given this tier can use AVX2, AVX-512F,
+  /// AVX-512BW and AVX-512VBMI2, in the sense `is_x86_feature_detected!` checks
+  /// (the CPU reports each and the OS has enabled its register state): the Ice
+  /// Lake set `Tier::detect` asks for. The
   /// AVX-512 kernels may use any feature of that set. Calling a scan without
   /// one of them is undefined behaviour.
   #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-  #[cfg_attr(docsrs, doc(cfg(target_arch = "x86_64")))]
+  #[cfg_attr(docsrs, doc(cfg(all(target_arch = "x86_64", target_feature = "sse2"))))]
   pub const unsafe fn assume_avx512() -> Tier {
     Tier(Kind::Avx512)
   }

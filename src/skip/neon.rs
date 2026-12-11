@@ -91,9 +91,8 @@ const _: () = assert!(
 ///
 /// This is the simdjson-style `shrn`-trick: a single narrow shift replaces the
 /// `vand`+`vaddv` reduction.
-#[doc(hidden)]
 #[inline(always)]
-pub fn nibble_mask(cmp: uint8x16_t) -> u64 {
+pub(crate) fn nibble_mask(cmp: uint8x16_t) -> u64 {
   let narrowed = vshrn_n_u16::<4>(vreinterpretq_u16_u8(cmp));
   vget_lane_u64::<0>(vreinterpret_u64_u8(narrowed))
 }
@@ -110,9 +109,8 @@ pub fn nibble_mask(cmp: uint8x16_t) -> u64 {
 /// The full-range case `lo = 0x00, hi = 0xFF` is special-cased: the normal
 /// formula would compute `bound = 0xFF + 1 = 0`, making `vcltq_u8(x, 0)`
 /// always false. Instead we return an all-ones mask directly.
-#[doc(hidden)]
 #[inline(always)]
-pub fn range_mask(chunk: uint8x16_t, lo: u8, hi: u8) -> uint8x16_t {
+pub(crate) fn range_mask(chunk: uint8x16_t, lo: u8, hi: u8) -> uint8x16_t {
   let width = hi.wrapping_sub(lo);
   if width == 0xFF {
     return vdupq_n_u8(0xFF);

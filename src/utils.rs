@@ -59,7 +59,9 @@ pub const fn avx2_available() -> bool {
 /// AVX-512BW availability — std variant (runtime detection).
 ///
 /// AVX-512BW is required for 512-bit byte-level operations
-/// (`_mm512_cmpeq_epi8_mask`, `_mm512_cmple_epu8_mask`, …).
+/// (`_mm512_cmpeq_epi8_mask`, `_mm512_cmple_epu8_mask`, …). This is a CPU
+/// query, not the AVX-512 tier's predicate: that tier needs the whole Ice Lake
+/// set, which `Tier::detect` checks.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[inline(always)]
 pub fn avx512bw_available() -> bool {
