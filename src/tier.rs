@@ -7,7 +7,7 @@
 ///
 /// - x86_64: AVX-512 → AVX2 → SSE2 → scalar;
 /// - x86: SSE2 → scalar;
-/// - aarch64: NEON → scalar;
+/// - aarch64: NEON → scalar, with NEON on little-endian targets only;
 /// - wasm32: SIMD128 → scalar.
 ///
 /// **The invariant.** A tier of kind K proves every target feature that any
@@ -50,7 +50,7 @@ pub enum TierKind {
   Avx2,
   /// The AVX-512 (512-bit) kernels, on x86_64 CPUs of the Ice Lake class.
   Avx512,
-  /// The NEON (128-bit) kernels, on aarch64.
+  /// The NEON (128-bit) kernels, on little-endian aarch64.
   Neon,
   /// The SIMD128 kernels, on wasm32.
   Simd128,
@@ -338,9 +338,14 @@ const fn baseline_kind() -> Kind {
 }
 
 /// [`Tier::baseline`]'s kind on aarch64 built with NEON.
+///
+/// The NEON tier is little-endian only. Its kernels read each comparison mask
+/// in little-endian lane order, so on `aarch64_be` the first match would come
+/// from the wrong lane. A big-endian target runs the scalar tier, whose word
+/// search reads words with `from_le_bytes` and is endian-independent.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 const fn baseline_kind() -> Kind {
-  if cfg!(memspan_force_scalar) {
+  if cfg!(memspan_force_scalar) || cfg!(target_endian = "big") {
     Kind::Scalar
   } else {
     Kind::Neon
