@@ -415,7 +415,7 @@ fn ascii_classes_long_inputs() {
 
 // ── Generic skip_until / skip_while at AVX-512-unrolled lengths ──────────────
 // Same gap as above but for the needle-driven generic SIMD functions
-// (sse42::{skip_until,skip_while,count_matches,find_last} and the AVX2 /
+// (sse2::{skip_until,skip_while,count_matches,find_last} and the AVX2 /
 // AVX-512 analogues). Exercises miss positions specifically inside each
 // unrolled-loop chunk so both `b0 != …` and `b1 != …` branches fire.
 

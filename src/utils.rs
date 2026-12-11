@@ -19,24 +19,24 @@ pub const fn neon_available() -> bool {
 
 // ── x86 / x86_64 ────────────────────────────────────────────────────────────
 
-/// SSE4.2 availability — std variant (runtime detection).
+/// SSE2 availability — std variant (runtime detection).
 ///
-/// SSE4.2 is the baseline for the 128-bit x86 SIMD path; it implies SSE4.1,
-/// SSSE3, SSE3, and SSE2. Nearly all x86-64 CPUs since 2008 have it.
+/// SSE2 is what the 128-bit x86 kernels are compiled with. Every x86_64 CPU has
+/// it, and so does every hosted x86_64 target's baseline.
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), feature = "std"))]
 #[inline(always)]
-pub fn sse42_available() -> bool {
-  if cfg!(memspan_force_scalar) || cfg!(memspan_disable_sse42) {
+pub fn sse2_available() -> bool {
+  if cfg!(memspan_force_scalar) || cfg!(memspan_disable_sse2) {
     return false;
   }
-  std::arch::is_x86_feature_detected!("sse4.2")
+  std::arch::is_x86_feature_detected!("sse2")
 }
 
-/// SSE4.2 availability — no-std variant (compile-time).
+/// SSE2 availability — no-std variant (compile-time).
 #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), not(feature = "std")))]
 #[inline(always)]
-pub const fn sse42_available() -> bool {
-  !cfg!(memspan_force_scalar) && !cfg!(memspan_disable_sse42) && cfg!(target_feature = "sse4.2")
+pub const fn sse2_available() -> bool {
+  !cfg!(memspan_force_scalar) && !cfg!(memspan_disable_sse2) && cfg!(target_feature = "sse2")
 }
 
 /// AVX2 availability — std variant (runtime detection).
@@ -59,7 +59,9 @@ pub const fn avx2_available() -> bool {
 /// AVX-512BW availability — std variant (runtime detection).
 ///
 /// AVX-512BW is required for 512-bit byte-level operations
-/// (`_mm512_cmpeq_epi8_mask`, `_mm512_cmple_epu8_mask`, …).
+/// (`_mm512_cmpeq_epi8_mask`, `_mm512_cmple_epu8_mask`, …). This is a CPU
+/// query, not the AVX-512 tier's predicate: that tier needs the whole Ice Lake
+/// set, which `Tier::detect` checks.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[inline(always)]
 pub fn avx512bw_available() -> bool {

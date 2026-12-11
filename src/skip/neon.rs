@@ -62,7 +62,7 @@ const NEON_CHUNK_SIZE: usize = 16;
 /// long-run population — the shape the threshold was tuned for — moves by less
 /// than round-to-round noise, so the trade costs it nothing.
 ///
-/// The same unrolling happens in the SSE4.2, AVX2 and AVX-512 kernels. The two
+/// The same unrolling happens in the SSE2, AVX2 and AVX-512 kernels. The two
 /// x86 tiers have since been measured by `.github/workflows/probe-sweep.yml`
 /// on an EPYC 7763 and now ship 8 as well, for the same reason and on the same
 /// kind of evidence; their `CLASS_PROBE` constants carry the numbers. AVX-512
@@ -91,9 +91,8 @@ const _: () = assert!(
 ///
 /// This is the simdjson-style `shrn`-trick: a single narrow shift replaces the
 /// `vand`+`vaddv` reduction.
-#[doc(hidden)]
 #[inline(always)]
-pub fn nibble_mask(cmp: uint8x16_t) -> u64 {
+pub(crate) fn nibble_mask(cmp: uint8x16_t) -> u64 {
   let narrowed = vshrn_n_u16::<4>(vreinterpretq_u16_u8(cmp));
   vget_lane_u64::<0>(vreinterpret_u64_u8(narrowed))
 }
@@ -110,9 +109,8 @@ pub fn nibble_mask(cmp: uint8x16_t) -> u64 {
 /// The full-range case `lo = 0x00, hi = 0xFF` is special-cased: the normal
 /// formula would compute `bound = 0xFF + 1 = 0`, making `vcltq_u8(x, 0)`
 /// always false. Instead we return an all-ones mask directly.
-#[doc(hidden)]
 #[inline(always)]
-pub fn range_mask(chunk: uint8x16_t, lo: u8, hi: u8) -> uint8x16_t {
+pub(crate) fn range_mask(chunk: uint8x16_t, lo: u8, hi: u8) -> uint8x16_t {
   let width = hi.wrapping_sub(lo);
   if width == 0xFF {
     return vdupq_n_u8(0xFF);
@@ -227,84 +225,179 @@ macro_rules! skip_ascii_class {
     #[inline(always)]
     #[cfg(target_feature = "neon")]
     pub(super) fn $name(input: &[u8]) -> usize {
-      let len = input.len();
-
-      // Precondition normally enforced by the dispatcher; kept defensive so
-      // the NEON helper is safe to call directly from tests or future code.
-      if len < NEON_CHUNK_SIZE {
-        return super::$prefix_len(input);
-      }
-      // Most lexer tokens are short. Probe scalar first so a run that ends
-      // inside the probe pays only a cheap early-exit loop, not a SIMD load
-      // plus mask extraction. See `CLASS_PROBE` for the length.
-      let probed = super::$prefix_len(&input[..CLASS_PROBE]);
-      if probed != CLASS_PROBE {
-        return probed;
-      }
-
-      // The probe is narrower than a chunk, so it cannot be credited against
-      // the vector loop's chunk grid; the loop restarts at zero and re-reads
-      // the probed bytes. That costs one masked compare on a scan that is
-      // about to cover kilobytes, and it keeps the loop's alignment and its
-      // overlap-tail arithmetic exactly as they were.
-      let mut cur = 0;
-
-      // 2× unrolled main loop: AND both 16-byte match masks; if the AND is
-      // all-ones both chunks are clean. One vget_lane_u64 covers 32 bytes,
-      // halving the SIMD→GPR transfer cost on the hot all-match path.
-      while cur + 2 * NEON_CHUNK_SIZE <= len {
-        let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE))
-        else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let m0 = $mask(c0);
-        let m1 = $mask(c1);
-        let miss_bits = !nibble_mask(vandq_u8(m0, m1));
-        if miss_bits != 0 {
-          let mb0 = !nibble_mask(m0);
-          if mb0 != 0 {
-            return cur + (mb0.trailing_zeros() / 4) as usize;
-          }
-          let mb1 = !nibble_mask(m1);
-          return cur + NEON_CHUNK_SIZE + (mb1.trailing_zeros() / 4) as usize;
-        }
-        cur += 2 * NEON_CHUNK_SIZE;
-      }
-
-      while cur + NEON_CHUNK_SIZE <= len {
-        let Some(chunk) = load_at(input, cur) else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let cmp = $mask(chunk);
-        let miss_bits = !nibble_mask(cmp);
-        if miss_bits != 0 {
-          return cur + (miss_bits.trailing_zeros() / 4) as usize;
-        }
-        cur += NEON_CHUNK_SIZE;
-      }
-
-      if cur == len {
-        return len;
-      }
-
-      let overlap_start = len - NEON_CHUNK_SIZE;
-      let Some(chunk) = load_last(input) else {
-        return super::cold_prefix_len_with(input, super::$prefix_len);
-      };
-      let cmp = $mask(chunk);
-
-      let already_scanned_lanes = cur - overlap_start;
-      let lane_mask = (!0u64) << (already_scanned_lanes * 4);
-      let miss_bits = !nibble_mask(cmp) & lane_mask;
-
-      if miss_bits != 0 {
-        overlap_start + (miss_bits.trailing_zeros() / 4) as usize
-      } else {
-        len
-      }
+      skip_ascii_class!(@while input, super::$prefix_len, $mask)
     }
   };
+  (generic_while $name:ident) => {
+    #[inline(always)]
+    #[cfg(target_feature = "neon")]
+    pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> usize {
+      skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
+    }
+  };
+  (generic_until $name:ident) => {
+    #[inline(always)]
+    #[cfg(target_feature = "neon")]
+    pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
+      skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
+    }
+  };
+  (@while $input:ident, $prefix_len:expr, $mask:expr) => {{
+    let input = $input;
+    let len = input.len();
+
+    // Precondition normally enforced by the dispatcher; kept defensive so
+    // the NEON helper is safe to call directly from tests or future code.
+    if len < NEON_CHUNK_SIZE {
+      return $prefix_len(input);
+    }
+    // Most lexer tokens are short. Probe scalar first so a run that ends
+    // inside the probe pays only a cheap early-exit loop, not a SIMD load
+    // plus mask extraction. See `CLASS_PROBE` for the length.
+    let probed = $prefix_len(&input[..CLASS_PROBE]);
+    if probed != CLASS_PROBE {
+      return probed;
+    }
+
+    // The probe is narrower than a chunk, so it cannot be credited against
+    // the vector loop's chunk grid; the loop restarts at zero and re-reads
+    // the probed bytes. That costs one masked compare on a scan that is
+    // about to cover kilobytes, and it keeps the loop's alignment and its
+    // overlap-tail arithmetic exactly as they were.
+    let mut cur = 0;
+
+    // 2× unrolled main loop: AND both 16-byte match masks; if the AND is
+    // all-ones both chunks are clean. One vget_lane_u64 covers 32 bytes,
+    // halving the SIMD→GPR transfer cost on the hot all-match path.
+    while cur + 2 * NEON_CHUNK_SIZE <= len {
+      let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE))
+      else {
+        return super::cold_prefix_len_with(input, $prefix_len);
+      };
+      let m0 = $mask(c0);
+      let m1 = $mask(c1);
+      let miss_bits = !nibble_mask(vandq_u8(m0, m1));
+      if miss_bits != 0 {
+        let mb0 = !nibble_mask(m0);
+        if mb0 != 0 {
+          return cur + (mb0.trailing_zeros() / 4) as usize;
+        }
+        let mb1 = !nibble_mask(m1);
+        return cur + NEON_CHUNK_SIZE + (mb1.trailing_zeros() / 4) as usize;
+      }
+      cur += 2 * NEON_CHUNK_SIZE;
+    }
+
+    while cur + NEON_CHUNK_SIZE <= len {
+      let Some(chunk) = load_at(input, cur) else {
+        return super::cold_prefix_len_with(input, $prefix_len);
+      };
+      let cmp = $mask(chunk);
+      let miss_bits = !nibble_mask(cmp);
+      if miss_bits != 0 {
+        return cur + (miss_bits.trailing_zeros() / 4) as usize;
+      }
+      cur += NEON_CHUNK_SIZE;
+    }
+
+    if cur == len {
+      return len;
+    }
+
+    let overlap_start = len - NEON_CHUNK_SIZE;
+    let Some(chunk) = load_last(input) else {
+      return super::cold_prefix_len_with(input, $prefix_len);
+    };
+    let cmp = $mask(chunk);
+
+    let already_scanned_lanes = cur - overlap_start;
+    let lane_mask = (!0u64) << (already_scanned_lanes * 4);
+    let miss_bits = !nibble_mask(cmp) & lane_mask;
+
+    if miss_bits != 0 {
+      overlap_start + (miss_bits.trailing_zeros() / 4) as usize
+    } else {
+      len
+    }
+  }};
+  (@until $input:ident, $find:expr, $mask:expr) => {{
+    let input = $input;
+    let len = input.len();
+    if len < NEON_CHUNK_SIZE {
+      return $find(input);
+    }
+    if let Some(hit) = $find(&input[..CLASS_PROBE]) {
+      return Some(hit);
+    }
+
+    let mut cur = 0;
+
+    while cur + 2 * NEON_CHUNK_SIZE <= len {
+      let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
+        return super::cold_find_with(input, $find);
+      };
+      let m0 = $mask(c0);
+      let m1 = $mask(c1);
+      if nibble_mask(vorrq_u8(m0, m1)) != 0 {
+        let h0 = nibble_mask(m0);
+        if h0 != 0 {
+          return Some(cur + (h0.trailing_zeros() / 4) as usize);
+        }
+        let h1 = nibble_mask(m1);
+        return Some(cur + NEON_CHUNK_SIZE + (h1.trailing_zeros() / 4) as usize);
+      }
+      cur += 2 * NEON_CHUNK_SIZE;
+    }
+
+    while cur + NEON_CHUNK_SIZE <= len {
+      let Some(chunk) = load_at(input, cur) else {
+        return super::cold_find_with(input, $find);
+      };
+      let hit = nibble_mask($mask(chunk));
+      if hit != 0 {
+        return Some(cur + (hit.trailing_zeros() / 4) as usize);
+      }
+      cur += NEON_CHUNK_SIZE;
+    }
+
+    if cur == len {
+      return None;
+    }
+
+    let overlap_start = len - NEON_CHUNK_SIZE;
+    let Some(chunk) = load_last(input) else {
+      return super::cold_find_with(input, $find);
+    };
+    let already = cur - overlap_start;
+    let hit = nibble_mask($mask(chunk)) & ((!0u64) << (already * 4));
+    if hit != 0 {
+      Some(overlap_start + (hit.trailing_zeros() / 4) as usize)
+    } else {
+      None
+    }
+  }};
 }
+
+/// Lanes whose byte is in `C`'s class are all-ones: one compare per single
+/// byte and one range test per range. `C::CLASS` is a constant here, so both
+/// loops unroll and every splat folds.
+#[inline(always)]
+#[cfg(target_feature = "neon")]
+fn class_mask<C: crate::ClassSpec>(chunk: uint8x16_t) -> uint8x16_t {
+  let class = C::CLASS;
+  let mut acc = vdupq_n_u8(0);
+  for &byte in class.bytes() {
+    acc = vorrq_u8(acc, vceqq_u8(chunk, vdupq_n_u8(byte)));
+  }
+  for &(lo, hi) in class.ranges() {
+    acc = vorrq_u8(acc, range_mask(chunk, lo, hi));
+  }
+  acc
+}
+
+// The generic class kernels: `skip_while_class` and `skip_until_class`.
+skip_ascii_class!(generic_while skip_while_class);
+skip_ascii_class!(generic_until skip_until_class);
 
 skip_ascii_class!(skip_binary, prefix_len_binary, binary_mask);
 skip_ascii_class!(skip_digits, prefix_len_digits, digit_mask);
@@ -340,8 +433,6 @@ pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < NEON_CHUNK_SIZE {
     return input
@@ -352,6 +443,8 @@ where
   let mut count = 0usize;
   let mut cur = 0;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * NEON_CHUNK_SIZE <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
       return super::cold_count_matches(input, &needles);
@@ -392,8 +485,6 @@ pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < NEON_CHUNK_SIZE {
     let mut last = None;
@@ -407,6 +498,8 @@ where
   let mut last: Option<usize> = None;
   let mut cur = 0;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * NEON_CHUNK_SIZE <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
       return super::cold_find_last(input, &needles);
@@ -455,8 +548,6 @@ pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
 
   // Precondition normally enforced by the dispatcher; kept as a defensive
@@ -478,6 +569,8 @@ where
 
   let mut cur: usize = NEON_CHUNK_SIZE;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   // 2× unrolled main loop: OR both 16-byte hit masks; one vget_lane_u64
   // covers 32 bytes, halving the SIMD→GPR transfer cost on the no-hit path.
   while cur + 2 * NEON_CHUNK_SIZE <= len {
@@ -540,8 +633,6 @@ pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
 
   // Precondition normally enforced by the dispatcher; kept as a defensive
@@ -563,6 +654,8 @@ where
 
   let mut cur: usize = NEON_CHUNK_SIZE;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   // 2× unrolled: AND both match masks; if the AND is all-ones both chunks are
   // clean. One vget_lane_u64 covers 32 bytes on the hot all-match path.
   while cur + 2 * NEON_CHUNK_SIZE <= len {

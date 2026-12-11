@@ -2,6 +2,11 @@
 //! `skip::skip_while` call with a needle array. The macro generates a
 //! per-class specialization, so it should match (or beat) the generic path
 //! at every size.
+//!
+//! It is also the gate on the macro itself: the `ab` job in
+//! `.github/workflows/benchmark.yml` runs it on the head and on the head's
+//! merge-base with the base branch, both pinned to the AVX2 tier, so a change
+//! to `skip_class!` is measured against the macro it replaces.
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use memspan::skip;

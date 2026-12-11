@@ -11,7 +11,7 @@
 //!
 //! That turns a misspelt flag into a failure. A `--cfg` name is defined by being
 //! passed, so `--cfg memspan_disable_avx22` disables nothing and compiles clean:
-//! a leg meant to pin SSE4.2 would run AVX2 and pass. Here AVX2's counter moves
+//! a leg meant to pin SSE2 would run AVX2 and pass. Here AVX2's counter moves
 //! and the leg fails. A runner without the tier a leg names fails the other way,
 //! with that tier's counter at zero.
 //!
@@ -39,7 +39,10 @@ fn an_expectation_needs_the_probe() {
 
 #[cfg(memspan_tier_probe)]
 mod probe {
-  use memspan::__tier_probe::{self, TIERS, Tier};
+  use memspan::{
+    __tier_probe::{self, TIERS, Tier},
+    Class, ClassSpec,
+  };
 
   /// Under the narrowest vector gate of every tier (16 bytes), so each scan
   /// answers it from a scalar arm.
@@ -52,6 +55,16 @@ mod probe {
   memspan::skip_class! {
     /// Lowercase letters, digits and `_`, as a caller would define them.
     fn skip_word(bytes = [b'_'], ranges = [b'a'..=b'z', b'0'..=b'9']);
+  }
+
+  /// `skip_word`'s class as a `ClassSpec`, for the generic class scans.
+  struct Word;
+
+  impl ClassSpec for Word {
+    const CLASS: Class = match Class::new(b"_", &[(b'a', b'z'), (b'0', b'9')]) {
+      Some(class) => class,
+      None => panic!("a range of `Word` has lo > hi"),
+    };
   }
 
   /// `len` copies of `byte`, in a heap allocation of exactly `len` bytes.
@@ -219,6 +232,30 @@ mod probe {
       },
     },
     Scan {
+      name: "skip_while_class",
+      run: |len| {
+        assert_eq!(memspan::skip_while_class::<Word>(&run_of(b'a', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_until_class",
+      run: |len| {
+        assert_eq!(memspan::skip_until_class::<Word>(&run_of(b'.', len)), None);
+      },
+    },
+    Scan {
+      name: "skip_tchar",
+      run: |len| {
+        assert_eq!(memspan::skip_tchar(&run_of(b'a', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_field_content",
+      run: |len| {
+        assert_eq!(memspan::skip_field_content(&run_of(b' ', len)), len);
+      },
+    },
+    Scan {
       name: "skip_class!",
       run: |len| {
         assert_eq!(skip_word(&run_of(b'a', len)), len);
@@ -228,13 +265,18 @@ mod probe {
 
   /// The tiers an expectation admits: itself, and the tiers below it on its
   /// architecture. Every tier answers short inputs from a scalar arm, and the
-  /// AVX2 and AVX-512 tiers hand inputs too short for their own chunk to SSE4.2.
+  /// AVX2 and AVX-512 tiers hand inputs too short for their own chunk to SSE2,
+  /// except under `memspan_disable_sse2`, where no SSE2 kernel runs at all.
   fn admitted(expected: Tier) -> &'static [Tier] {
+    let no_sse2 = cfg!(memspan_disable_sse2);
     match expected {
       Tier::Scalar => &[Tier::Scalar],
-      Tier::Sse42 => &[Tier::Scalar, Tier::Sse42],
-      Tier::Avx2 => &[Tier::Scalar, Tier::Sse42, Tier::Avx2],
-      Tier::Avx512 => &[Tier::Scalar, Tier::Sse42, Tier::Avx2, Tier::Avx512],
+      Tier::Sse2 if no_sse2 => &[Tier::Scalar],
+      Tier::Sse2 => &[Tier::Scalar, Tier::Sse2],
+      Tier::Avx2 if no_sse2 => &[Tier::Scalar, Tier::Avx2],
+      Tier::Avx2 => &[Tier::Scalar, Tier::Sse2, Tier::Avx2],
+      Tier::Avx512 if no_sse2 => &[Tier::Scalar, Tier::Avx2, Tier::Avx512],
+      Tier::Avx512 => &[Tier::Scalar, Tier::Sse2, Tier::Avx2, Tier::Avx512],
       Tier::Neon => &[Tier::Scalar, Tier::Neon],
       Tier::Simd128 => &[Tier::Scalar, Tier::Simd128],
     }

@@ -43,8 +43,8 @@ available SIMD backend at runtime:
 
 | Architecture | Dispatch order |
 |---|---|
-| x86\_64 | AVX-512BW → AVX2 → SSE4.2 → scalar (scalar only without `sse2`, e.g. `x86_64-unknown-none`) |
-| x86 | SSE4.2 → scalar (scalar only without `sse2` at compile time, e.g. i586) |
+| x86\_64 | AVX-512 (Ice Lake class) → AVX2 → SSE2 → scalar (scalar only without `sse2`, e.g. `x86_64-unknown-none`) |
+| x86 | SSE2 → scalar (scalar only without `sse2` at compile time, e.g. i586) |
 | aarch64 | NEON → scalar (scalar only without `neon` at compile time, e.g. `aarch64-unknown-none-softfloat`) |
 | wasm32 | SIMD128 → scalar |
 | other | scalar |
@@ -84,6 +84,8 @@ All class functions return the byte length of the longest matching prefix.
 | `skip_non_ascii` | `0x80`–`0xFF` |
 | `skip_ascii_graphic` | `0x21`–`0x7E` (printable non-space) |
 | `skip_ascii_control` | `0x00`–`0x1F`, `0x7F` |
+| `skip_tchar` | RFC 9110 `tchar`, the bytes of a token |
+| `skip_field_content` | RFC 9110 field-content: `\t`, `0x20`–`0x7E`, `0x80`–`0xFF` |
 
 ## Generic operations
 
@@ -114,9 +116,95 @@ let last = memspan::find_last(b"\"hello\"", b'"');
 assert_eq!(last, Some(6));
 ```
 
-## Custom classes with `skip_class!`
+## Tiers
 
-Define your own byte class and get the same SIMD dispatch as the built-ins:
+The scans above run at `Tier::current()`. Under `std` that is the highest tier
+the CPU supports, detected on first use and then cached; without `std` it is
+the highest tier the build's target features prove. Every scan has a `*_with`
+twin that takes the `Tier` as its first argument, so a hot loop can take the
+tier once and pass it to every scan:
+
+```rust
+use memspan::{Tier, TierKind, skip_until_with, skip_whitespace_with};
+
+// Once, outside the loop. Capping is optional: this one rules out the
+// AVX-512 kernels, and changes nothing where they would not run anyway.
+let tier = Tier::current().at_most(TierKind::Avx2);
+
+let fields: [&[u8]; 2] = [b"Host: example.com", b"Accept:  */*"];
+let values: [&[u8]; 2] = [b"example.com", b"*/*"];
+for (field, value) in fields.into_iter().zip(values) {
+    let colon = skip_until_with(tier, field, b':').unwrap();
+    let rest = &field[colon + 1..];
+    assert_eq!(&rest[skip_whitespace_with(tier, rest)..], value);
+}
+
+// A tier changes which kernels run, never the answer.
+assert_eq!(skip_until_with(Tier::scalar(), b"Host: example.com", b':'), Some(4));
+```
+
+The other safe constructors are `Tier::scalar()`, which runs on every target,
+`Tier::baseline()`, the highest tier the compile-time target features prove,
+and, under `std`, `Tier::detect()`, which asks the CPU on every call. On
+x86\_64 the `unsafe` `Tier::assume_avx2()` and `Tier::assume_avx512()` skip the
+check: the caller promises that every CPU that runs the scans has the tier's
+features.
+
+The AVX-512 tier needs the Ice Lake set: AVX2, AVX-512F, AVX-512BW and
+AVX-512VBMI2. The earlier AVX-512 CPUs, which lower their clock under 512-bit
+work (Skylake-SP, Cascade Lake), run the AVX2 tier.
+
+## Byte classes
+
+A class is a type that implements `ClassSpec`. Its `CLASS` is a `Class`: some
+single bytes and some inclusive ranges, built by `Class::new`, which returns
+`None` for a range whose low end is above its high end, so the `match` below
+fails the build on one. Because the class is a type, each scan's kernels are
+compiled for it, and its compares become constants.
+
+`skip_while_class::<C>` returns the length of the leading run of bytes in `C`,
+and `skip_until_class::<C>` the index of the first byte in `C`:
+
+```rust
+use memspan::{Class, ClassSpec, skip_until_class, skip_while_class};
+
+struct Ident;
+
+impl ClassSpec for Ident {
+    const CLASS: Class = match Class::new(b"_", &[(b'a', b'z'), (b'A', b'Z'), (b'0', b'9')]) {
+        Some(class) => class,
+        None => panic!("a range has its low end above its high end"),
+    };
+}
+
+assert_eq!(skip_while_class::<Ident>(b"snake_case = 1"), 10);
+assert_eq!(skip_until_class::<Ident>(b"  = x1"), Some(4));
+assert_eq!(skip_until_class::<Ident>(b" = "), None);
+```
+
+`skip_tchar` and `skip_field_content` are two classes an HTTP parser needs:
+RFC 9110's `tchar`, the bytes of a token such as a field name or a method, and
+the bytes of field-content (HTAB, SP, VCHAR and obs-text), where a field value
+ends at the first other byte, CR and LF among them:
+
+```rust
+use memspan::{skip_field_content, skip_tchar};
+
+let line = b"Content-Type: text/html; charset=utf-8\r\n";
+let name = skip_tchar(line);
+assert_eq!(&line[..name], b"Content-Type");
+assert_eq!(line[name], b':');
+
+let rest = &line[name + 1..];
+let value = skip_field_content(rest);
+assert_eq!(&rest[..value], b" text/html; charset=utf-8");
+assert_eq!(&rest[value..], b"\r\n");
+```
+
+Each of the four has a `*_with` twin that takes a `Tier`.
+
+`skip_class!` is the shorthand: it writes the `ClassSpec` for you, and a
+function that runs `skip_while_class` with it.
 
 ```rust
 memspan::skip_class! {

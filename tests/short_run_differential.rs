@@ -339,8 +339,8 @@ fn miri_schedule_reaches_every_path() {
   let lengths = MIRI_LENGTHS;
   let has = |n: usize| lengths.contains(&n);
 
-  // 8 is the probe on NEON, SSE4.2 and AVX2; 16, 32 and 64 are the
-  // SSE4.2/simd128, AVX2 and AVX-512 chunks. For each, the schedule needs a
+  // 8 is the probe on NEON, SSE2 and AVX2; 16, 32 and 64 are the
+  // SSE2/simd128, AVX2 and AVX-512 chunks. For each, the schedule needs a
   // length below it (scalar answer), at it (vector loop entry) and past it
   // (tail).
   for width in [8usize, 16, 32, 64] {
@@ -664,7 +664,7 @@ fn all_256_bytes_classify_identically_at_the_head() {
 /// These come from the dispatchers, **not** from the chunk sizes, and the two
 /// disagree. `skip_*` on aarch64 falls back to scalar below `len < 32` even
 /// though the NEON chunk is 16; the x86 macro needs `len >= 64` for AVX-512 and
-/// `len >= 32` for AVX2, while SSE4.2 has no dispatcher gate and its kernel
+/// `len >= 32` for AVX2, while SSE2 has no dispatcher gate and its kernel
 /// gates at 16; wasm32 gates at 16. So 32 is the smallest length that reaches a
 /// vector kernel everywhere, and 64 is the smallest that reaches the widest
 /// one. Everything below starts at 64 so no backend is silently measured on its

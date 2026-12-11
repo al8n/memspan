@@ -7,6 +7,15 @@ BREAKING
    - They were safe methods that ran SIMD instructions without checking the CPU: AVX2 and
      AVX-512BW on any x86\_64, and SSE2 on i586. Safe code could reach undefined behaviour,
      so 0.1.0 through 0.1.3 are affected.
+2. The 128-bit x86 tier targets SSE2, not SSE4.2
+   - `utils::sse42_available` becomes `sse2_available`, and the cfg `memspan_disable_sse42`
+     becomes `memspan_disable_sse2`. Under that cfg no SSE2 kernel runs at any tier.
+3. The AVX-512 tier needs the Ice Lake set: AVX2, AVX-512F, AVX-512BW and AVX-512VBMI2
+   - Skylake-SP and Cascade Lake now run the AVX2 tier.
+4. `skip_class!` byte expressions must be constant expressions
+   - The class is built at compile time so every tier compiles its kernels for it, and the
+     expansion holds no `unsafe`. A range written high-to-low now fails where the function is
+     defined, whether or not it is called.
 
 PLATFORMS
 
@@ -15,10 +24,25 @@ PLATFORMS
      `x86_64-unknown-none`, `i586` and `aarch64-unknown-none-softfloat` build and use the
      scalar paths.
    - `i586` builds no longer dispatch to SSE4.2 at runtime.
+2. The NEON tier runs on little-endian aarch64 only; `aarch64_be` runs the scalar tier
+
+FEATURES
+
+1. Add `Tier` and `TierKind`: a dispatch tier proves the CPU features of its kernels
+   - Safe constructors: `scalar`, `baseline` (compile time), `detect` (`std`) and `current`;
+     `unsafe` constructors: `assume_avx2` and `assume_avx512`. `at_most` lowers a tier.
+   - Every scan gains a `*_with(tier, ...)` twin; the original runs at `Tier::current()`.
+2. Add byte classes as types: `Class`, `ClassSpec`, `skip_while_class` and `skip_until_class`,
+   with SIMD kernels on every backend
+3. Add `skip_tchar` and `skip_field_content`, for RFC 9110's `tchar` and field-content
 
 PERFORMANCE
 
 1. Test large needle sets (more than 8) a word at a time in the scalar paths
+2. At the scalar tier, `skip_until` and its family search a word at a time for one to three
+   needles on inputs of 16 bytes or more
+3. `Tier::current()` is a compile-time constant off x86_64, and the plain scans ask for it only
+   after their early exits
 
 INTERNAL
 
@@ -26,6 +50,8 @@ INTERNAL
    carries lints for unsafe hygiene
 2. Add CI gates: Miri per x86 tier, fuzzing per tier, valgrind, ASan per tier, Intel SDE
    chips, bare-metal and i586 builds, an MSRV build, and a `&dyn Needles` test
+3. Add link-time no-panic proofs for every `*_with` scan, on x86_64 and aarch64, with and
+   without fat LTO
 
 # 0.1.3 (October 30th, 2026)
 

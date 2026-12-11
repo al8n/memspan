@@ -5,7 +5,7 @@ use core::arch::x86_64::*;
 
 use crate::needles::NeedleSet;
 
-// ── SSE2 / SSE4.2  (128-bit, __m128i) ───────────────────────────────────────
+// ── SSE2  (128-bit, __m128i) ───────────────────────────────────────
 
 /// Returns an `__m128i` where each byte lane is `0xFF` if the corresponding
 /// byte in `chunk` matches any needle, or `0x00` otherwise.

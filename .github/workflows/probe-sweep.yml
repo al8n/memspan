@@ -15,17 +15,19 @@ name: probe-sweep
 # of them. A measured sweep on aarch64 (#13) found a three-term predicate
 # running at 1.9x a plain scalar loop, and halving the NEON probe recovered it.
 #
-# The SSE4.2, AVX2 and AVX-512 kernels all probed a full chunk — 16, 32 and 64
+# The 128-bit, AVX2 and AVX-512 kernels all probed a full chunk — 16, 32 and 64
 # bytes — so the same defect was structurally present and probably worse, and
 # nobody had timed it, because the maintainer's host is aarch64.
 #
 # This workflow has since timed the two x86 tiers, and both now ship a probe of
 # 8: on AVX2 that is the only measured width that puts `skip_ident` back under
-# the scalar loop, and on SSE4.2 the only one that does so for
-# `skip_ident_start`. AVX-512 is unchanged at 64, because the leg that would
-# measure it has never actually run — see the AVX-512 section below. The sweep
-# still compares each shipped width against its neighbours, so a host that has
-# the hardware can revisit any of the three.
+# the scalar loop, and on the 128-bit tier the only one that does so for
+# `skip_ident_start`. That tier was compiled for SSE4.2 when it was timed; it
+# is compiled for SSE2 now, under the name `sse2`, and its next sweep times
+# that build. AVX-512 is unchanged at 64, because the leg that would measure it
+# has never actually run — see the AVX-512 section below. The sweep still
+# compares each shipped width against its neighbours, so a host that has the
+# hardware can revisit any of the three.
 #
 # # What is checked and what is not
 #
@@ -57,7 +59,7 @@ name: probe-sweep
 # band it enforced turned out to depend on which CPU model GitHub allocated;
 # `ci/report_probe_timing.py` records that reasoning.
 #
-# **Nothing checks scalar parity, here or there.** SSE4.2 `skip_ident` measures
+# **Nothing checks scalar parity, here or there.** 128-bit `skip_ident` measured
 # 1.18 at the shipped width and AVX2 `skip_ident_start` 1.11; those are the best
 # configurations this sweep found, so a threshold at 1.00 would reject correct
 # code. Every reference line sits above parity by construction and certifies
@@ -93,11 +95,15 @@ name: probe-sweep
 #
 # GitHub-hosted x86 runners are a mix of Intel Xeon (AVX-512 on some
 # generations) and AMD EPYC (none), so the AVX-512 leg times its sweep only
-# when the runner actually has AVX-512BW.
+# when the runner has every flag of the tier's Ice Lake set: AVX2, AVX-512F,
+# AVX-512BW and AVX-512VBMI2 (`ci/cpu_tier.sh`). AVX-512BW alone is not
+# enough. A Skylake-SP or Cascade Lake Xeon has it and lacks VBMI2, so the
+# dispatcher runs AVX2 there, and a leg that checked AVX-512BW alone would
+# publish AVX2 timings under the AVX-512 name.
 #
 # It is the *only* leg allowed to finish without a measurement, and it says so
 # in its own name. Every other tier carries `required_measurement: true` and
-# fails when it produces no rendered summary, because SSE4.2 and AVX2 are on
+# fails when it produces no rendered summary, because SSE2 and AVX2 are on
 # every hosted x86 runner and their absence is a broken job rather than an
 # expected one. That distinction had to be made explicit: for the whole life of
 # this workflow, a missing CPU flag skipped every step including the upload,
@@ -147,9 +153,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # `cpu_flag` is matched against /proc/cpuinfo. `isolate` pins the
-          # dispatcher to this tier by disabling everything above it, so the
-          # sweep measures the backend it claims to.
+          # The CPU flags each tier needs are `ci/cpu_tier.sh`'s, matched
+          # against /proc/cpuinfo below. `isolate` pins the dispatcher to this
+          # tier by disabling everything above it, so the sweep measures the
+          # backend it claims to.
           #
           # `default_probe` must equal the `CLASS_PROBE` default that tier's
           # backend actually ships. The reporter labels that column "(shipped)"
@@ -169,20 +176,17 @@ jobs:
           # mistake; and is what `require-measurements` reads to learn which
           # tiers must measure, so that list is a single source rather than a
           # third copy. It runs below, and on every pull request from `ci.yml`.
-          - tier: sse42
-            cpu_flag: sse4_2
+          - tier: sse2
             default_probe: 8
             probes: "16,8,4"
             required_measurement: true
             isolate: --cfg memspan_disable_avx512 --cfg memspan_disable_avx2
           - tier: avx2
-            cpu_flag: avx2
             default_probe: 8
             probes: "32,16,8,4"
             required_measurement: true
             isolate: --cfg memspan_disable_avx512
           - tier: avx512
-            cpu_flag: avx512bw
             default_probe: 64
             probes: "64,32,16,8"
             required_measurement: false
@@ -231,14 +235,23 @@ jobs:
       - name: Check the no-verdict justification still holds
         run: python3 ci/check_uncertainty.py
 
+      # `ci/cpu_tier.sh missing` exits 1 when this CPU lacks a flag the tier
+      # needs, which is "unavailable", and 2 when it cannot read the CPU at
+      # all, which fails the step rather than passing for an absent flag.
       - name: Check whether this runner has ${{ matrix.tier }}
         id: cpu
+        shell: bash
         run: |
-          if grep -qw "${{ matrix.cpu_flag }}" /proc/cpuinfo; then
-            echo "available=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "available=false" >> "$GITHUB_OUTPUT"
-          fi
+          status=0
+          missing="$(bash ci/cpu_tier.sh missing "${{ matrix.tier }}")" || status=$?
+          case "$status" in
+            0) echo "available=true" >> "$GITHUB_OUTPUT" ;;
+            1)
+              echo "available=false" >> "$GITHUB_OUTPUT"
+              echo "missing=$missing" >> "$GITHUB_OUTPUT"
+              ;;
+            *) exit "$status" ;;
+          esac
           echo "model=$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)" >> "$GITHUB_OUTPUT"
 
       - name: Report that ${{ matrix.tier }} is unavailable
@@ -248,9 +261,12 @@ jobs:
             echo "### \`${{ matrix.tier }}\` not measured"
             echo
             echo "This runner is \`${{ steps.cpu.outputs.model }}\`, which does not"
-            echo "report the \`${{ matrix.cpu_flag }}\` flag, so there is nothing to time."
+            echo "report \`${{ steps.cpu.outputs.missing }}\`, so it cannot run the"
+            echo "\`${{ matrix.tier }}\` tier and there is nothing to time."
             echo
-            echo "This is expected for AVX-512 on GitHub's shared pool. Re-dispatch the"
+            echo "This is expected for AVX-512 on GitHub's shared pool. The tier needs the"
+            echo "whole Ice Lake set (AVX2, AVX-512F, AVX-512BW and AVX-512VBMI2), so a"
+            echo "Skylake-SP or Cascade Lake Xeon does not have it either. Re-dispatch the"
             echo "workflow with a runner that has it to fill this leg in. The sweep is"
             echo "deliberately **not** run under Intel SDE: SDE is a functional emulator"
             echo "and its wall-clock output measures the emulator, not the CPU."
@@ -378,11 +394,11 @@ jobs:
               echo "### \`${{ matrix.tier }}\` produced no measurement"
               echo
               echo "This leg carries \`required_measurement: true\` because every"
-              echo "GitHub-hosted x86 runner has \`${{ matrix.cpu_flag }}\`, so a leg that"
-              echo "measured nothing is a broken job and not an expected outcome."
+              echo "GitHub-hosted x86 runner has the CPU flags \`${{ matrix.tier }}\` needs, so a"
+              echo "leg that measured nothing is a broken job and not an expected outcome."
               echo
-              echo "No table was rendered to \`$summary\`. Either the CPU check found no"
-              echo "\`${{ matrix.cpu_flag }}\` — check the runner label — or a step before the"
+              echo "No table was rendered to \`$summary\`. Either the CPU check found one of"
+              echo "those flags missing — check the runner label — or a step before the"
               echo "render failed, or the reporter refused to publish."
             } >> "$GITHUB_STEP_SUMMARY"
             echo "::error title=${{ matrix.tier }} measured nothing::no rendered table at $summary"
@@ -409,7 +425,7 @@ jobs:
   # has — against the list of tiers the matrix says must produce one.
   #
   # The expected list is read out of the matrix by the same script that checks
-  # the matrix, rather than restated here. A hard-coded `sse42 avx2` would be a
+  # the matrix, rather than restated here. A hard-coded `sse2 avx2` would be a
   # third copy of a fact this workflow has already had go stale once.
   require-measurements:
     name: require-measurements

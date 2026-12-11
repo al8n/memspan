@@ -1,10 +1,10 @@
-//! SSE4.2 (128-bit) implementations of `skip_until`, `skip_while`, and the
+//! SSE2 (128-bit) implementations of `skip_until`, `skip_while`, and the
 //! specialized ASCII-class scanners.
 //!
 //! Every kernel here is a safe `#[target_feature]` function. Calling one from
 //! code without that feature still takes `unsafe`, so the dispatcher in
-//! `skip/mod.rs` makes each call behind a runtime `sse42_available()` check
-//! and states it. Every vector load goes through `load_at` or `load_last`,
+//! `skip/mod.rs` makes each call behind the SSE2 check it states. Every
+//! vector load goes through `load_at` or `load_last`,
 //! which bounds-check it.
 //!
 //! **Position extraction.** Unlike the NEON path (which uses the
@@ -68,7 +68,7 @@ const _: () = assert!(CLASS_PROBE > 0 && CLASS_PROBE <= CHUNK);
 
 const _: () = assert!(
   super::CLASS_PROBE_OVERRIDE != 0 || CLASS_PROBE == 8,
-  "SSE4.2 ships an 8-byte ASCII-class probe. Widening it reverts a measured \
+  "SSE2 ships an 8-byte ASCII-class probe. Widening it reverts a measured \
    narrowing that no test in this crate can fail on, so it fails here instead. \
    The sweep table that chose 8 is in `CLASS_PROBE`'s doc comment above; moving \
    this number means editing that comment in the same commit."
@@ -81,7 +81,7 @@ const _: () = assert!(
 /// 2. `min(x, hi-lo)` clamps in-range values to themselves, out-of-range to `hi-lo`
 /// 3. `cmpeq(x, min)` is 0xFF only where `x ≤ hi-lo`, i.e. byte ∈ [lo, hi]
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 pub(crate) fn range_mask(chunk: __m128i, lo: u8, hi: u8) -> __m128i {
   let x = _mm_sub_epi8(chunk, _mm_set1_epi8(lo as i8));
   let limit = _mm_set1_epi8(hi.wrapping_sub(lo) as i8);
@@ -91,25 +91,25 @@ pub(crate) fn range_mask(chunk: __m128i, lo: u8, hi: u8) -> __m128i {
 // ── per-class mask functions ─────────────────────────────────────────────────
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn binary_mask(c: __m128i) -> __m128i {
   range_mask(c, b'0', b'1')
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn octal_digit_mask(c: __m128i) -> __m128i {
   range_mask(c, b'0', b'7')
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn digit_mask(c: __m128i) -> __m128i {
   range_mask(c, b'0', b'9')
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn hex_digit_mask(c: __m128i) -> __m128i {
   let digit = digit_mask(c);
   let lower = _mm_or_si128(c, _mm_set1_epi8(0x20u8 as i8));
@@ -128,26 +128,26 @@ fn whitespace_mask(c: __m128i) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn alpha_mask(c: __m128i) -> __m128i {
   let lower = _mm_or_si128(c, _mm_set1_epi8(0x20u8 as i8));
   range_mask(lower, b'a', b'z')
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn alphanumeric_mask(c: __m128i) -> __m128i {
   _mm_or_si128(alpha_mask(c), digit_mask(c))
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn ident_start_mask(c: __m128i) -> __m128i {
   _mm_or_si128(alpha_mask(c), _mm_cmpeq_epi8(c, _mm_set1_epi8(b'_' as i8)))
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn ident_mask(c: __m128i) -> __m128i {
   _mm_or_si128(
     alphanumeric_mask(c),
@@ -156,37 +156,37 @@ fn ident_mask(c: __m128i) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn lower_mask(c: __m128i) -> __m128i {
   range_mask(c, b'a', b'z')
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn upper_mask(c: __m128i) -> __m128i {
   range_mask(c, b'A', b'Z')
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn ascii_mask(c: __m128i) -> __m128i {
   range_mask(c, 0x00, 0x7F)
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn non_ascii_mask(c: __m128i) -> __m128i {
   range_mask(c, 0x80, 0xFF)
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn ascii_graphic_mask(c: __m128i) -> __m128i {
   range_mask(c, 0x21, 0x7E)
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn ascii_control_mask(c: __m128i) -> __m128i {
   let ctrl = range_mask(c, 0x00, 0x1F);
   let del = _mm_cmpeq_epi8(c, _mm_set1_epi8(0x7F_u8 as i8));
@@ -231,86 +231,182 @@ macro_rules! skip_ascii_class {
     #[inline]
     #[target_feature(enable = $feature)]
     pub(super) fn $name(input: &[u8]) -> usize {
-      let len = input.len();
-      if len < CHUNK {
-        return super::$prefix_len(input);
-      }
-      let first = super::$prefix_len(&input[..CLASS_PROBE]);
-      if first != CLASS_PROBE {
-        return first;
-      }
-
-      // A probe narrower than a chunk cannot be credited against the vector
-      // loop's grid, so the loop restarts at zero and re-reads the probed
-      // bytes. The shipped probe is narrower than `CHUNK`, so this folds to
-      // `0`; it stays a comparison because `memspan_class_probe` can widen the
-      // probe back to a full chunk, and then the re-read would be wasted work.
-      let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
-
-      // 2× unrolled: AND both match masks; all-ones ⟹ both chunks clean.
-      while cur + 2 * CHUNK <= len {
-        let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let m0 = $mask(c0);
-        let m1 = $mask(c1);
-        let combined = movemask(_mm_and_si128(m0, m1));
-        if combined != 0xFFFF {
-          let b0 = movemask(m0);
-          if b0 != 0xFFFF {
-            return cur + ((!b0) & 0xFFFF).trailing_zeros() as usize;
-          }
-          let b1 = movemask(m1);
-          return cur + CHUNK + ((!b1) & 0xFFFF).trailing_zeros() as usize;
-        }
-        cur += 2 * CHUNK;
-      }
-
-      while cur + CHUNK <= len {
-        let Some(chunk) = load_at(input, cur) else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let bits = movemask($mask(chunk));
-        if bits != 0xFFFF {
-          return cur + ((!bits) & 0xFFFF).trailing_zeros() as usize;
-        }
-        cur += CHUNK;
-      }
-
-      if cur == len {
-        return len;
-      }
-
-      let overlap_start = len - CHUNK;
-      let Some(chunk) = load_last(input) else {
-        return super::cold_prefix_len_with(input, super::$prefix_len);
-      };
-      let bits = movemask($mask(chunk));
-      let already = cur - overlap_start;
-      let scan_mask = (!0u32) << already;
-      let non_match = (!bits) & scan_mask & 0xFFFF;
-      if non_match != 0 {
-        overlap_start + non_match.trailing_zeros() as usize
-      } else {
-        len
-      }
+      skip_ascii_class!(@while input, super::$prefix_len, $mask)
     }
   };
+  (generic_while $name:ident) => {
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> usize {
+      skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
+    }
+  };
+  (generic_until $name:ident) => {
+    #[inline]
+    #[target_feature(enable = "sse2")]
+    pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
+      skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
+    }
+  };
+  (@while $input:ident, $prefix_len:expr, $mask:expr) => {{
+    let input = $input;
+    let len = input.len();
+    if len < CHUNK {
+      return $prefix_len(input);
+    }
+    let first = $prefix_len(&input[..CLASS_PROBE]);
+    if first != CLASS_PROBE {
+      return first;
+    }
+
+    // A probe narrower than a chunk cannot be credited against the vector
+    // loop's grid, so the loop restarts at zero and re-reads the probed
+    // bytes. The shipped probe is narrower than `CHUNK`, so this folds to
+    // `0`; it stays a comparison because `memspan_class_probe` can widen the
+    // probe back to a full chunk, and then the re-read would be wasted work.
+    let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
+
+    // 2× unrolled: AND both match masks; all-ones ⟹ both chunks clean.
+    while cur + 2 * CHUNK <= len {
+      let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+        return super::cold_prefix_len_with(input, $prefix_len);
+      };
+      let m0 = $mask(c0);
+      let m1 = $mask(c1);
+      let combined = movemask(_mm_and_si128(m0, m1));
+      if combined != 0xFFFF {
+        let b0 = movemask(m0);
+        if b0 != 0xFFFF {
+          return cur + ((!b0) & 0xFFFF).trailing_zeros() as usize;
+        }
+        let b1 = movemask(m1);
+        return cur + CHUNK + ((!b1) & 0xFFFF).trailing_zeros() as usize;
+      }
+      cur += 2 * CHUNK;
+    }
+
+    while cur + CHUNK <= len {
+      let Some(chunk) = load_at(input, cur) else {
+        return super::cold_prefix_len_with(input, $prefix_len);
+      };
+      let bits = movemask($mask(chunk));
+      if bits != 0xFFFF {
+        return cur + ((!bits) & 0xFFFF).trailing_zeros() as usize;
+      }
+      cur += CHUNK;
+    }
+
+    if cur == len {
+      return len;
+    }
+
+    let overlap_start = len - CHUNK;
+    let Some(chunk) = load_last(input) else {
+      return super::cold_prefix_len_with(input, $prefix_len);
+    };
+    let bits = movemask($mask(chunk));
+    let already = cur - overlap_start;
+    let scan_mask = (!0u32) << already;
+    let non_match = (!bits) & scan_mask & 0xFFFF;
+    if non_match != 0 {
+      overlap_start + non_match.trailing_zeros() as usize
+    } else {
+      len
+    }
+  }};
+  (@until $input:ident, $find:expr, $mask:expr) => {{
+    let input = $input;
+    let len = input.len();
+    if len < CHUNK {
+      return $find(input);
+    }
+    if let Some(hit) = $find(&input[..CLASS_PROBE]) {
+      return Some(hit);
+    }
+
+    let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
+
+    while cur + 2 * CHUNK <= len {
+      let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+        return super::cold_find_with(input, $find);
+      };
+      let m0 = $mask(c0);
+      let m1 = $mask(c1);
+      if movemask(_mm_or_si128(m0, m1)) != 0 {
+        let b0 = movemask(m0);
+        if b0 != 0 {
+          return Some(cur + b0.trailing_zeros() as usize);
+        }
+        let b1 = movemask(m1);
+        return Some(cur + CHUNK + b1.trailing_zeros() as usize);
+      }
+      cur += 2 * CHUNK;
+    }
+
+    while cur + CHUNK <= len {
+      let Some(chunk) = load_at(input, cur) else {
+        return super::cold_find_with(input, $find);
+      };
+      let bits = movemask($mask(chunk));
+      if bits != 0 {
+        return Some(cur + bits.trailing_zeros() as usize);
+      }
+      cur += CHUNK;
+    }
+
+    if cur == len {
+      return None;
+    }
+
+    let overlap_start = len - CHUNK;
+    let Some(chunk) = load_last(input) else {
+      return super::cold_find_with(input, $find);
+    };
+    let bits = movemask($mask(chunk));
+    let already = cur - overlap_start;
+    let hit = bits & ((!0u32) << already);
+    if hit != 0 {
+      Some(overlap_start + hit.trailing_zeros() as usize)
+    } else {
+      None
+    }
+  }};
 }
 
-skip_ascii_class!(skip_binary, prefix_len_binary, binary_mask, "sse4.1");
+/// Lanes whose byte is in `C`'s class are all-ones: one compare per single
+/// byte and one range test per range. `C::CLASS` is a constant here, so both
+/// loops unroll and every splat folds.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn class_mask<C: crate::ClassSpec>(chunk: __m128i) -> __m128i {
+  let class = C::CLASS;
+  let mut acc = _mm_setzero_si128();
+  for &byte in class.bytes() {
+    acc = _mm_or_si128(acc, _mm_cmpeq_epi8(chunk, _mm_set1_epi8(byte as i8)));
+  }
+  for &(lo, hi) in class.ranges() {
+    acc = _mm_or_si128(acc, range_mask(chunk, lo, hi));
+  }
+  acc
+}
+
+// The generic class kernels: `skip_while_class` and `skip_until_class`.
+skip_ascii_class!(generic_while skip_while_class);
+skip_ascii_class!(generic_until skip_until_class);
+
+skip_ascii_class!(skip_binary, prefix_len_binary, binary_mask, "sse2");
 skip_ascii_class!(
   skip_octal_digits,
   prefix_len_octal_digits,
   octal_digit_mask,
-  "sse4.1"
+  "sse2"
 );
-skip_ascii_class!(skip_digits, prefix_len_digits, digit_mask, "sse4.1");
+skip_ascii_class!(skip_digits, prefix_len_digits, digit_mask, "sse2");
 skip_ascii_class!(
   skip_hex_digits,
   prefix_len_hex_digits,
   hex_digit_mask,
-  "sse4.1"
+  "sse2"
 );
 skip_ascii_class!(
   skip_whitespace,
@@ -318,52 +414,45 @@ skip_ascii_class!(
   whitespace_mask,
   "sse2"
 );
-skip_ascii_class!(skip_alpha, prefix_len_alpha, alpha_mask, "sse4.1");
+skip_ascii_class!(skip_alpha, prefix_len_alpha, alpha_mask, "sse2");
 skip_ascii_class!(
   skip_alphanumeric,
   prefix_len_alphanumeric,
   alphanumeric_mask,
-  "sse4.1"
+  "sse2"
 );
 skip_ascii_class!(
   skip_ident_start,
   prefix_len_ident_start,
   ident_start_mask,
-  "sse4.1"
+  "sse2"
 );
-skip_ascii_class!(skip_ident, prefix_len_ident, ident_mask, "sse4.1");
-skip_ascii_class!(skip_lower, prefix_len_lower, lower_mask, "sse4.1");
-skip_ascii_class!(skip_upper, prefix_len_upper, upper_mask, "sse4.1");
-skip_ascii_class!(skip_ascii, prefix_len_ascii, ascii_mask, "sse4.1");
-skip_ascii_class!(
-  skip_non_ascii,
-  prefix_len_non_ascii,
-  non_ascii_mask,
-  "sse4.1"
-);
+skip_ascii_class!(skip_ident, prefix_len_ident, ident_mask, "sse2");
+skip_ascii_class!(skip_lower, prefix_len_lower, lower_mask, "sse2");
+skip_ascii_class!(skip_upper, prefix_len_upper, upper_mask, "sse2");
+skip_ascii_class!(skip_ascii, prefix_len_ascii, ascii_mask, "sse2");
+skip_ascii_class!(skip_non_ascii, prefix_len_non_ascii, non_ascii_mask, "sse2");
 skip_ascii_class!(
   skip_ascii_graphic,
   prefix_len_ascii_graphic,
   ascii_graphic_mask,
-  "sse4.1"
+  "sse2"
 );
 skip_ascii_class!(
   skip_ascii_control,
   prefix_len_ascii_control,
   ascii_control_mask,
-  "sse4.1"
+  "sse2"
 );
 
 // ── count_matches / find_last ────────────────────────────────────────────────
 
 #[inline]
-#[target_feature(enable = "sse4.2")]
+#[target_feature(enable = "sse2")]
 pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < CHUNK {
     return input
@@ -374,6 +463,8 @@ where
   let mut count = 0usize;
   let mut cur = 0;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::cold_count_matches(input, &needles);
@@ -409,13 +500,11 @@ where
 }
 
 #[inline]
-#[target_feature(enable = "sse4.2")]
+#[target_feature(enable = "sse2")]
 pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < CHUNK {
     let mut last = None;
@@ -429,6 +518,8 @@ where
   let mut last: Option<usize> = None;
   let mut cur = 0;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::cold_find_last(input, &needles);
@@ -475,13 +566,11 @@ where
 // ── generic skip_until / skip_while ─────────────────────────────────────────
 
 #[inline]
-#[target_feature(enable = "sse4.2")]
+#[target_feature(enable = "sse2")]
 pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < CHUNK {
     return needles.tail_find(input);
@@ -492,6 +581,8 @@ where
 
   let mut cur = CHUNK;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::cold_tail_find(input, &needles);
@@ -541,13 +632,11 @@ where
 }
 
 #[inline]
-#[target_feature(enable = "sse4.2")]
+#[target_feature(enable = "sse2")]
 pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < CHUNK {
     return needles.prefix_len(input);
@@ -559,6 +648,8 @@ where
 
   let mut cur = CHUNK;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::cold_prefix_len(input, &needles);

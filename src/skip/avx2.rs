@@ -1,7 +1,7 @@
 //! AVX2 (256-bit) implementations of `skip_until`, `skip_while`, and the
 //! specialized ASCII-class scanners.
 //!
-//! Chunk size doubles to 32 bytes vs SSE4.2; the 2× unrolled main loop
+//! Chunk size doubles to 32 bytes vs SSE2; the 2× unrolled main loop
 //! therefore covers 64 bytes per iteration. `_mm256_movemask_epi8` returns
 //! a 32-bit integer, so `trailing_zeros()` gives the position directly.
 
@@ -219,71 +219,167 @@ macro_rules! skip_ascii_class {
     #[inline]
     #[target_feature(enable = "avx2")]
     pub(super) fn $name(input: &[u8]) -> usize {
-      let len = input.len();
-      if len < CHUNK {
-        return super::$prefix_len(input);
-      }
-      let first = super::$prefix_len(&input[..CLASS_PROBE]);
-      if first != CLASS_PROBE {
-        return first;
-      }
-
-      // A probe narrower than a chunk cannot be credited against the vector
-      // loop's grid, so the loop restarts at zero and re-reads the probed
-      // bytes. The shipped probe is narrower than `CHUNK`, so this folds to
-      // `0`; it stays a comparison because `memspan_class_probe` can widen the
-      // probe back to a full chunk, and then the re-read would be wasted work.
-      let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
-
-      while cur + 2 * CHUNK <= len {
-        let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let m0 = $mask(c0);
-        let m1 = $mask(c1);
-        let combined = movemask(_mm256_and_si256(m0, m1));
-        if combined != !0u32 {
-          let b0 = movemask(m0);
-          if b0 != !0u32 {
-            return cur + (!b0).trailing_zeros() as usize;
-          }
-          let b1 = movemask(m1);
-          return cur + CHUNK + (!b1).trailing_zeros() as usize;
-        }
-        cur += 2 * CHUNK;
-      }
-
-      while cur + CHUNK <= len {
-        let Some(chunk) = load_at(input, cur) else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let bits = movemask($mask(chunk));
-        if bits != !0u32 {
-          return cur + (!bits).trailing_zeros() as usize;
-        }
-        cur += CHUNK;
-      }
-
-      if cur == len {
-        return len;
-      }
-
-      let overlap_start = len - CHUNK;
-      let Some(chunk) = load_last(input) else {
-        return super::cold_prefix_len_with(input, super::$prefix_len);
-      };
-      let bits = movemask($mask(chunk));
-      let already = cur - overlap_start;
-      let scan_mask = (!0u32) << already;
-      let non_match = (!bits) & scan_mask;
-      if non_match != 0 {
-        overlap_start + non_match.trailing_zeros() as usize
-      } else {
-        len
-      }
+      skip_ascii_class!(@while input, super::$prefix_len, $mask)
     }
   };
+  (generic_while $name:ident) => {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> usize {
+      skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
+    }
+  };
+  (generic_until $name:ident) => {
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
+      skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
+    }
+  };
+  (@while $input:ident, $prefix_len:expr, $mask:expr) => {{
+    let input = $input;
+    let len = input.len();
+    if len < CHUNK {
+      return $prefix_len(input);
+    }
+    let first = $prefix_len(&input[..CLASS_PROBE]);
+    if first != CLASS_PROBE {
+      return first;
+    }
+
+    // A probe narrower than a chunk cannot be credited against the vector
+    // loop's grid, so the loop restarts at zero and re-reads the probed
+    // bytes. The shipped probe is narrower than `CHUNK`, so this folds to
+    // `0`; it stays a comparison because `memspan_class_probe` can widen the
+    // probe back to a full chunk, and then the re-read would be wasted work.
+    let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
+
+    while cur + 2 * CHUNK <= len {
+      let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+        return super::cold_prefix_len_with(input, $prefix_len);
+      };
+      let m0 = $mask(c0);
+      let m1 = $mask(c1);
+      let combined = movemask(_mm256_and_si256(m0, m1));
+      if combined != !0u32 {
+        let b0 = movemask(m0);
+        if b0 != !0u32 {
+          return cur + (!b0).trailing_zeros() as usize;
+        }
+        let b1 = movemask(m1);
+        return cur + CHUNK + (!b1).trailing_zeros() as usize;
+      }
+      cur += 2 * CHUNK;
+    }
+
+    while cur + CHUNK <= len {
+      let Some(chunk) = load_at(input, cur) else {
+        return super::cold_prefix_len_with(input, $prefix_len);
+      };
+      let bits = movemask($mask(chunk));
+      if bits != !0u32 {
+        return cur + (!bits).trailing_zeros() as usize;
+      }
+      cur += CHUNK;
+    }
+
+    if cur == len {
+      return len;
+    }
+
+    let overlap_start = len - CHUNK;
+    let Some(chunk) = load_last(input) else {
+      return super::cold_prefix_len_with(input, $prefix_len);
+    };
+    let bits = movemask($mask(chunk));
+    let already = cur - overlap_start;
+    let scan_mask = (!0u32) << already;
+    let non_match = (!bits) & scan_mask;
+    if non_match != 0 {
+      overlap_start + non_match.trailing_zeros() as usize
+    } else {
+      len
+    }
+  }};
+  (@until $input:ident, $find:expr, $mask:expr) => {{
+    let input = $input;
+    let len = input.len();
+    if len < CHUNK {
+      return $find(input);
+    }
+    if let Some(hit) = $find(&input[..CLASS_PROBE]) {
+      return Some(hit);
+    }
+
+    let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
+
+    while cur + 2 * CHUNK <= len {
+      let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+        return super::cold_find_with(input, $find);
+      };
+      let m0 = $mask(c0);
+      let m1 = $mask(c1);
+      if movemask(_mm256_or_si256(m0, m1)) != 0 {
+        let b0 = movemask(m0);
+        if b0 != 0 {
+          return Some(cur + b0.trailing_zeros() as usize);
+        }
+        let b1 = movemask(m1);
+        return Some(cur + CHUNK + b1.trailing_zeros() as usize);
+      }
+      cur += 2 * CHUNK;
+    }
+
+    while cur + CHUNK <= len {
+      let Some(chunk) = load_at(input, cur) else {
+        return super::cold_find_with(input, $find);
+      };
+      let bits = movemask($mask(chunk));
+      if bits != 0 {
+        return Some(cur + bits.trailing_zeros() as usize);
+      }
+      cur += CHUNK;
+    }
+
+    if cur == len {
+      return None;
+    }
+
+    let overlap_start = len - CHUNK;
+    let Some(chunk) = load_last(input) else {
+      return super::cold_find_with(input, $find);
+    };
+    let bits = movemask($mask(chunk));
+    let already = cur - overlap_start;
+    let hit = bits & ((!0u32) << already);
+    if hit != 0 {
+      Some(overlap_start + hit.trailing_zeros() as usize)
+    } else {
+      None
+    }
+  }};
 }
+
+/// Lanes whose byte is in `C`'s class are all-ones: one compare per single
+/// byte and one range test per range. `C::CLASS` is a constant here, so both
+/// loops unroll and every splat folds.
+#[inline]
+#[target_feature(enable = "avx2")]
+fn class_mask<C: crate::ClassSpec>(chunk: __m256i) -> __m256i {
+  let class = C::CLASS;
+  let mut acc = _mm256_setzero_si256();
+  for &byte in class.bytes() {
+    acc = _mm256_or_si256(acc, _mm256_cmpeq_epi8(chunk, _mm256_set1_epi8(byte as i8)));
+  }
+  for &(lo, hi) in class.ranges() {
+    acc = _mm256_or_si256(acc, range_mask(chunk, lo, hi));
+  }
+  acc
+}
+
+// The generic class kernels: `skip_while_class` and `skip_until_class`.
+skip_ascii_class!(generic_while skip_while_class);
+skip_ascii_class!(generic_until skip_until_class);
 
 skip_ascii_class!(skip_binary, prefix_len_binary, binary_mask);
 skip_ascii_class!(skip_octal_digits, prefix_len_octal_digits, octal_digit_mask);
@@ -321,8 +417,6 @@ pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   // Made once: this kernel runs with the tier, so the proof is free.
   let avx2 = Avx2::new();
   let len = input.len();
@@ -335,6 +429,8 @@ where
   let mut count = 0usize;
   let mut cur = 0;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::cold_count_matches(input, &needles);
@@ -375,8 +471,6 @@ pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   // Made once: this kernel runs with the tier, so the proof is free.
   let avx2 = Avx2::new();
   let len = input.len();
@@ -392,6 +486,8 @@ where
   let mut last: Option<usize> = None;
   let mut cur = 0;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::cold_find_last(input, &needles);
@@ -443,8 +539,6 @@ pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   // Made once: this kernel runs with the tier, so the proof is free.
   let avx2 = Avx2::new();
   let len = input.len();
@@ -457,6 +551,8 @@ where
 
   let mut cur = CHUNK;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::cold_tail_find(input, &needles);
@@ -511,8 +607,6 @@ pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   // Made once: this kernel runs with the tier, so the proof is free.
   let avx2 = Avx2::new();
   let len = input.len();
@@ -526,6 +620,8 @@ where
 
   let mut cur = CHUNK;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::cold_prefix_len(input, &needles);

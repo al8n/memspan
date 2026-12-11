@@ -18,9 +18,9 @@ else, and every one of them was, or still is, only a comment:
   matrix carried `16`/`32` after the constants moved to `8`, and nothing
   noticed until a human read the diff.
 * `isolate` pins the dispatcher to the tier the leg claims to measure, in two
-  workflows at once — the sweep and `probe-timing` in `ci.yml`. If the SSE4.2
+  workflows at once — the sweep and `probe-timing` in `ci.yml`. If the SSE2
   leg of either lost `--cfg memspan_disable_avx2` it would time the AVX2 kernel
-  and publish it as SSE4.2, under a green tick.
+  and publish it as SSE2, under a green tick.
 
   This one is not checked by comparing the two copies. Comparing copies passes
   when both are wrong the same way, and an identical typo is the likely shape:
@@ -28,8 +28,8 @@ else, and every one of them was, or still is, only a comment:
   `memspan_disable_avx22` disables nothing and the compiler says nothing —
   `check-cfg` lints the cfg names written in the source, not the ones handed to
   rustc. That was measured rather than assumed. So each `isolate` is instead
-  derived from the dispatcher's own tier order in `src/utils.rs`, which prefers
-  AVX-512 over AVX2 over SSE4.2: isolating a tier means disabling exactly the
+  derived from the dispatcher's own tier order in `src/tier.rs`, which prefers
+  AVX-512 over AVX2 over SSE2: isolating a tier means disabling exactly the
   tiers above it, no more and no fewer, and every name used must be one
   `Cargo.toml` declares.
 * `required_measurement` is what `require-measurements` reads to decide which
@@ -92,10 +92,10 @@ SWEEP_WORKFLOW = ".github/workflows/probe-sweep.yml"
 CI_WORKFLOW = ".github/workflows/ci.yml"
 MANIFEST = "Cargo.toml"
 
-# The x86 tiers in the order `src/utils.rs` and `src/skip/mod.rs` prefer them:
+# The x86 tiers in the order `src/tier.rs` and `src/skip/mod.rs` prefer them:
 # the dispatcher takes the highest available, so isolating a tier means
 # disabling every tier to its right.
-TIER_ORDER = ("sse42", "avx2", "avx512")
+TIER_ORDER = ("sse2", "avx2", "avx512")
 
 # Where each of those tiers is generated. Derived from `TIER_ORDER` so the two
 # cannot disagree: `required_isolate` indexes into that tuple, and a tier
@@ -110,7 +110,7 @@ X86_BACKENDS = {tier: f"src/skip/{tier}.rs" for tier in TIER_ORDER}
 # pull-request timing report therefore must cover. AVX-512 is absent on purpose:
 # hosted runners do not have it, which is why the sweep's AVX-512 leg has never
 # produced a measurement.
-TIMING_TIERS = {"sse42", "avx2"}
+TIMING_TIERS = {"sse2", "avx2"}
 
 CLASS_PROBE_RE = re.compile(
     r"const\s+CLASS_PROBE\s*:\s*usize\s*=\s*super::class_probe\(\s*"
@@ -590,7 +590,7 @@ def check(repo_root: str) -> list[str]:
 
 # Isolation strings the derived rule accepts, spelled out once so the selftest
 # cases below differ from the shipped tree only in the thing each is testing.
-ISO_SSE42 = "--cfg memspan_disable_avx512 --cfg memspan_disable_avx2"
+ISO_SSE2 = "--cfg memspan_disable_avx512 --cfg memspan_disable_avx2"
 ISO_AVX2 = "--cfg memspan_disable_avx512"
 ISO_AVX512 = '""'
 
@@ -603,7 +603,7 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   'cfg(memspan_force_scalar)',
   'cfg(memspan_disable_avx512)',
   'cfg(memspan_disable_avx2)',
-  'cfg(memspan_disable_sse42)',
+  'cfg(memspan_disable_sse2)',
   'cfg(memspan_disable_simd128)',
 ] }
 """
@@ -625,7 +625,7 @@ def selftest() -> int:
             "        include:\n" + entries
         )
         timing_entries = timing if timing is not None else (
-            f"          - tier: sse42\n            isolate: {ISO_SSE42}\n"
+            f"          - tier: sse2\n            isolate: {ISO_SSE2}\n"
             f"          - tier: avx2\n            isolate: {ISO_AVX2}\n"
         )
         ci_yaml = (
@@ -650,12 +650,12 @@ def selftest() -> int:
         )
 
     good_matrix = (
-        entry("sse42", 8, "16,8,4", ISO_SSE42, "true")
+        entry("sse2", 8, "16,8,4", ISO_SSE2, "true")
         + entry("avx2", 8, "32,16,8,4", ISO_AVX2, "true")
         + entry("avx512", 64, "64,32,16,8", ISO_AVX512, "false")
     )
     good_sources = {
-        "src/skip/sse42.rs": (
+        "src/skip/sse2.rs": (
             "const CHUNK: usize = 16;\n"
             "const CLASS_PROBE: usize = super::class_probe(8, CHUNK);\n"
         ),
@@ -677,10 +677,10 @@ def selftest() -> int:
         ),
         (
             "matrix left stale after the constant narrowed",
-            entry("sse42", 16, "16,8,4", ISO_SSE42, "true")
+            entry("sse2", 16, "16,8,4", ISO_SSE2, "true")
             + entry("avx2", 8, "32,16,8,4", ISO_AVX2, "true")
             + entry("avx512", 64, "64,32,16,8", ISO_AVX512, "false"),
-            None, good_sources, False, "`sse42` ships `default_probe: 16`",
+            None, good_sources, False, "`sse2` ships `default_probe: 16`",
         ),
         (
             "constant changed under an up-to-date-looking matrix",
@@ -697,7 +697,7 @@ def selftest() -> int:
             "clamp ignored: default above chunk still ships chunk",
             good_matrix, None,
             good_sources | {
-                "src/skip/sse42.rs": (
+                "src/skip/sse2.rs": (
                     "const CHUNK: usize = 16;\n"
                     "const CLASS_PROBE: usize = super::class_probe(64, CHUNK);\n"
                 )
@@ -706,14 +706,14 @@ def selftest() -> int:
         ),
         (
             "shipped width absent from the swept set",
-            entry("sse42", 8, "16,4", ISO_SSE42, "true")
+            entry("sse2", 8, "16,4", ISO_SSE2, "true")
             + entry("avx2", 8, "32,16,8,4", ISO_AVX2, "true")
             + entry("avx512", 64, "64,32,16,8", ISO_AVX512, "false"),
             None, good_sources, False, "is not a member of",
         ),
         (
             "a tier dropped from the sweep",
-            entry("sse42", 8, "16,8,4", ISO_SSE42, "true")
+            entry("sse2", 8, "16,8,4", ISO_SSE2, "true")
             + entry("avx2", 8, "32,16,8,4", ISO_AVX2, "true"),
             None, good_sources, False, "does not cover `avx512`",
         ),
@@ -811,7 +811,7 @@ def selftest() -> int:
         ),
         (
             "required_measurement missing",
-            "          - tier: sse42\n"
+            "          - tier: sse2\n"
             "            default_probe: 8\n"
             '            probes: "16,8,4"\n'
             "            isolate: --cfg memspan_disable_avx512 --cfg memspan_disable_avx2\n"
@@ -821,37 +821,37 @@ def selftest() -> int:
         ),
         (
             "required_measurement written as a string",
-            entry("sse42", 8, "16,8,4", ISO_SSE42, '"false"')
+            entry("sse2", 8, "16,8,4", ISO_SSE2, '"false"')
             + entry("avx2", 8, "32,16,8,4", ISO_AVX2, "true")
             + entry("avx512", 64, "64,32,16,8", ISO_AVX512, "false"),
             None, good_sources, False, "not a boolean",
         ),
         (
             "every leg excused from measuring",
-            entry("sse42", 8, "16,8,4", ISO_SSE42, "false")
+            entry("sse2", 8, "16,8,4", ISO_SSE2, "false")
             + entry("avx2", 8, "32,16,8,4", ISO_AVX2, "false")
             + entry("avx512", 64, "64,32,16,8", ISO_AVX512, "false"),
             None, good_sources, False, "no sweep tier has",
         ),
         (
-            "the timing report's SSE4.2 leg stopped disabling AVX2",
+            "the timing report's SSE2 leg stopped disabling AVX2",
             good_matrix,
-            f"          - tier: sse42\n            isolate: {ISO_AVX2}\n"
+            f"          - tier: sse2\n            isolate: {ISO_AVX2}\n"
             f"          - tier: avx2\n            isolate: {ISO_AVX2}\n",
             good_sources, False, "means disabling exactly",
         ),
         (
             "the sweep's AVX2 leg stopped disabling AVX-512",
-            entry("sse42", 8, "16,8,4", ISO_SSE42, "true")
+            entry("sse2", 8, "16,8,4", ISO_SSE2, "true")
             + entry("avx2", 8, "32,16,8,4", ISO_AVX512, "true")
             + entry("avx512", 64, "64,32,16,8", ISO_AVX512, "false"),
             None, good_sources, False, "means disabling exactly",
         ),
         (
             "over-pinning: AVX2 also disabling the tier below it",
-            entry("sse42", 8, "16,8,4", ISO_SSE42, "true")
+            entry("sse2", 8, "16,8,4", ISO_SSE2, "true")
             + entry("avx2", 8, "32,16,8,4",
-                    "--cfg memspan_disable_avx512 --cfg memspan_disable_sse42", "true")
+                    "--cfg memspan_disable_avx512 --cfg memspan_disable_sse2", "true")
             + entry("avx512", 64, "64,32,16,8", ISO_AVX512, "false"),
             None, good_sources, False, "means disabling exactly",
         ),
@@ -860,25 +860,25 @@ def selftest() -> int:
         # this catches it.
         (
             "the same typo in both workflows",
-            entry("sse42", 8, "16,8,4",
+            entry("sse2", 8, "16,8,4",
                   "--cfg memspan_disable_avx512 --cfg memspan_disable_avx22", "true")
             + entry("avx2", 8, "32,16,8,4", ISO_AVX2, "true")
             + entry("avx512", 64, "64,32,16,8", ISO_AVX512, "false"),
-            "          - tier: sse42\n"
+            "          - tier: sse2\n"
             "            isolate: --cfg memspan_disable_avx512 --cfg memspan_disable_avx22\n"
             f"          - tier: avx2\n            isolate: {ISO_AVX2}\n",
             good_sources, False, "does not declare",
         ),
         (
             "an isolate that is not `--cfg NAME` pairs",
-            entry("sse42", 8, "16,8,4", "-C target-cpu=native", "true")
+            entry("sse2", 8, "16,8,4", "-C target-cpu=native", "true")
             + entry("avx2", 8, "32,16,8,4", ISO_AVX2, "true")
             + entry("avx512", 64, "64,32,16,8", ISO_AVX512, "false"),
             None, good_sources, False, "cannot read",
         ),
         (
             "the isolate key dropped altogether",
-            "          - tier: sse42\n"
+            "          - tier: sse2\n"
             "            default_probe: 8\n"
             '            probes: "16,8,4"\n'
             "            required_measurement: true\n"

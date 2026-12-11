@@ -1,7 +1,19 @@
-use crate::{Needles, needles::OrNonAscii};
+use crate::{
+  ClassSpec, Needles, Tier,
+  class::{FieldContent, Tchar},
+  needles::{NeedleSet, OrNonAscii},
+};
 
-#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-use crate::utils::neon_available;
+// Only the targets with a SIMD tier match on the kind.
+#[cfg(any(
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(target_arch = "wasm32", target_feature = "simd128")
+))]
+use crate::tier::Kind;
 
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 pub(crate) mod neon;
@@ -10,16 +22,7 @@ pub(crate) mod neon;
   any(target_arch = "x86", target_arch = "x86_64"),
   target_feature = "sse2"
 ))]
-use crate::utils::sse42_available;
-
-#[cfg(all(
-  any(target_arch = "x86", target_arch = "x86_64"),
-  target_feature = "sse2"
-))]
-pub(crate) mod sse42;
-
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-use crate::utils::{avx2_available, avx512bw_available};
+pub(crate) mod sse2;
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 pub(crate) mod avx2;
@@ -29,6 +32,8 @@ pub(crate) mod avx512;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) mod simd128;
+
+mod swar;
 
 // ── scalar predicates ────────────────────────────────────────────────────────
 
@@ -84,6 +89,20 @@ fn prefix_len_by(input: &[u8], is_match: impl Fn(u8) -> bool) -> usize {
     .iter()
     .position(|&byte| !is_match(byte))
     .unwrap_or(input.len())
+}
+
+/// The length of the leading run of `input` in `C`'s class: the scalar loop of
+/// [`skip_while_class`].
+#[inline(always)]
+pub(crate) fn prefix_len_class<C: ClassSpec>(input: &[u8]) -> usize {
+  prefix_len_by(input, |byte| C::CLASS.contains(byte))
+}
+
+/// The index of the first byte of `input` in `C`'s class: the scalar loop of
+/// [`skip_until_class`].
+#[inline(always)]
+pub(crate) fn find_class<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  input.iter().position(|&byte| C::CLASS.contains(byte))
 }
 
 #[inline(always)]
@@ -308,8 +327,25 @@ pub(crate) const fn class_probe(default: usize, chunk: usize) -> usize {
 
   // Clamp rather than reject, so one sweep value can be handed to every
   // backend at once: `64` means "a whole chunk" on AVX-512 and stays 16 on
-  // SSE4.2 instead of failing the build.
+  // SSE2 instead of failing the build.
   if probe > chunk { chunk } else { probe }
+}
+
+// ── the scalar tier's skip_until ─────────────────────────────────────────────
+
+/// `skip_until`'s answer at the scalar tier, and on a target without a SIMD
+/// tier: the word search where it fits the needle set and the input is long
+/// enough, else the set's own byte loop.
+#[inline(always)]
+fn scalar_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+  // The length first: a short input never reads the set's metadata (14bebe5).
+  if input.len() >= swar::MIN_LEN {
+    let set = NeedleSet::of(&needles);
+    if swar::fits(set) {
+      return swar::tail_find(input, set);
+    }
+  }
+  needles.tail_find(input)
 }
 
 // ── x86/x86_64 dispatch helpers ──────────────────────────────────────────────
@@ -319,40 +355,38 @@ pub(crate) const fn class_probe(default: usize, chunk: usize) -> usize {
   target_feature = "sse2"
 ))]
 #[inline(always)]
-fn dispatch_skip_until_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+fn dispatch_skip_until_x86<Nd: Needles>(tier: Tier, input: &[u8], needles: Nd) -> Option<usize> {
+  let kind = tier.select();
   #[cfg(target_arch = "x86_64")]
-  if avx512bw_available() {
-    if input.len() >= 64 {
+  {
+    if matches!(kind, Kind::Avx512) && input.len() >= 64 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
-      // SAFETY: `avx512bw_available()` returned true above, so the CPU has AVX-512BW,
-      // the feature the kernel is compiled with.
+      // SAFETY: the tier is AVX-512, which proves the Ice Lake set and with it
+      // AVX-512BW, the feature this kernel is compiled with (`Tier`'s invariant).
       return unsafe { avx512::skip_until(input, needles) };
     }
-    if avx2_available() && input.len() >= 32 {
+    if matches!(kind, Kind::Avx512 | Kind::Avx2) && input.len() >= 32 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
-      // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
-      // the kernel is compiled with.
+      // SAFETY: the tier is AVX2 or AVX-512, and both prove AVX2, the feature
+      // this kernel is compiled with (`Tier`'s invariant).
       return unsafe { avx2::skip_until(input, needles) };
     }
-  } else if avx2_available() && input.len() >= 32 {
-    #[cfg(memspan_tier_probe)]
-    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
-    // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
-    // the kernel is compiled with.
-    return unsafe { avx2::skip_until(input, needles) };
   }
-  if sse42_available() {
+  // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
+  // the tier, as 0.1.3's dispatcher did: inputs that would reach one run the
+  // scalar path instead.
+  if matches!(kind, Kind::Scalar) || cfg!(memspan_disable_sse2) {
     #[cfg(memspan_tier_probe)]
-    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
-    // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
-    // covers every feature the SSE kernels are compiled with.
-    return unsafe { sse42::skip_until(input, needles) };
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    return scalar_skip_until(input, needles);
   }
   #[cfg(memspan_tier_probe)]
-  crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-  needles.tail_find(input)
+  crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+  // SAFETY: on x86 every tier above scalar proves SSE2, the feature this kernel
+  // is compiled with (`Tier`'s invariant).
+  unsafe { sse2::skip_until(input, needles) }
 }
 
 #[cfg(all(
@@ -360,42 +394,41 @@ fn dispatch_skip_until_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usi
   target_feature = "sse2"
 ))]
 #[inline(always)]
-fn dispatch_skip_while_x86<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
+fn dispatch_skip_while_x86<Nd: Needles>(tier: Tier, input: &[u8], needles: Nd) -> usize {
+  let kind = tier.select();
   #[cfg(target_arch = "x86_64")]
-  if avx512bw_available() {
-    if input.len() >= 64 {
+  {
+    if matches!(kind, Kind::Avx512) && input.len() >= 64 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
-      // SAFETY: `avx512bw_available()` returned true above, so the CPU has AVX-512BW,
-      // the feature the kernel is compiled with.
+      // SAFETY: the tier is AVX-512, which proves the Ice Lake set and with it
+      // AVX-512BW, the feature this kernel is compiled with (`Tier`'s invariant).
       return unsafe { avx512::skip_while(input, needles) };
     }
-    if avx2_available() && input.len() >= 32 {
+    if matches!(kind, Kind::Avx512 | Kind::Avx2) && input.len() >= 32 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
-      // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
-      // the kernel is compiled with.
+      // SAFETY: the tier is AVX2 or AVX-512, and both prove AVX2, the feature
+      // this kernel is compiled with (`Tier`'s invariant).
       return unsafe { avx2::skip_while(input, needles) };
     }
-  } else if avx2_available() && input.len() >= 32 {
-    #[cfg(memspan_tier_probe)]
-    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
-    // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
-    // the kernel is compiled with.
-    return unsafe { avx2::skip_while(input, needles) };
   }
-  if sse42_available() {
+  // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
+  // the tier, as 0.1.3's dispatcher did: inputs that would reach one run the
+  // scalar path instead.
+  if matches!(kind, Kind::Scalar) || cfg!(memspan_disable_sse2) {
     #[cfg(memspan_tier_probe)]
-    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
-    // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
-    // covers every feature the SSE kernels are compiled with.
-    return unsafe { sse42::skip_while(input, needles) };
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    return needles.prefix_len(input);
   }
   #[cfg(memspan_tier_probe)]
-  crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-  needles.prefix_len(input)
+  crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+  // SAFETY: on x86 every tier above scalar proves SSE2, the feature this kernel
+  // is compiled with (`Tier`'s invariant).
+  unsafe { sse2::skip_while(input, needles) }
 }
 
+#[inline]
 fn count_matches_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   input
     .iter()
@@ -403,6 +436,7 @@ fn count_matches_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
     .count()
 }
 
+#[inline]
 fn find_last_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   let mut last = None;
   for (i, &b) in input.iter().enumerate() {
@@ -418,11 +452,19 @@ fn find_last_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
 // Every vector load in a kernel goes through a bounds-checked helper whose
 // `None` the kernel's loop condition already rules out. The `else` arm still
 // returns the scalar answer, so it would be correct if it were reached. These
-// keep it out of line and `#[cold]`: each arm costs one call instead of an
-// inlined scalar loop, so the kernels keep their size and their short-input
-// overhead. They are gated on the union of the SIMD backend modules' gates.
+// are `#[cold]`: LLVM does not inline a cold call site unless the callee is
+// tiny, so each arm stays one call and the kernels keep their size and their
+// short-input overhead. They are `#[inline]`, not `inline(never)`: that gives
+// every caller's codegen unit its own copy with internal linkage, where LLVM
+// infers that it cannot unwind, so the link-time no-panic proofs hold without
+// fat LTO. A shared `inline(never)` copy lives in another unit and keeps an
+// unwind edge. They are gated on the union of the SIMD backend modules'
+// gates.
 
-/// The `else` arm of an ASCII-class kernel: `prefix_len(input)`.
+/// The `else` arm of a class kernel: `prefix_len(input)`.
+///
+/// Generic over the scan, not a `fn` pointer, so the optimiser sees the scan it
+/// calls; with `#[inline]`, each caller's unit holds its own copy (see above).
 #[cfg(any(
   all(target_arch = "aarch64", target_feature = "neon"),
   all(
@@ -432,9 +474,28 @@ fn find_last_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[cold]
-#[inline(never)]
-pub(crate) fn cold_prefix_len_with(input: &[u8], prefix_len: fn(&[u8]) -> usize) -> usize {
+#[inline]
+pub(crate) fn cold_prefix_len_with<F: Fn(&[u8]) -> usize>(input: &[u8], prefix_len: F) -> usize {
   prefix_len(input)
+}
+
+/// The `else` arm of a `skip_until_class` kernel: `find(input)`. Generic for
+/// the same reason as [`cold_prefix_len_with`].
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+#[cold]
+#[inline]
+pub(crate) fn cold_find_with<F: Fn(&[u8]) -> Option<usize>>(
+  input: &[u8],
+  find: F,
+) -> Option<usize> {
+  find(input)
 }
 
 /// The `else` arm of a `skip_until` kernel.
@@ -447,7 +508,7 @@ pub(crate) fn cold_prefix_len_with(input: &[u8], prefix_len: fn(&[u8]) -> usize)
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[cold]
-#[inline(never)]
+#[inline]
 pub(crate) fn cold_tail_find<Nd: Needles>(input: &[u8], needles: &Nd) -> Option<usize> {
   needles.tail_find(input)
 }
@@ -462,7 +523,7 @@ pub(crate) fn cold_tail_find<Nd: Needles>(input: &[u8], needles: &Nd) -> Option<
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[cold]
-#[inline(never)]
+#[inline]
 pub(crate) fn cold_prefix_len<Nd: Needles>(input: &[u8], needles: &Nd) -> usize {
   needles.prefix_len(input)
 }
@@ -477,7 +538,7 @@ pub(crate) fn cold_prefix_len<Nd: Needles>(input: &[u8], needles: &Nd) -> usize 
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[cold]
-#[inline(never)]
+#[inline]
 pub(crate) fn cold_count_matches<Nd: Needles>(input: &[u8], needles: &Nd) -> usize {
   count_matches_scalar(input, needles)
 }
@@ -492,7 +553,7 @@ pub(crate) fn cold_count_matches<Nd: Needles>(input: &[u8], needles: &Nd) -> usi
   all(target_arch = "wasm32", target_feature = "simd128"),
 ))]
 #[cold]
-#[inline(never)]
+#[inline]
 pub(crate) fn cold_find_last<Nd: Needles>(input: &[u8], needles: &Nd) -> Option<usize> {
   find_last_scalar(input, needles)
 }
@@ -502,34 +563,38 @@ pub(crate) fn cold_find_last<Nd: Needles>(input: &[u8], needles: &Nd) -> Option<
   target_feature = "sse2"
 ))]
 #[inline(always)]
-fn dispatch_count_matches_x86<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
+fn dispatch_count_matches_x86<Nd: Needles>(tier: Tier, input: &[u8], needles: Nd) -> usize {
+  let kind = tier.select();
   #[cfg(target_arch = "x86_64")]
   {
-    if avx512bw_available() {
+    if matches!(kind, Kind::Avx512) {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
-      // SAFETY: `avx512bw_available()` returned true above, so the CPU has AVX-512BW,
-      // the feature the kernel is compiled with.
+      // SAFETY: the tier is AVX-512, which proves the Ice Lake set and with it
+      // AVX-512BW, the feature this kernel is compiled with (`Tier`'s invariant).
       return unsafe { avx512::count_matches(input, needles) };
     }
-    if avx2_available() {
+    if matches!(kind, Kind::Avx2) {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
-      // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
-      // the kernel is compiled with.
+      // SAFETY: the tier is AVX2, which proves AVX2, the feature this kernel is
+      // compiled with (`Tier`'s invariant).
       return unsafe { avx2::count_matches(input, needles) };
     }
   }
-  if sse42_available() {
+  // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
+  // the tier, as 0.1.3's dispatcher did: inputs that would reach one run the
+  // scalar path instead.
+  if matches!(kind, Kind::Scalar) || cfg!(memspan_disable_sse2) {
     #[cfg(memspan_tier_probe)]
-    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
-    // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
-    // covers every feature the SSE kernels are compiled with.
-    return unsafe { sse42::count_matches(input, needles) };
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    return count_matches_scalar(input, needles);
   }
   #[cfg(memspan_tier_probe)]
-  crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-  count_matches_scalar(input, needles)
+  crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+  // SAFETY: on x86 every tier above scalar proves SSE2, the feature this kernel
+  // is compiled with (`Tier`'s invariant).
+  unsafe { sse2::count_matches(input, needles) }
 }
 
 #[cfg(all(
@@ -537,34 +602,38 @@ fn dispatch_count_matches_x86<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   target_feature = "sse2"
 ))]
 #[inline(always)]
-fn dispatch_find_last_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+fn dispatch_find_last_x86<Nd: Needles>(tier: Tier, input: &[u8], needles: Nd) -> Option<usize> {
+  let kind = tier.select();
   #[cfg(target_arch = "x86_64")]
   {
-    if avx512bw_available() {
+    if matches!(kind, Kind::Avx512) {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
-      // SAFETY: `avx512bw_available()` returned true above, so the CPU has AVX-512BW,
-      // the feature the kernel is compiled with.
+      // SAFETY: the tier is AVX-512, which proves the Ice Lake set and with it
+      // AVX-512BW, the feature this kernel is compiled with (`Tier`'s invariant).
       return unsafe { avx512::find_last(input, needles) };
     }
-    if avx2_available() {
+    if matches!(kind, Kind::Avx2) {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
-      // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
-      // the kernel is compiled with.
+      // SAFETY: the tier is AVX2, which proves AVX2, the feature this kernel is
+      // compiled with (`Tier`'s invariant).
       return unsafe { avx2::find_last(input, needles) };
     }
   }
-  if sse42_available() {
+  // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
+  // the tier, as 0.1.3's dispatcher did: inputs that would reach one run the
+  // scalar path instead.
+  if matches!(kind, Kind::Scalar) || cfg!(memspan_disable_sse2) {
     #[cfg(memspan_tier_probe)]
-    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
-    // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
-    // covers every feature the SSE kernels are compiled with.
-    return unsafe { sse42::find_last(input, needles) };
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    return find_last_scalar(input, needles);
   }
   #[cfg(memspan_tier_probe)]
-  crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-  find_last_scalar(input, needles)
+  crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+  // SAFETY: on x86 every tier above scalar proves SSE2, the feature this kernel
+  // is compiled with (`Tier`'s invariant).
+  unsafe { sse2::find_last(input, needles) }
 }
 
 /// Selects the right SIMD tier for a specialized ASCII-class function on x86/x86_64.
@@ -573,53 +642,76 @@ fn dispatch_find_last_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
   target_feature = "sse2"
 ))]
 macro_rules! x86_class_dispatch {
-  ($input:expr, $scalar:ident, $sse42_fn:path, $avx2_fn:path, $avx512_fn:path) => {{
+  ($tier:expr, $input:expr, $scalar:expr, $sse2_fn:expr, $avx2_fn:expr, $avx512_fn:expr) => {{
+    let kind = $tier.select();
     #[cfg(target_arch = "x86_64")]
-    if avx512bw_available() {
-      if $input.len() >= 64 {
+    {
+      if matches!(kind, Kind::Avx512) && $input.len() >= 64 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
-        // SAFETY: `avx512bw_available()` returned true above, so the CPU has AVX-512BW,
-        // the feature the kernel is compiled with.
+        // SAFETY: the tier is AVX-512, which proves the Ice Lake set and with it
+        // AVX-512BW, the feature this kernel is compiled with (`Tier`'s invariant).
         return unsafe { $avx512_fn($input) };
       }
-      if avx2_available() && $input.len() >= 32 {
+      if matches!(kind, Kind::Avx512 | Kind::Avx2) && $input.len() >= 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
-        // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
-        // the kernel is compiled with.
+        // SAFETY: the tier is AVX2 or AVX-512, and both prove AVX2, the feature
+        // this kernel is compiled with (`Tier`'s invariant).
         return unsafe { $avx2_fn($input) };
       }
-    } else if avx2_available() && $input.len() >= 32 {
-      #[cfg(memspan_tier_probe)]
-      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
-      // SAFETY: `avx2_available()` returned true above, so the CPU has AVX2, the feature
-      // the kernel is compiled with.
-      return unsafe { $avx2_fn($input) };
     }
-    if sse42_available() {
+    // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
+    // the tier, as 0.1.3's dispatcher did: inputs that would reach one run the
+    // scalar path instead.
+    if matches!(kind, Kind::Scalar) || cfg!(memspan_disable_sse2) {
       #[cfg(memspan_tier_probe)]
-      crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
-      // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
-      // covers every feature the SSE kernels are compiled with.
-      return unsafe { $sse42_fn($input) };
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return $scalar($input);
     }
     #[cfg(memspan_tier_probe)]
-    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-    $scalar($input)
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+    // SAFETY: on x86 every tier above scalar proves SSE2, the feature this kernel
+    // is compiled with (`Tier`'s invariant).
+    unsafe { $sse2_fn($input) }
   }};
 }
 
 /// Returns the index of the first byte in `input` that matches any of `needles`.
 ///
-/// Dispatches to AVX-512BW / AVX2 / SSE4.2 (x86_64), NEON (aarch64), or
+/// Dispatches to AVX-512BW / AVX2 / SSE2 (x86_64), NEON (aarch64), or
 /// WASM SIMD128 (wasm32) depending on what the CPU supports at runtime.
 /// Falls back to a scalar loop on unsupported targets or when SIMD is
 /// disabled via `memspan_force_scalar`.
+///
+/// Runs at [`Tier::current`]; [`skip_until_with`] takes the tier.
 #[inline(always)]
 pub fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
+{
+  skip_until_from(Tier::current, input, needles)
+}
+
+/// [`skip_until`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_until_with<Nd>(tier: Tier, input: &[u8], needles: Nd) -> Option<usize>
+where
+  Nd: Needles,
+{
+  skip_until_from(move || tier, input, needles)
+}
+
+/// [`skip_until_with`]'s body. It asks for the tier only where a kernel needs it,
+/// after the early exits, so the original `skip_until` never consults
+/// [`Tier::current`] for an input those exits answer.
+#[inline(always)]
+fn skip_until_from<Nd, T>(tier: T, input: &[u8], needles: Nd) -> Option<usize>
+where
+  Nd: Needles,
+  T: FnOnce() -> Tier,
 {
   // The canary: under `--cfg memspan_canary_overread`, which no shipped build
   // sets, every call reads the byte one past the end of `input` before any
@@ -640,14 +732,14 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.tail_find(input);
       }
-      if neon_available() {
+      if matches!(tier().select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_until(input, needles);
       }
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-      needles.tail_find(input)
+      scalar_skip_until(input, needles)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       if needles.needle_count() == 0 { return None; }
@@ -656,9 +748,11 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.tail_find(input);
       }
-      dispatch_skip_until_x86(input, needles)
+      dispatch_skip_until_x86(tier(), input, needles)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if needles.needle_count() == 0 { return None; }
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
@@ -666,20 +760,21 @@ where
         return needles.tail_find(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier().select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_until(input, needles);
       }
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-      needles.tail_find(input)
+      scalar_skip_until(input, needles)
     }
     _ => {
+      let _ = tier;
       if needles.needle_count() == 0 { return None; }
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-      needles.tail_find(input)
+      scalar_skip_until(input, needles)
     }
   }
 }
@@ -690,9 +785,11 @@ where
 /// This is [`skip_until`] with every non-ASCII byte added to the needle set,
 /// and it dispatches the same way: the same tiers, thresholds and loops. Each
 /// SIMD chunk costs one vector compare and one OR more than in [`skip_until`],
-/// or one mask extract (`vpmovb2m`) and one OR on AVX-512BW. The scalar path
-/// (inputs under 16 bytes, or no SIMD tier available) runs the needle search,
-/// then an ASCII check of the bytes before the needle it found.
+/// or one mask extract (`vpmovb2m`) and one OR on AVX-512BW. At the scalar
+/// tier, and on a target with no SIMD tier, an input of 16 bytes or more with
+/// at most three needles takes the word search, which tests the needles and
+/// the high bit in one pass. Anything else runs the needle search, then an
+/// ASCII check of the bytes before the needle it found.
 ///
 /// An empty `needles` finds the first non-ASCII byte. A non-ASCII needle is
 /// redundant, because every non-ASCII byte already stops the scan.
@@ -735,19 +832,57 @@ where
 /// assert_eq!(string_body_len(b"caf\xFF\" tail"), None);
 /// assert_eq!(string_body_len(b"unterminated"), None);
 /// ```
+///
+/// Runs at [`Tier::current`]; [`skip_until_or_non_ascii_with`] takes the tier.
 #[inline(always)]
 pub fn skip_until_or_non_ascii<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  skip_until(input, OrNonAscii(needles))
+  skip_until_from(Tier::current, input, OrNonAscii(needles))
+}
+
+/// [`skip_until_or_non_ascii`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_until_or_non_ascii_with<Nd>(tier: Tier, input: &[u8], needles: Nd) -> Option<usize>
+where
+  Nd: Needles,
+{
+  skip_until_with(tier, input, OrNonAscii(needles))
 }
 
 /// Returns the number of leading bytes in `input` that match any of `needles`.
+///
+/// Runs at [`Tier::current`]; [`skip_while_with`] takes the tier.
 #[inline(always)]
 pub fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
+{
+  skip_while_from(Tier::current, input, needles)
+}
+
+/// [`skip_while`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_while_with<Nd>(tier: Tier, input: &[u8], needles: Nd) -> usize
+where
+  Nd: Needles,
+{
+  skip_while_from(move || tier, input, needles)
+}
+
+/// [`skip_while_with`]'s body. It asks for the tier only where a kernel needs it,
+/// after the early exits, so the original `skip_while` never consults
+/// [`Tier::current`] for an input those exits answer.
+#[inline(always)]
+fn skip_while_from<Nd, T>(tier: T, input: &[u8], needles: Nd) -> usize
+where
+  Nd: Needles,
+  T: FnOnce() -> Tier,
 {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
@@ -757,7 +892,7 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.prefix_len(input);
       }
-      if neon_available() {
+      if matches!(tier().select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_while(input, needles);
@@ -773,9 +908,11 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.prefix_len(input);
       }
-      dispatch_skip_while_x86(input, needles)
+      dispatch_skip_while_x86(tier(), input, needles)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       let count = needles.needle_count();
       if count <= 1 || input.len() < 16 {
         #[cfg(memspan_tier_probe)]
@@ -783,7 +920,7 @@ where
         return needles.prefix_len(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier().select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_while(input, needles);
@@ -793,6 +930,7 @@ where
       needles.prefix_len(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       needles.prefix_len(input)
@@ -801,8 +939,18 @@ where
 }
 
 /// Returns the length of the leading ASCII binary-digit prefix (`0` or `1`).
+///
+/// Runs at [`Tier::current`]; [`skip_binary_with`] takes the tier.
 #[inline(always)]
 pub fn skip_binary(input: &[u8]) -> usize {
+  skip_binary_with(Tier::current(), input)
+}
+
+/// [`skip_binary`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_binary_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -810,7 +958,7 @@ pub fn skip_binary(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_binary(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_binary(input);
@@ -820,16 +968,18 @@ pub fn skip_binary(input: &[u8]) -> usize {
       prefix_len_binary(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_binary, sse42::skip_binary, avx2::skip_binary, avx512::skip_binary)
+      x86_class_dispatch!(tier, input, prefix_len_binary, sse2::skip_binary, avx2::skip_binary, avx512::skip_binary)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_binary(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_binary(input);
@@ -839,6 +989,7 @@ pub fn skip_binary(input: &[u8]) -> usize {
       prefix_len_binary(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_binary(input)
@@ -847,8 +998,18 @@ pub fn skip_binary(input: &[u8]) -> usize {
 }
 
 /// Returns the length of the leading ASCII decimal-digit prefix (`0..=9`).
+///
+/// Runs at [`Tier::current`]; [`skip_digits_with`] takes the tier.
 #[inline(always)]
 pub fn skip_digits(input: &[u8]) -> usize {
+  skip_digits_with(Tier::current(), input)
+}
+
+/// [`skip_digits`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_digits_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -856,7 +1017,7 @@ pub fn skip_digits(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_digits(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_digits(input);
@@ -866,16 +1027,18 @@ pub fn skip_digits(input: &[u8]) -> usize {
       prefix_len_digits(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_digits, sse42::skip_digits, avx2::skip_digits, avx512::skip_digits)
+      x86_class_dispatch!(tier, input, prefix_len_digits, sse2::skip_digits, avx2::skip_digits, avx512::skip_digits)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_digits(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_digits(input);
@@ -885,6 +1048,7 @@ pub fn skip_digits(input: &[u8]) -> usize {
       prefix_len_digits(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_digits(input)
@@ -893,8 +1057,18 @@ pub fn skip_digits(input: &[u8]) -> usize {
 }
 
 /// Returns the length of the leading ASCII hexadecimal-digit prefix.
+///
+/// Runs at [`Tier::current`]; [`skip_hex_digits_with`] takes the tier.
 #[inline(always)]
 pub fn skip_hex_digits(input: &[u8]) -> usize {
+  skip_hex_digits_with(Tier::current(), input)
+}
+
+/// [`skip_hex_digits`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_hex_digits_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -902,7 +1076,7 @@ pub fn skip_hex_digits(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_hex_digits(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_hex_digits(input);
@@ -912,16 +1086,18 @@ pub fn skip_hex_digits(input: &[u8]) -> usize {
       prefix_len_hex_digits(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_hex_digits, sse42::skip_hex_digits, avx2::skip_hex_digits, avx512::skip_hex_digits)
+      x86_class_dispatch!(tier, input, prefix_len_hex_digits, sse2::skip_hex_digits, avx2::skip_hex_digits, avx512::skip_hex_digits)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_hex_digits(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_hex_digits(input);
@@ -931,6 +1107,7 @@ pub fn skip_hex_digits(input: &[u8]) -> usize {
       prefix_len_hex_digits(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_hex_digits(input)
@@ -939,8 +1116,18 @@ pub fn skip_hex_digits(input: &[u8]) -> usize {
 }
 
 /// Returns the length of the leading ASCII octal-digit prefix (`0..=7`).
+///
+/// Runs at [`Tier::current`]; [`skip_octal_digits_with`] takes the tier.
 #[inline(always)]
 pub fn skip_octal_digits(input: &[u8]) -> usize {
+  skip_octal_digits_with(Tier::current(), input)
+}
+
+/// [`skip_octal_digits`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_octal_digits_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -948,7 +1135,7 @@ pub fn skip_octal_digits(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_octal_digits(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_octal_digits(input);
@@ -958,16 +1145,18 @@ pub fn skip_octal_digits(input: &[u8]) -> usize {
       prefix_len_octal_digits(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_octal_digits, sse42::skip_octal_digits, avx2::skip_octal_digits, avx512::skip_octal_digits)
+      x86_class_dispatch!(tier, input, prefix_len_octal_digits, sse2::skip_octal_digits, avx2::skip_octal_digits, avx512::skip_octal_digits)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_octal_digits(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_octal_digits(input);
@@ -977,6 +1166,7 @@ pub fn skip_octal_digits(input: &[u8]) -> usize {
       prefix_len_octal_digits(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_octal_digits(input)
@@ -985,8 +1175,18 @@ pub fn skip_octal_digits(input: &[u8]) -> usize {
 }
 
 /// Returns the length of the leading ASCII whitespace prefix.
+///
+/// Runs at [`Tier::current`]; [`skip_whitespace_with`] takes the tier.
 #[inline(always)]
 pub fn skip_whitespace(input: &[u8]) -> usize {
+  skip_whitespace_with(Tier::current(), input)
+}
+
+/// [`skip_whitespace`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_whitespace_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -994,7 +1194,7 @@ pub fn skip_whitespace(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_whitespace(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_whitespace(input);
@@ -1004,16 +1204,18 @@ pub fn skip_whitespace(input: &[u8]) -> usize {
       prefix_len_whitespace(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_whitespace, sse42::skip_whitespace, avx2::skip_whitespace, avx512::skip_whitespace)
+      x86_class_dispatch!(tier, input, prefix_len_whitespace, sse2::skip_whitespace, avx2::skip_whitespace, avx512::skip_whitespace)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_whitespace(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_whitespace(input);
@@ -1023,6 +1225,7 @@ pub fn skip_whitespace(input: &[u8]) -> usize {
       prefix_len_whitespace(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_whitespace(input)
@@ -1031,8 +1234,18 @@ pub fn skip_whitespace(input: &[u8]) -> usize {
 }
 
 /// Returns the length of the leading ASCII alphabetic prefix.
+///
+/// Runs at [`Tier::current`]; [`skip_alpha_with`] takes the tier.
 #[inline(always)]
 pub fn skip_alpha(input: &[u8]) -> usize {
+  skip_alpha_with(Tier::current(), input)
+}
+
+/// [`skip_alpha`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_alpha_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1040,7 +1253,7 @@ pub fn skip_alpha(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_alpha(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_alpha(input);
@@ -1050,16 +1263,18 @@ pub fn skip_alpha(input: &[u8]) -> usize {
       prefix_len_alpha(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_alpha, sse42::skip_alpha, avx2::skip_alpha, avx512::skip_alpha)
+      x86_class_dispatch!(tier, input, prefix_len_alpha, sse2::skip_alpha, avx2::skip_alpha, avx512::skip_alpha)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_alpha(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_alpha(input);
@@ -1069,6 +1284,7 @@ pub fn skip_alpha(input: &[u8]) -> usize {
       prefix_len_alpha(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_alpha(input)
@@ -1077,8 +1293,18 @@ pub fn skip_alpha(input: &[u8]) -> usize {
 }
 
 /// Returns the length of the leading ASCII alphanumeric prefix.
+///
+/// Runs at [`Tier::current`]; [`skip_alphanumeric_with`] takes the tier.
 #[inline(always)]
 pub fn skip_alphanumeric(input: &[u8]) -> usize {
+  skip_alphanumeric_with(Tier::current(), input)
+}
+
+/// [`skip_alphanumeric`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_alphanumeric_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1086,7 +1312,7 @@ pub fn skip_alphanumeric(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_alphanumeric(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_alphanumeric(input);
@@ -1096,16 +1322,18 @@ pub fn skip_alphanumeric(input: &[u8]) -> usize {
       prefix_len_alphanumeric(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_alphanumeric, sse42::skip_alphanumeric, avx2::skip_alphanumeric, avx512::skip_alphanumeric)
+      x86_class_dispatch!(tier, input, prefix_len_alphanumeric, sse2::skip_alphanumeric, avx2::skip_alphanumeric, avx512::skip_alphanumeric)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_alphanumeric(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_alphanumeric(input);
@@ -1115,6 +1343,7 @@ pub fn skip_alphanumeric(input: &[u8]) -> usize {
       prefix_len_alphanumeric(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_alphanumeric(input)
@@ -1123,8 +1352,18 @@ pub fn skip_alphanumeric(input: &[u8]) -> usize {
 }
 
 /// Returns the length of the leading C-style identifier-start prefix.
+///
+/// Runs at [`Tier::current`]; [`skip_ident_start_with`] takes the tier.
 #[inline(always)]
 pub fn skip_ident_start(input: &[u8]) -> usize {
+  skip_ident_start_with(Tier::current(), input)
+}
+
+/// [`skip_ident_start`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_ident_start_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1132,7 +1371,7 @@ pub fn skip_ident_start(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ident_start(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_ident_start(input);
@@ -1142,16 +1381,18 @@ pub fn skip_ident_start(input: &[u8]) -> usize {
       prefix_len_ident_start(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_ident_start, sse42::skip_ident_start, avx2::skip_ident_start, avx512::skip_ident_start)
+      x86_class_dispatch!(tier, input, prefix_len_ident_start, sse2::skip_ident_start, avx2::skip_ident_start, avx512::skip_ident_start)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ident_start(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_ident_start(input);
@@ -1161,6 +1402,7 @@ pub fn skip_ident_start(input: &[u8]) -> usize {
       prefix_len_ident_start(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ident_start(input)
@@ -1169,8 +1411,18 @@ pub fn skip_ident_start(input: &[u8]) -> usize {
 }
 
 /// Returns the length of the leading C-style identifier-continuation prefix.
+///
+/// Runs at [`Tier::current`]; [`skip_ident_with`] takes the tier.
 #[inline(always)]
 pub fn skip_ident(input: &[u8]) -> usize {
+  skip_ident_with(Tier::current(), input)
+}
+
+/// [`skip_ident`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_ident_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1178,7 +1430,7 @@ pub fn skip_ident(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ident(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_ident(input);
@@ -1188,16 +1440,18 @@ pub fn skip_ident(input: &[u8]) -> usize {
       prefix_len_ident(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_ident, sse42::skip_ident, avx2::skip_ident, avx512::skip_ident)
+      x86_class_dispatch!(tier, input, prefix_len_ident, sse2::skip_ident, avx2::skip_ident, avx512::skip_ident)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ident(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_ident(input);
@@ -1207,6 +1461,7 @@ pub fn skip_ident(input: &[u8]) -> usize {
       prefix_len_ident(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ident(input)
@@ -1215,8 +1470,18 @@ pub fn skip_ident(input: &[u8]) -> usize {
 }
 
 /// Returns the length of the leading ASCII lowercase prefix (`a..=z`).
+///
+/// Runs at [`Tier::current`]; [`skip_lower_with`] takes the tier.
 #[inline(always)]
 pub fn skip_lower(input: &[u8]) -> usize {
+  skip_lower_with(Tier::current(), input)
+}
+
+/// [`skip_lower`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_lower_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1224,7 +1489,7 @@ pub fn skip_lower(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_lower(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_lower(input);
@@ -1234,16 +1499,18 @@ pub fn skip_lower(input: &[u8]) -> usize {
       prefix_len_lower(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_lower, sse42::skip_lower, avx2::skip_lower, avx512::skip_lower)
+      x86_class_dispatch!(tier, input, prefix_len_lower, sse2::skip_lower, avx2::skip_lower, avx512::skip_lower)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_lower(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_lower(input);
@@ -1253,6 +1520,7 @@ pub fn skip_lower(input: &[u8]) -> usize {
       prefix_len_lower(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_lower(input)
@@ -1261,8 +1529,18 @@ pub fn skip_lower(input: &[u8]) -> usize {
 }
 
 /// Returns the length of the leading ASCII uppercase prefix (`A..=Z`).
+///
+/// Runs at [`Tier::current`]; [`skip_upper_with`] takes the tier.
 #[inline(always)]
 pub fn skip_upper(input: &[u8]) -> usize {
+  skip_upper_with(Tier::current(), input)
+}
+
+/// [`skip_upper`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_upper_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1270,7 +1548,7 @@ pub fn skip_upper(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_upper(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_upper(input);
@@ -1280,16 +1558,18 @@ pub fn skip_upper(input: &[u8]) -> usize {
       prefix_len_upper(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_upper, sse42::skip_upper, avx2::skip_upper, avx512::skip_upper)
+      x86_class_dispatch!(tier, input, prefix_len_upper, sse2::skip_upper, avx2::skip_upper, avx512::skip_upper)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_upper(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_upper(input);
@@ -1299,6 +1579,7 @@ pub fn skip_upper(input: &[u8]) -> usize {
       prefix_len_upper(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_upper(input)
@@ -1307,8 +1588,18 @@ pub fn skip_upper(input: &[u8]) -> usize {
 }
 
 /// Returns the length of the leading ASCII byte prefix (bytes `0x00..=0x7F`).
+///
+/// Runs at [`Tier::current`]; [`skip_ascii_with`] takes the tier.
 #[inline(always)]
 pub fn skip_ascii(input: &[u8]) -> usize {
+  skip_ascii_with(Tier::current(), input)
+}
+
+/// [`skip_ascii`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_ascii_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1316,7 +1607,7 @@ pub fn skip_ascii(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ascii(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_ascii(input);
@@ -1326,16 +1617,18 @@ pub fn skip_ascii(input: &[u8]) -> usize {
       prefix_len_ascii(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_ascii, sse42::skip_ascii, avx2::skip_ascii, avx512::skip_ascii)
+      x86_class_dispatch!(tier, input, prefix_len_ascii, sse2::skip_ascii, avx2::skip_ascii, avx512::skip_ascii)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ascii(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_ascii(input);
@@ -1345,6 +1638,7 @@ pub fn skip_ascii(input: &[u8]) -> usize {
       prefix_len_ascii(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ascii(input)
@@ -1353,8 +1647,18 @@ pub fn skip_ascii(input: &[u8]) -> usize {
 }
 
 /// Returns the length of the leading non-ASCII byte prefix (bytes `0x80..=0xFF`).
+///
+/// Runs at [`Tier::current`]; [`skip_non_ascii_with`] takes the tier.
 #[inline(always)]
 pub fn skip_non_ascii(input: &[u8]) -> usize {
+  skip_non_ascii_with(Tier::current(), input)
+}
+
+/// [`skip_non_ascii`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_non_ascii_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1362,7 +1666,7 @@ pub fn skip_non_ascii(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_non_ascii(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_non_ascii(input);
@@ -1372,16 +1676,18 @@ pub fn skip_non_ascii(input: &[u8]) -> usize {
       prefix_len_non_ascii(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_non_ascii, sse42::skip_non_ascii, avx2::skip_non_ascii, avx512::skip_non_ascii)
+      x86_class_dispatch!(tier, input, prefix_len_non_ascii, sse2::skip_non_ascii, avx2::skip_non_ascii, avx512::skip_non_ascii)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_non_ascii(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_non_ascii(input);
@@ -1391,6 +1697,7 @@ pub fn skip_non_ascii(input: &[u8]) -> usize {
       prefix_len_non_ascii(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_non_ascii(input)
@@ -1400,8 +1707,18 @@ pub fn skip_non_ascii(input: &[u8]) -> usize {
 
 /// Returns the length of the leading ASCII graphic character prefix (`0x21..=0x7E`,
 /// i.e. printable non-space characters).
+///
+/// Runs at [`Tier::current`]; [`skip_ascii_graphic_with`] takes the tier.
 #[inline(always)]
 pub fn skip_ascii_graphic(input: &[u8]) -> usize {
+  skip_ascii_graphic_with(Tier::current(), input)
+}
+
+/// [`skip_ascii_graphic`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_ascii_graphic_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1409,7 +1726,7 @@ pub fn skip_ascii_graphic(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ascii_graphic(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_ascii_graphic(input);
@@ -1419,16 +1736,18 @@ pub fn skip_ascii_graphic(input: &[u8]) -> usize {
       prefix_len_ascii_graphic(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_ascii_graphic, sse42::skip_ascii_graphic, avx2::skip_ascii_graphic, avx512::skip_ascii_graphic)
+      x86_class_dispatch!(tier, input, prefix_len_ascii_graphic, sse2::skip_ascii_graphic, avx2::skip_ascii_graphic, avx512::skip_ascii_graphic)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ascii_graphic(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_ascii_graphic(input);
@@ -1438,6 +1757,7 @@ pub fn skip_ascii_graphic(input: &[u8]) -> usize {
       prefix_len_ascii_graphic(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ascii_graphic(input)
@@ -1447,8 +1767,18 @@ pub fn skip_ascii_graphic(input: &[u8]) -> usize {
 
 /// Returns the length of the leading ASCII control character prefix
 /// (`0x00..=0x1F` and `0x7F`).
+///
+/// Runs at [`Tier::current`]; [`skip_ascii_control_with`] takes the tier.
 #[inline(always)]
 pub fn skip_ascii_control(input: &[u8]) -> usize {
+  skip_ascii_control_with(Tier::current(), input)
+}
+
+/// [`skip_ascii_control`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_ascii_control_with(tier: Tier, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1456,7 +1786,7 @@ pub fn skip_ascii_control(input: &[u8]) -> usize {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ascii_control(input);
       }
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_ascii_control(input);
@@ -1466,16 +1796,18 @@ pub fn skip_ascii_control(input: &[u8]) -> usize {
       prefix_len_ascii_control(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_ascii_control, sse42::skip_ascii_control, avx2::skip_ascii_control, avx512::skip_ascii_control)
+      x86_class_dispatch!(tier, input, prefix_len_ascii_control, sse2::skip_ascii_control, avx2::skip_ascii_control, avx512::skip_ascii_control)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ascii_control(input);
       }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_ascii_control(input);
@@ -1485,11 +1817,170 @@ pub fn skip_ascii_control(input: &[u8]) -> usize {
       prefix_len_ascii_control(input)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       prefix_len_ascii_control(input)
     }
   }
+}
+
+/// Returns the length of the leading run of `input` whose bytes are all in
+/// `C`'s class: the index of the first byte not in it, or `input.len()`.
+///
+/// The class is a type ([`ClassSpec`]), so each kernel is compiled for it and
+/// its compares fold to constants.
+///
+/// Runs at [`Tier::current`]; [`skip_while_class_with`] takes the tier.
+#[inline(always)]
+pub fn skip_while_class<C: ClassSpec>(input: &[u8]) -> usize {
+  skip_while_class_with::<C>(Tier::current(), input)
+}
+
+/// [`skip_while_class`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_while_class_with<C: ClassSpec>(tier: Tier, input: &[u8]) -> usize {
+  cfg_select! {
+    all(target_arch = "aarch64", target_feature = "neon") => {
+      if input.len() < 32 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_class::<C>(input);
+      }
+      if matches!(tier.select(), Kind::Neon) {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_while_class::<C>(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_class::<C>(input)
+    }
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
+      x86_class_dispatch!(tier, input, prefix_len_class::<C>, sse2::skip_while_class::<C>, avx2::skip_while_class::<C>, avx512::skip_while_class::<C>)
+    }
+    target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_class::<C>(input);
+      }
+      #[cfg(target_feature = "simd128")]
+      if matches!(tier.select(), Kind::Simd128) {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_while_class::<C>(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_class::<C>(input)
+    }
+    _ => {
+      let _ = tier;
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      prefix_len_class::<C>(input)
+    }
+  }
+}
+
+/// Returns the index of the first byte of `input` in `C`'s class, or `None`
+/// when no byte is in it.
+///
+/// The class is a type ([`ClassSpec`]), so each kernel is compiled for it and
+/// its compares fold to constants.
+///
+/// Runs at [`Tier::current`]; [`skip_until_class_with`] takes the tier.
+#[inline(always)]
+pub fn skip_until_class<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  skip_until_class_with::<C>(Tier::current(), input)
+}
+
+/// [`skip_until_class`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_until_class_with<C: ClassSpec>(tier: Tier, input: &[u8]) -> Option<usize> {
+  cfg_select! {
+    all(target_arch = "aarch64", target_feature = "neon") => {
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return find_class::<C>(input);
+      }
+      if matches!(tier.select(), Kind::Neon) {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_until_class::<C>(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      find_class::<C>(input)
+    }
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
+      x86_class_dispatch!(tier, input, find_class::<C>, sse2::skip_until_class::<C>, avx2::skip_until_class::<C>, avx512::skip_until_class::<C>)
+    }
+    target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return find_class::<C>(input);
+      }
+      #[cfg(target_feature = "simd128")]
+      if matches!(tier.select(), Kind::Simd128) {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_until_class::<C>(input);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      find_class::<C>(input)
+    }
+    _ => {
+      let _ = tier;
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      find_class::<C>(input)
+    }
+  }
+}
+
+/// Returns the length of the leading run of RFC 9110 section 5.6.2 `tchar`
+/// bytes: the bytes of a token (`!#$%&'*+-.^_` and backtick, `|`, `~`, DIGIT
+/// and ALPHA).
+///
+/// Runs at [`Tier::current`]; [`skip_tchar_with`] takes the tier.
+#[inline(always)]
+pub fn skip_tchar(input: &[u8]) -> usize {
+  skip_while_class::<Tchar>(input)
+}
+
+/// [`skip_tchar`] at an explicit [`Tier`].
+#[inline(always)]
+pub fn skip_tchar_with(tier: Tier, input: &[u8]) -> usize {
+  skip_while_class_with::<Tchar>(tier, input)
+}
+
+/// Returns the length of the leading run of RFC 9110 section 5.5 field-content
+/// bytes: HTAB, SP, VCHAR and obs-text. The run ends at the first other
+/// control byte, CR and LF included.
+///
+/// Runs at [`Tier::current`]; [`skip_field_content_with`] takes the tier.
+#[inline(always)]
+pub fn skip_field_content(input: &[u8]) -> usize {
+  skip_while_class::<FieldContent>(input)
+}
+
+/// [`skip_field_content`] at an explicit [`Tier`].
+#[inline(always)]
+pub fn skip_field_content_with(tier: Tier, input: &[u8]) -> usize {
+  skip_while_class_with::<FieldContent>(tier, input)
 }
 
 /// Returns the number of bytes in `input` that match any of `needles`.
@@ -1498,14 +1989,27 @@ pub fn skip_ascii_control(input: &[u8]) -> usize {
 /// matching bytes are counted via SIMD popcount (`count_ones` on the bitmask).
 /// Useful for counting newlines to build line-number tables, counting delimiter
 /// occurrences, etc.
+///
+/// Runs at [`Tier::current`]; [`count_matches_with`] takes the tier.
 #[inline(always)]
 pub fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
+  count_matches_with(Tier::current(), input, needles)
+}
+
+/// [`count_matches`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn count_matches_with<Nd>(tier: Tier, input: &[u8], needles: Nd) -> usize
+where
+  Nd: Needles,
+{
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
-      if neon_available() {
+      if matches!(tier.select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::count_matches(input, needles);
@@ -1515,11 +2019,13 @@ where
       count_matches_scalar(input, needles)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      dispatch_count_matches_x86(input, needles)
+      dispatch_count_matches_x86(tier, input, needles)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier.select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::count_matches(input, needles);
@@ -1529,6 +2035,7 @@ where
       count_matches_scalar(input, needles)
     }
     _ => {
+      let _ = tier;
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       count_matches_scalar(input, needles)
@@ -1542,15 +2049,40 @@ where
 /// Scans the entire input front-to-back, accumulating the rightmost match
 /// position using SIMD bitmask `leading_zeros` to find the last set bit in
 /// each chunk. The SIMD backends are the same as those used by [`skip_until`].
+///
+/// Runs at [`Tier::current`]; [`find_last_with`] takes the tier.
 #[inline(always)]
 pub fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
+  find_last_from(Tier::current, input, needles)
+}
+
+/// [`find_last`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn find_last_with<Nd>(tier: Tier, input: &[u8], needles: Nd) -> Option<usize>
+where
+  Nd: Needles,
+{
+  find_last_from(move || tier, input, needles)
+}
+
+/// [`find_last_with`]'s body. It asks for the tier only where a kernel needs it,
+/// after the early exits, so the original `find_last` never consults
+/// [`Tier::current`] for an input those exits answer.
+#[inline(always)]
+fn find_last_from<Nd, T>(tier: T, input: &[u8], needles: Nd) -> Option<usize>
+where
+  Nd: Needles,
+  T: FnOnce() -> Tier,
+{
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if needles.needle_count() == 0 { return None; }
-      if neon_available() {
+      if matches!(tier().select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::find_last(input, needles);
@@ -1561,12 +2093,14 @@ where
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       if needles.needle_count() == 0 { return None; }
-      dispatch_find_last_x86(input, needles)
+      dispatch_find_last_x86(tier(), input, needles)
     }
     target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
       if needles.needle_count() == 0 { return None; }
       #[cfg(target_feature = "simd128")]
-      if crate::utils::simd128_available() {
+      if matches!(tier().select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::find_last(input, needles);
@@ -1576,6 +2110,7 @@ where
       find_last_scalar(input, needles)
     }
     _ => {
+      let _ = tier;
       if needles.needle_count() == 0 { return None; }
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1586,15 +2121,35 @@ where
 
 /// Returns the number of bytes before the first `\n`, or `input.len()` if
 /// there is no newline. Equivalent to `skip_until(input, b'\n').unwrap_or(input.len())`.
+///
+/// Runs at [`Tier::current`]; [`skip_until_newline_with`] takes the tier.
 #[inline(always)]
 pub fn skip_until_newline(input: &[u8]) -> usize {
-  skip_until(input, b'\n').unwrap_or(input.len())
+  skip_until_from(Tier::current, input, b'\n').unwrap_or(input.len())
+}
+
+/// [`skip_until_newline`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn skip_until_newline_with(tier: Tier, input: &[u8]) -> usize {
+  skip_until_with(tier, input, b'\n').unwrap_or(input.len())
 }
 
 /// Returns `true` if any byte in `input` matches any of `needles`.
 ///
 /// This is `skip_until(input, needles).is_some()` with a cleaner call-site name.
+///
+/// Runs at [`Tier::current`]; [`contains_any_with`] takes the tier.
 #[inline(always)]
 pub fn contains_any<Nd: Needles>(input: &[u8], needles: Nd) -> bool {
-  skip_until(input, needles).is_some()
+  skip_until_from(Tier::current, input, needles).is_some()
+}
+
+/// [`contains_any`] at an explicit [`Tier`]: the same answer, from only the kernels
+/// `tier` proves. Take the tier once, with [`Tier::current`], to keep the CPU
+/// detection out of a hot loop.
+#[inline(always)]
+pub fn contains_any_with<Nd: Needles>(tier: Tier, input: &[u8], needles: Nd) -> bool {
+  skip_until_with(tier, input, needles).is_some()
 }
