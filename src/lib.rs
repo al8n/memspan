@@ -134,10 +134,13 @@ pub mod __tier_probe {
 /// are given.
 ///
 /// Each entry of `bytes` is a constant expression of type `u8`: a literal, a
-/// `const`, or a `const fn` call. The class is built at compile time, and that
-/// is what lets every tier compile its kernels for it. Each range bound is a
-/// literal. A range whose low end is above its high end fails the build where
-/// the function is defined, whether or not anything calls it.
+/// `const`, a `const fn` call, or a block a constant may hold. The class is
+/// built at compile time, and that is what lets every tier compile its kernels
+/// for it. Each range bound is a literal. A range whose low end is above its
+/// high end fails the build where the function is defined, whether or not
+/// anything calls it. The expansion reserves one name inside the generated
+/// function, `__MEMSPAN_SKIP_CLASS`, so a byte expression must not name an
+/// item of the caller's that has it.
 ///
 /// ```compile_fail,E0015
 /// fn separator() -> u8 {
@@ -225,17 +228,20 @@ macro_rules! skip_class {
       // no type this macro generates is in scope. A free constant is evaluated
       // at compile time even inside a function nothing calls, so a range with
       // its low end above its high end fails the build at the definition.
-      const __MEMSPAN_SKIP_CLASS: $crate::Class = match $crate::Class::new(
-        &[$($($byte),+)?],
+      //
+      // Each byte expression is its own inline `const`, so the array is
+      // promoted to `'static` whatever the expression's shape (a block with a
+      // `let mut` included). `expect` rather than a `match`, so the expansion
+      // binds no name a caller's constant could turn into a pattern.
+      const __MEMSPAN_SKIP_CLASS: $crate::Class = $crate::Class::new(
+        &[$($(const { $byte }),+)?],
         &[$($(($lo, $hi)),+)?],
-      ) {
-        ::core::option::Option::Some(class) => class,
-        ::core::option::Option::None => ::core::panic!(::core::concat!(
-          "skip_class!: a range of `",
-          ::core::stringify!($name),
-          "` has its low end above its high end"
-        )),
-      };
+      )
+      .expect(::core::concat!(
+        "skip_class!: a range of `",
+        ::core::stringify!($name),
+        "` has its low end above its high end"
+      ));
       // The class as a type, so `skip_while_class` compiles its kernels for it.
       // It sits in a block of its own, out of sight of the expressions above.
       {

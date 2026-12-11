@@ -900,6 +900,43 @@ fn skip_class_byte_expressions_see_the_callers_names() {
   assert_eq!(macro_callers_names(b""), 0);
 }
 
+memspan::skip_class! {
+  fn macro_block_byte(bytes = [{
+    let mut byte = b'a';
+    byte += 1;
+    byte
+  }]);
+}
+
+/// A `skip_class!` byte expression may be any block a constant may hold, a
+/// `let mut` included: the expansion makes each one its own inline `const`.
+#[test]
+fn skip_class_takes_a_block_byte_expression() {
+  assert_eq!(macro_block_byte(b"bbba"), 3);
+  assert_eq!(macro_block_byte(b"a"), 0);
+}
+
+/// A caller's lowercase constant named `class`, kept in a module of its own so
+/// it cannot turn a `class` binding elsewhere in this file into a pattern.
+mod caller_constant_named_class {
+  #[allow(non_upper_case_globals, dead_code, reason = "the name is the test")]
+  const class: u8 = 0;
+
+  memspan::skip_class! {
+    pub(super) fn macro_beside_a_class_constant(bytes = [b'x']);
+  }
+}
+
+/// The expansion binds no name, so a caller's constant named `class` changes
+/// nothing.
+#[test]
+fn skip_class_ignores_a_callers_class_constant() {
+  assert_eq!(
+    caller_constant_named_class::macro_beside_a_class_constant(b"xxy"),
+    2
+  );
+}
+
 // ── the RFC 9110 classes ─────────────────────────────────────────────────────
 
 /// RFC 9110 section 5.6.2's `tchar`, as the RFC writes it:
