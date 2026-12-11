@@ -372,7 +372,9 @@ const fn baseline_kind() -> Kind {
 
 /// [`Tier::detect`]'s kind on x86_64: the CPU's features, lowered by the CI
 /// cfgs. A `memspan_disable_avx2` also rules out AVX-512, whose tier proves
-/// AVX2.
+/// AVX2. A `memspan_disable_sse2` leaves the AVX2 and AVX-512 tiers in place;
+/// their dispatchers then send inputs shorter than their own chunk to the
+/// scalar path rather than to SSE2, so no SSE2 kernel runs at any tier.
 #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
 fn detect_kind() -> Kind {
   if cfg!(memspan_force_scalar) {

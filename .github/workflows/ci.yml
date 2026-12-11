@@ -320,6 +320,9 @@ jobs:
           probe scalar "--cfg memspan_force_scalar"
           probe sse2 "--cfg memspan_disable_avx512 --cfg memspan_disable_avx2"
           probe avx2 "--cfg memspan_disable_avx512"
+          # SSE2 disabled under the AVX2 tier: inputs shorter than its chunk run
+          # scalar, so the probe admits no SSE2 kernel at all.
+          probe avx2 "--cfg memspan_disable_avx512 --cfg memspan_disable_sse2"
           best="$(bash ci/cpu_tier.sh best)"
           probe "$best" ""
       # An SSE2 leg whose AVX2 pin is misspelt `memspan_disable_avx22`.

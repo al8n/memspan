@@ -338,9 +338,12 @@ pub(crate) const fn class_probe(default: usize, chunk: usize) -> usize {
 /// enough, else the set's own byte loop.
 #[inline(always)]
 fn scalar_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
-  let set = NeedleSet::of(&needles);
-  if input.len() >= swar::MIN_LEN && swar::fits(set) {
-    return swar::tail_find(input, set);
+  // The length first: a short input never reads the set's metadata (14bebe5).
+  if input.len() >= swar::MIN_LEN {
+    let set = NeedleSet::of(&needles);
+    if swar::fits(set) {
+      return swar::tail_find(input, set);
+    }
   }
   needles.tail_find(input)
 }
@@ -371,7 +374,10 @@ fn dispatch_skip_until_x86<Nd: Needles>(tier: Tier, input: &[u8], needles: Nd) -
       return unsafe { avx2::skip_until(input, needles) };
     }
   }
-  if matches!(kind, Kind::Scalar) {
+  // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
+  // the tier, as 0.1.3's dispatcher did: inputs that would reach one run the
+  // scalar path instead.
+  if matches!(kind, Kind::Scalar) || cfg!(memspan_disable_sse2) {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
     return scalar_skip_until(input, needles);
@@ -407,7 +413,10 @@ fn dispatch_skip_while_x86<Nd: Needles>(tier: Tier, input: &[u8], needles: Nd) -
       return unsafe { avx2::skip_while(input, needles) };
     }
   }
-  if matches!(kind, Kind::Scalar) {
+  // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
+  // the tier, as 0.1.3's dispatcher did: inputs that would reach one run the
+  // scalar path instead.
+  if matches!(kind, Kind::Scalar) || cfg!(memspan_disable_sse2) {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
     return needles.prefix_len(input);
@@ -567,7 +576,10 @@ fn dispatch_count_matches_x86<Nd: Needles>(tier: Tier, input: &[u8], needles: Nd
       return unsafe { avx2::count_matches(input, needles) };
     }
   }
-  if matches!(kind, Kind::Scalar) {
+  // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
+  // the tier, as 0.1.3's dispatcher did: inputs that would reach one run the
+  // scalar path instead.
+  if matches!(kind, Kind::Scalar) || cfg!(memspan_disable_sse2) {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
     return count_matches_scalar(input, needles);
@@ -603,7 +615,10 @@ fn dispatch_find_last_x86<Nd: Needles>(tier: Tier, input: &[u8], needles: Nd) ->
       return unsafe { avx2::find_last(input, needles) };
     }
   }
-  if matches!(kind, Kind::Scalar) {
+  // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
+  // the tier, as 0.1.3's dispatcher did: inputs that would reach one run the
+  // scalar path instead.
+  if matches!(kind, Kind::Scalar) || cfg!(memspan_disable_sse2) {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
     return find_last_scalar(input, needles);
@@ -640,7 +655,10 @@ macro_rules! x86_class_dispatch {
         return unsafe { $avx2_fn($input) };
       }
     }
-    if matches!(kind, Kind::Scalar) {
+    // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
+    // the tier, as 0.1.3's dispatcher did: inputs that would reach one run the
+    // scalar path instead.
+    if matches!(kind, Kind::Scalar) || cfg!(memspan_disable_sse2) {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       return $scalar($input);

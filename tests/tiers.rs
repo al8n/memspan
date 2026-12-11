@@ -1256,10 +1256,13 @@ mod probe {
     },
   ];
 
-  /// The probe's counter for the kernels of a tier of `kind`.
+  /// The probe's counter for the kernels a tier of `kind` runs. Under
+  /// `memspan_disable_sse2` no SSE2 kernel runs, so an SSE2 tier answers from
+  /// the scalar path.
   fn counter_of(kind: TierKind) -> Counter {
     match kind {
       TierKind::Scalar => Counter::Scalar,
+      TierKind::Sse2 if cfg!(memspan_disable_sse2) => Counter::Scalar,
       TierKind::Sse2 => Counter::Sse2,
       TierKind::Avx2 => Counter::Avx2,
       TierKind::Avx512 => Counter::Avx512,
@@ -1356,10 +1359,24 @@ mod probe {
 
     let entered = kernels_entered(|| every_scan(lowered));
     report(&format!("at {start:?} lowered to SSE2"), &entered);
-    assert!(
-      entered[Counter::Sse2 as usize] > 0,
-      "no scan at {start:?} lowered to SSE2 entered an SSE2 kernel"
-    );
+    if cfg!(memspan_disable_sse2) {
+      // The knob keeps every input off the SSE2 kernels, whatever the tier, so
+      // the lowered tier answers from the scalar path.
+      assert_eq!(
+        entered[Counter::Sse2 as usize],
+        0,
+        "{start:?} lowered to SSE2 entered an SSE2 kernel under memspan_disable_sse2"
+      );
+      assert!(
+        entered[Counter::Scalar as usize] > 0,
+        "{start:?} lowered to SSE2 under memspan_disable_sse2 entered no scalar arm"
+      );
+    } else {
+      assert!(
+        entered[Counter::Sse2 as usize] > 0,
+        "no scan at {start:?} lowered to SSE2 entered an SSE2 kernel"
+      );
+    }
     for counter in [
       Counter::Avx2,
       Counter::Avx512,
