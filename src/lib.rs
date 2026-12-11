@@ -113,10 +113,8 @@ pub mod __tier_probe {
 /// no `unsafe`.
 ///
 /// The generated function returns the length of the leading prefix where
-/// every byte is in the user-defined class. Both the scalar predicate
-/// (auto-vectorized by LLVM) and the NEON mask (range-check + equality
-/// `vorrq` tree) are derived from the same byte/range list, so there is no
-/// risk of the two paths drifting out of sync.
+/// every byte is in the user-defined class. Every tier's kernel reads the same
+/// [`Class`], so the scalar path and the SIMD paths cannot drift apart.
 ///
 /// # Syntax
 ///
@@ -134,6 +132,30 @@ pub mod __tier_probe {
 /// no-op that always returns 0). The two sections are independent and may
 /// be used together or separately, but `bytes` must come first when both
 /// are given.
+///
+/// Each entry of `bytes` is a constant expression of type `u8`: a literal, a
+/// `const`, or a `const fn` call. The class is built at compile time, and that
+/// is what lets every tier compile its kernels for it. Each range bound is a
+/// literal. A range whose low end is above its high end fails the build where
+/// the function is defined, whether or not anything calls it.
+///
+/// ```compile_fail,E0015
+/// fn separator() -> u8 {
+///     b','
+/// }
+///
+/// // `separator` is not a `const fn`, so the class cannot be built at compile time.
+/// memspan::skip_class! {
+///     pub fn skip_separators(bytes = [separator()]);
+/// }
+/// ```
+///
+/// ```compile_fail,E0080
+/// // Never called, and still refused: the range runs downward.
+/// memspan::skip_class! {
+///     pub fn never_called(ranges = [b'z'..=b'a']);
+/// }
+/// ```
 ///
 /// # Examples
 ///
@@ -199,24 +221,30 @@ macro_rules! skip_class {
     $(#[$attr])*
     #[inline(always)]
     $vis fn $name(input: &[u8]) -> usize {
+      // The caller's expressions are evaluated here, in a free constant, where
+      // no type this macro generates is in scope. A free constant is evaluated
+      // at compile time even inside a function nothing calls, so a range with
+      // its low end above its high end fails the build at the definition.
+      const __MEMSPAN_SKIP_CLASS: $crate::Class = match $crate::Class::new(
+        &[$($($byte),+)?],
+        &[$($(($lo, $hi)),+)?],
+      ) {
+        ::core::option::Option::Some(class) => class,
+        ::core::option::Option::None => ::core::panic!(::core::concat!(
+          "skip_class!: a range of `",
+          ::core::stringify!($name),
+          "` has its low end above its high end"
+        )),
+      };
       // The class as a type, so `skip_while_class` compiles its kernels for it.
-      // A range with its low end above its high end fails the build here, in
-      // the constant, rather than at run time.
-      struct SkipClassSpec;
-      impl $crate::ClassSpec for SkipClassSpec {
-        const CLASS: $crate::Class = match $crate::Class::new(
-          &[$($($byte),+)?],
-          &[$($(($lo, $hi)),+)?],
-        ) {
-          ::core::option::Option::Some(class) => class,
-          ::core::option::Option::None => ::core::panic!(::core::concat!(
-            "skip_class!: a range of `",
-            ::core::stringify!($name),
-            "` has its low end above its high end"
-          )),
-        };
+      // It sits in a block of its own, out of sight of the expressions above.
+      {
+        struct SkipClassSpec;
+        impl $crate::ClassSpec for SkipClassSpec {
+          const CLASS: $crate::Class = __MEMSPAN_SKIP_CLASS;
+        }
+        $crate::skip_while_class::<SkipClassSpec>(input)
       }
-      $crate::skip_while_class::<SkipClassSpec>(input)
     }
   };
 }

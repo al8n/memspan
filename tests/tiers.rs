@@ -872,6 +872,34 @@ fn skip_class_with_the_full_range_holds_every_byte() {
   check_macro::<Every>("macro_every_byte", macro_every_byte);
 }
 
+/// A caller's type that shares the name of the type `skip_class!` generates.
+/// The macro evaluates byte expressions outside that type's block, so
+/// `SkipClassSpec::SEPARATOR` below is the caller's constant.
+#[allow(dead_code, reason = "named for its constant only, never constructed")]
+struct SkipClassSpec;
+
+impl SkipClassSpec {
+  const SEPARATOR: u8 = b',';
+}
+
+/// A `const fn` the class reads, as a byte expression may.
+const fn semicolon() -> u8 {
+  b';'
+}
+
+memspan::skip_class! {
+  fn macro_callers_names(bytes = [SkipClassSpec::SEPARATOR, semicolon()]);
+}
+
+/// A `skip_class!` byte expression names the caller's items, even one whose
+/// name the macro also uses for the type it generates.
+#[test]
+fn skip_class_byte_expressions_see_the_callers_names() {
+  assert_eq!(macro_callers_names(b",;,;x"), 4);
+  assert_eq!(macro_callers_names(b"x,"), 0);
+  assert_eq!(macro_callers_names(b""), 0);
+}
+
 // ── the RFC 9110 classes ─────────────────────────────────────────────────────
 
 /// RFC 9110 section 5.6.2's `tchar`, as the RFC writes it:
