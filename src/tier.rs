@@ -15,8 +15,10 @@
 /// uses. The features a kernel names in its `#[target_feature]` attribute are
 /// detected at run time (`is_x86_feature_detected!`) or enabled at compile
 /// time. The features rustc lists as implied by a named one (AVX-512BW
-/// implies FMA and F16C, for instance) are taken to follow from it, as std's
-/// own detection takes them.
+/// implies FMA and F16C, for instance) are taken to follow from it. That is
+/// Rust's own pattern: a function compiled with `avx512bw` enabled is called
+/// once `is_x86_feature_detected!("avx512bw")` is true, though that detection
+/// reads only the feature's own bit.
 ///
 /// A dispatcher may therefore run any kernel at or below its tier. The
 /// length-gated dispatchers rely on this: they hand an input too short for
@@ -40,7 +42,9 @@
 ///
 /// The `memspan_force_scalar` and `memspan_disable_*` cfgs, which CI sets to
 /// pin a tier, lower what `baseline`, `detect` and `current` return. They do
-/// not affect `assume_*`.
+/// not affect `assume_*`, with one exception in dispatch rather than here:
+/// under `memspan_disable_sse2` no SSE2 kernel runs at any tier, assumed tiers
+/// included, and the inputs that would reach one take the scalar path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Tier(Kind);
 
@@ -88,6 +92,7 @@ pub(crate) enum Kind {
 
 impl Kind {
   /// The public name of this kind.
+  #[inline]
   const fn tier_kind(self) -> TierKind {
     match self {
       Kind::Scalar => TierKind::Scalar,
@@ -108,6 +113,7 @@ impl Kind {
   }
 
   /// The kind `kind` names, when this build has kernels for it.
+  #[inline]
   const fn from_tier_kind(kind: TierKind) -> Option<Kind> {
     match kind {
       TierKind::Scalar => Some(Kind::Scalar),
@@ -146,6 +152,7 @@ impl Kind {
   /// The kind [`code`](Self::code) gave `code`, or `None` for 0 or any code
   /// this build never stores.
   #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
+  #[inline]
   const fn from_code(code: u8) -> Option<Kind> {
     let kind = match code {
       1 => TierKind::Scalar,
@@ -169,6 +176,7 @@ const NEON: u8 = 1 << 3;
 const SIMD128: u8 = 1 << 4;
 
 /// The features a tier of kind `kind` proves.
+#[inline]
 const fn features(kind: TierKind) -> u8 {
   match kind {
     TierKind::Scalar => 0,
@@ -321,6 +329,7 @@ impl Tier {
 /// [`Tier::baseline`]'s kind on x86_64: the compile-time features, lowered by
 /// the CI cfgs.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
 const fn baseline_kind() -> Kind {
   if cfg!(memspan_force_scalar) {
     Kind::Scalar
@@ -345,6 +354,7 @@ const fn baseline_kind() -> Kind {
 
 /// [`Tier::baseline`]'s kind on 32-bit x86 built with SSE2.
 #[cfg(all(target_arch = "x86", target_feature = "sse2"))]
+#[inline]
 const fn baseline_kind() -> Kind {
   if cfg!(memspan_force_scalar) || cfg!(memspan_disable_sse2) {
     Kind::Scalar
@@ -360,6 +370,7 @@ const fn baseline_kind() -> Kind {
 /// from the wrong lane. A big-endian target runs the scalar tier, whose word
 /// search reads words with `from_le_bytes` and is endian-independent.
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline]
 const fn baseline_kind() -> Kind {
   if cfg!(memspan_force_scalar) || cfg!(target_endian = "big") {
     Kind::Scalar
@@ -370,6 +381,7 @@ const fn baseline_kind() -> Kind {
 
 /// [`Tier::baseline`]'s kind on wasm32 built with SIMD128.
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline]
 const fn baseline_kind() -> Kind {
   if cfg!(memspan_force_scalar) || cfg!(memspan_disable_simd128) {
     Kind::Scalar
@@ -387,15 +399,11 @@ const fn baseline_kind() -> Kind {
   all(target_arch = "aarch64", target_feature = "neon"),
   all(target_arch = "wasm32", target_feature = "simd128")
 )))]
+#[inline]
 const fn baseline_kind() -> Kind {
   Kind::Scalar
 }
 
-/// [`Tier::detect`]'s kind on x86_64: the CPU's features, lowered by the CI
-/// cfgs. A `memspan_disable_avx2` also rules out AVX-512, whose tier proves
-/// AVX2. A `memspan_disable_sse2` leaves the AVX2 and AVX-512 tiers in place;
-/// their dispatchers then send inputs shorter than their own chunk to the
-/// scalar path rather than to SSE2, so no SSE2 kernel runs at any tier.
 /// [`Tier::current`]'s cache of [`detect_kind`]: a [`Kind`] code, or 0 before
 /// the first call. Relaxed is enough: every thread computes the same kind, and
 /// the cache only saves the work.
@@ -413,6 +421,11 @@ fn detect_and_cache() -> Kind {
   kind
 }
 
+/// [`Tier::detect`]'s kind on x86_64: the CPU's features, lowered by the CI
+/// cfgs. A `memspan_disable_avx2` also rules out AVX-512, whose tier proves
+/// AVX2. A `memspan_disable_sse2` leaves the AVX2 and AVX-512 tiers in place;
+/// their dispatchers then send inputs shorter than their own chunk to the
+/// scalar path rather than to SSE2, so no SSE2 kernel runs at any tier.
 #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
 fn detect_kind() -> Kind {
   if cfg!(memspan_force_scalar) {

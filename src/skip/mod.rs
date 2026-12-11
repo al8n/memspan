@@ -690,7 +690,7 @@ pub fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  skip_until_with(Tier::current(), input, needles)
+  skip_until_from(Tier::current, input, needles)
 }
 
 /// [`skip_until`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -700,6 +700,18 @@ where
 pub fn skip_until_with<Nd>(tier: Tier, input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
+{
+  skip_until_from(move || tier, input, needles)
+}
+
+/// [`skip_until_with`]'s body. It asks for the tier only where a kernel needs it,
+/// after the early exits, so the original `skip_until` never consults
+/// [`Tier::current`] for an input those exits answer.
+#[inline(always)]
+fn skip_until_from<Nd, T>(tier: T, input: &[u8], needles: Nd) -> Option<usize>
+where
+  Nd: Needles,
+  T: FnOnce() -> Tier,
 {
   // The canary: under `--cfg memspan_canary_overread`, which no shipped build
   // sets, every call reads the byte one past the end of `input` before any
@@ -720,7 +732,7 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.tail_find(input);
       }
-      if matches!(tier.select(), Kind::Neon) {
+      if matches!(tier().select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_until(input, needles);
@@ -736,7 +748,7 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.tail_find(input);
       }
-      dispatch_skip_until_x86(tier, input, needles)
+      dispatch_skip_until_x86(tier(), input, needles)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -748,7 +760,7 @@ where
         return needles.tail_find(input);
       }
       #[cfg(target_feature = "simd128")]
-      if matches!(tier.select(), Kind::Simd128) {
+      if matches!(tier().select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_until(input, needles);
@@ -827,7 +839,7 @@ pub fn skip_until_or_non_ascii<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  skip_until_or_non_ascii_with(Tier::current(), input, needles)
+  skip_until_from(Tier::current, input, OrNonAscii(needles))
 }
 
 /// [`skip_until_or_non_ascii`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -849,7 +861,7 @@ pub fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  skip_while_with(Tier::current(), input, needles)
+  skip_while_from(Tier::current, input, needles)
 }
 
 /// [`skip_while`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -860,6 +872,18 @@ pub fn skip_while_with<Nd>(tier: Tier, input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
+  skip_while_from(move || tier, input, needles)
+}
+
+/// [`skip_while_with`]'s body. It asks for the tier only where a kernel needs it,
+/// after the early exits, so the original `skip_while` never consults
+/// [`Tier::current`] for an input those exits answer.
+#[inline(always)]
+fn skip_while_from<Nd, T>(tier: T, input: &[u8], needles: Nd) -> usize
+where
+  Nd: Needles,
+  T: FnOnce() -> Tier,
+{
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       let count = needles.needle_count();
@@ -868,7 +892,7 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.prefix_len(input);
       }
-      if matches!(tier.select(), Kind::Neon) {
+      if matches!(tier().select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::skip_while(input, needles);
@@ -884,7 +908,7 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.prefix_len(input);
       }
-      dispatch_skip_while_x86(tier, input, needles)
+      dispatch_skip_while_x86(tier(), input, needles)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -896,7 +920,7 @@ where
         return needles.prefix_len(input);
       }
       #[cfg(target_feature = "simd128")]
-      if matches!(tier.select(), Kind::Simd128) {
+      if matches!(tier().select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::skip_while(input, needles);
@@ -2032,7 +2056,7 @@ pub fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  find_last_with(Tier::current(), input, needles)
+  find_last_from(Tier::current, input, needles)
 }
 
 /// [`find_last`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -2043,10 +2067,22 @@ pub fn find_last_with<Nd>(tier: Tier, input: &[u8], needles: Nd) -> Option<usize
 where
   Nd: Needles,
 {
+  find_last_from(move || tier, input, needles)
+}
+
+/// [`find_last_with`]'s body. It asks for the tier only where a kernel needs it,
+/// after the early exits, so the original `find_last` never consults
+/// [`Tier::current`] for an input those exits answer.
+#[inline(always)]
+fn find_last_from<Nd, T>(tier: T, input: &[u8], needles: Nd) -> Option<usize>
+where
+  Nd: Needles,
+  T: FnOnce() -> Tier,
+{
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if needles.needle_count() == 0 { return None; }
-      if matches!(tier.select(), Kind::Neon) {
+      if matches!(tier().select(), Kind::Neon) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
         return neon::find_last(input, needles);
@@ -2057,14 +2093,14 @@ where
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       if needles.needle_count() == 0 { return None; }
-      dispatch_find_last_x86(tier, input, needles)
+      dispatch_find_last_x86(tier(), input, needles)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
       let _ = tier;
       if needles.needle_count() == 0 { return None; }
       #[cfg(target_feature = "simd128")]
-      if matches!(tier.select(), Kind::Simd128) {
+      if matches!(tier().select(), Kind::Simd128) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
         return simd128::find_last(input, needles);
@@ -2089,7 +2125,7 @@ where
 /// Runs at [`Tier::current`]; [`skip_until_newline_with`] takes the tier.
 #[inline(always)]
 pub fn skip_until_newline(input: &[u8]) -> usize {
-  skip_until_newline_with(Tier::current(), input)
+  skip_until_from(Tier::current, input, b'\n').unwrap_or(input.len())
 }
 
 /// [`skip_until_newline`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -2107,7 +2143,7 @@ pub fn skip_until_newline_with(tier: Tier, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`contains_any_with`] takes the tier.
 #[inline(always)]
 pub fn contains_any<Nd: Needles>(input: &[u8], needles: Nd) -> bool {
-  contains_any_with(Tier::current(), input, needles)
+  skip_until_from(Tier::current, input, needles).is_some()
 }
 
 /// [`contains_any`] at an explicit [`Tier`]: the same answer, from only the kernels
