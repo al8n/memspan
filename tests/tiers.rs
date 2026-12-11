@@ -1,7 +1,7 @@
 //! A tier changes which kernels a scan runs, never its answer.
 //!
 //! A `Tier` proves which kernels a scan may enter, and nothing else. So each of
-//! the 22 `*_with` scans has to answer at every tier this host can hold exactly
+//! the 26 `*_with` scans has to answer at every tier this host can hold exactly
 //! as it answers at `Tier::scalar()`. The tiers are the safe constructors,
 //! `scalar`, `baseline`, `current` and, under `std`, `detect`; on x86_64 also
 //! `assume_avx2` and `assume_avx512`, each taken only where
@@ -20,6 +20,18 @@
 //! `[u8; 8]`, `[u8; 9]`, `[u8; 15]`, `[u8; 16]`, `[u8; 32]`, and `&[u8]` of 0,
 //! 3 and 40 bytes.
 //!
+//! The four class scans take a class rather than needles. The two generic ones
+//! run over eight classes, from bytes alone to every byte value, on the same
+//! lengths and positions, each held to a plain scan over the bytes and ranges
+//! the class is built from. The two RFC 9110 classes are held to the RFC's
+//! rules, written out here, with every byte value planted at the first, the
+//! middle and the last byte. Each `skip_class!` section shape is held to the
+//! class its invocation spells.
+//!
+//! The scalar tier's search for one to three needles is checked on its own: at
+//! every position of every length up to 70 and of 1000, and beside the bytes
+//! that a word-at-a-time search can misreport.
+//!
 //! Under miri the lengths shrink to the boundaries; `lengths` says why.
 //!
 //! Under `--cfg memspan_tier_probe`, the `probe` module also checks which
@@ -32,7 +44,7 @@ mod common;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use common::end_aligned;
-use memspan::{Needles, Tier, TierKind};
+use memspan::{Class, ClassSpec, Needles, Tier, TierKind};
 
 /// Every `TierKind`, each handed to `at_most` as a ceiling.
 const KINDS: [TierKind; 6] = [
@@ -616,6 +628,566 @@ fn each_original_answers_as_its_twin_at_the_current_tier() {
   );
 }
 
+// ── byte classes ─────────────────────────────────────────────────────────────
+
+/// A class the class scans run over: a `ClassSpec`, with the bytes and ranges
+/// it is built from kept beside it, so the oracle reads those rather than
+/// `Class::contains`.
+trait TestClass: ClassSpec {
+  /// The class's name, for failure messages.
+  const NAME: &'static str;
+  /// The single bytes the class is built from.
+  const BYTES: &'static [u8];
+  /// The inclusive ranges the class is built from.
+  const RANGES: &'static [(u8, u8)];
+}
+
+/// Declares each class as a unit struct, with its `TestClass` and its
+/// `ClassSpec`.
+macro_rules! test_classes {
+  ($($(#[$doc:meta])* $name:ident = ($bytes:expr, $ranges:expr);)*) => {$(
+    $(#[$doc])*
+    struct $name;
+
+    impl TestClass for $name {
+      const NAME: &'static str = stringify!($name);
+      const BYTES: &'static [u8] = $bytes;
+      const RANGES: &'static [(u8, u8)] = $ranges;
+    }
+
+    impl ClassSpec for $name {
+      const CLASS: Class = match Class::new(
+        <$name as TestClass>::BYTES,
+        <$name as TestClass>::RANGES,
+      ) {
+        Some(class) => class,
+        None => panic!(concat!(stringify!($name), " has a range with lo > hi")),
+      };
+    }
+  )*};
+}
+
+test_classes! {
+  /// Single bytes alone.
+  BytesOnly = (b" \t,;\"", &[]);
+  /// Ranges alone.
+  RangesOnly = (b"", &[(b'a', b'z'), (b'0', b'9')]);
+  /// Both: two bytes and two ranges.
+  Mixed = (b"_-", &[(b'a', b'z'), (b'A', b'Z')]);
+  /// Three ranges that overlap one another, and a byte inside all three. The
+  /// class is their union.
+  Overlapping = (b"k", &[(b'a', b'm'), (b'h', b'z'), (b'j', b'p')]);
+  /// One range at the bottom of the byte values.
+  LowEnd = (b"", &[(0x00, 0x0F)]);
+  /// One range at the top of the byte values.
+  HighEnd = (b"", &[(0xF0, 0xFF)]);
+  /// No byte at all.
+  Empty = (b"", &[]);
+  /// All 256 byte values, as one range.
+  Every = (b"", &[(0x00, 0xFF)]);
+}
+
+/// Whether `byte` is in `C`, read off the bytes and ranges `C` is built from.
+fn in_class<C: TestClass>(byte: u8) -> bool {
+  C::BYTES.contains(&byte) || C::RANGES.iter().any(|&(lo, hi)| (lo..=hi).contains(&byte))
+}
+
+/// The inputs the class scans run over at one length.
+///
+/// A run of `C`'s members, broken by a non-member at the first, the middle or
+/// the last byte, or nowhere; and a run of non-members with a member at each
+/// of those, or nowhere. Each run cycles through every value it is drawn from,
+/// so each value reaches many lanes of every tier's chunks. A class with no
+/// members, or with every byte value, makes only the run it can, unbroken.
+fn class_inputs<C: TestClass>(len: usize) -> Vec<Input> {
+  let (members, others): (Vec<u8>, Vec<u8>) = (0..=u8::MAX).partition(|&byte| in_class::<C>(byte));
+  let mut inputs = Vec::new();
+  for (fill, plant, what) in [
+    (&members, &others, "a run of members broken at"),
+    (&others, &members, "a run of non-members with a member at"),
+  ] {
+    if fill.is_empty() {
+      continue;
+    }
+    for at in positions(len) {
+      if at.is_some() && plant.is_empty() {
+        continue;
+      }
+      let mut bytes: Vec<u8> = (0..len).map(|i| fill[i % fill.len()]).collect();
+      if let Some(at) = at {
+        bytes[at] = plant[at % plant.len()];
+      }
+      inputs.push(Input::new(&bytes, what, at));
+    }
+  }
+  inputs
+}
+
+/// Holds `C`'s two class scans at each of `tiers` to plain scans over the bytes
+/// and ranges `C` is built from, and each scan without a tier to its twin at
+/// `Tier::current()`. Returns how many inputs it checked.
+fn check_class<C: TestClass>(tiers: &[Tier], lengths: &[usize]) -> usize {
+  let name = C::NAME;
+  let current = Tier::current();
+  let mut checked = 0;
+  for &len in lengths {
+    for input in class_inputs::<C>(len) {
+      let bytes: &[u8] = &input.bytes;
+      let (what, at) = (input.what, input.at);
+      let skip_while = bytes
+        .iter()
+        .position(|&byte| !in_class::<C>(byte))
+        .unwrap_or(len);
+      let skip_until = bytes.iter().position(|&byte| in_class::<C>(byte));
+      for &tier in tiers {
+        assert_eq!(
+          memspan::skip_while_class_with::<C>(tier, bytes),
+          skip_while,
+          "skip_while_class_with::<{name}> at {tier:?}, len {len}, {what} {at:?}"
+        );
+        assert_eq!(
+          memspan::skip_until_class_with::<C>(tier, bytes),
+          skip_until,
+          "skip_until_class_with::<{name}> at {tier:?}, len {len}, {what} {at:?}"
+        );
+      }
+      assert_eq!(
+        memspan::skip_while_class::<C>(bytes),
+        memspan::skip_while_class_with::<C>(current, bytes),
+        "skip_while_class::<{name}> against its twin at {current:?}, len {len}, {what} {at:?}"
+      );
+      assert_eq!(
+        memspan::skip_until_class::<C>(bytes),
+        memspan::skip_until_class_with::<C>(current, bytes),
+        "skip_until_class::<{name}> against its twin at {current:?}, len {len}, {what} {at:?}"
+      );
+      checked += 1;
+    }
+  }
+  checked
+}
+
+/// `skip_while_class_with` and `skip_until_class_with`, at every tier this host
+/// can hold, answer as plain scans over the bytes and ranges a class is built
+/// from: a class of bytes alone, of ranges alone, of both, of ranges that
+/// overlap, of one range at either end of the byte values, of nothing, and of
+/// every byte. Without a tier, each answers as its twin at `Tier::current()`.
+#[test]
+fn every_class_scan_answers_as_a_plain_scan_at_every_tier() {
+  let _guard = lock();
+  let tiers = tiers();
+  let lengths = lengths();
+  let checked = [
+    check_class::<BytesOnly>(&tiers, &lengths),
+    check_class::<RangesOnly>(&tiers, &lengths),
+    check_class::<Mixed>(&tiers, &lengths),
+    check_class::<Overlapping>(&tiers, &lengths),
+    check_class::<LowEnd>(&tiers, &lengths),
+    check_class::<HighEnd>(&tiers, &lengths),
+    check_class::<Empty>(&tiers, &lengths),
+    check_class::<Every>(&tiers, &lengths),
+  ];
+  println!("inputs per class: {checked:?}, at {tiers:?}");
+  assert!(
+    checked.iter().all(|&inputs| inputs > 0),
+    "a class was checked on no input: {checked:?}"
+  );
+}
+
+// ── skip_class! ──────────────────────────────────────────────────────────────
+
+memspan::skip_class! {
+  /// `BytesOnly`, spelt as a bytes section alone.
+  fn macro_bytes_only(bytes = [b' ', b'\t', b',', b';', b'"']);
+}
+
+memspan::skip_class! {
+  /// `RangesOnly`, spelt as a ranges section alone.
+  fn macro_ranges_only(ranges = [b'a'..=b'z', b'0'..=b'9']);
+}
+
+memspan::skip_class! {
+  /// `Mixed`, spelt as both sections.
+  fn macro_mixed(bytes = [b'_', b'-'], ranges = [b'a'..=b'z', b'A'..=b'Z']);
+}
+
+memspan::skip_class! {
+  /// `Every`, spelt as one range from `0x00` to `0xFF`, without suffixes.
+  fn macro_every_byte(ranges = [0x00..=0xFF]);
+}
+
+/// Holds `skip`, a `skip_class!` function, to a plain scan over `C`, the class
+/// its invocation spells, and to `skip_while_class_with::<C>` at
+/// `Tier::current()`, the tier it runs at, on the class sweep's inputs.
+fn check_macro<C: TestClass>(name: &str, skip: fn(&[u8]) -> usize) {
+  let class = C::NAME;
+  let current = Tier::current();
+  let mut checked = 0usize;
+  for len in lengths() {
+    for input in class_inputs::<C>(len) {
+      let bytes: &[u8] = &input.bytes;
+      let (what, at) = (input.what, input.at);
+      let want = bytes
+        .iter()
+        .position(|&byte| !in_class::<C>(byte))
+        .unwrap_or(len);
+      assert_eq!(skip(bytes), want, "{name}, len {len}, {what} {at:?}");
+      assert_eq!(
+        skip(bytes),
+        memspan::skip_while_class_with::<C>(current, bytes),
+        "{name} against skip_while_class_with::<{class}> at {current:?}, len {len}, {what} {at:?}"
+      );
+      checked += 1;
+    }
+  }
+  println!("{name}: {checked} inputs, at {current:?}");
+  assert!(checked > 0, "{name} was checked on no input");
+}
+
+/// A `skip_class!` with a bytes section alone runs the class it spells.
+#[test]
+fn skip_class_with_bytes_alone_runs_its_class() {
+  let _guard = lock();
+  check_macro::<BytesOnly>("macro_bytes_only", macro_bytes_only);
+}
+
+/// A `skip_class!` with a ranges section alone runs the class it spells.
+#[test]
+fn skip_class_with_ranges_alone_runs_its_class() {
+  let _guard = lock();
+  check_macro::<RangesOnly>("macro_ranges_only", macro_ranges_only);
+}
+
+/// A `skip_class!` with both sections runs the class they spell together.
+#[test]
+fn skip_class_with_bytes_and_ranges_runs_its_class() {
+  let _guard = lock();
+  check_macro::<Mixed>("macro_mixed", macro_mixed);
+}
+
+/// A `skip_class!` range from `0x00` to `0xFF` holds every byte value.
+#[test]
+fn skip_class_with_the_full_range_holds_every_byte() {
+  let _guard = lock();
+  check_macro::<Every>("macro_every_byte", macro_every_byte);
+}
+
+// ── the RFC 9110 classes ─────────────────────────────────────────────────────
+
+/// RFC 9110 section 5.6.2's `tchar`, as the RFC writes it:
+///
+/// ```text
+/// tchar = "!" / "#" / "$" / "%" / "&" / "'" / "*" / "+" / "-" / "." /
+///  "^" / "_" / "`" / "|" / "~" / DIGIT / ALPHA
+/// ```
+fn is_tchar(byte: u8) -> bool {
+  matches!(
+    byte,
+    b'!'
+      | b'#'
+      | b'$'
+      | b'%'
+      | b'&'
+      | b'\''
+      | b'*'
+      | b'+'
+      | b'-'
+      | b'.'
+      | b'^'
+      | b'_'
+      | b'`'
+      | b'|'
+      | b'~'
+      | b'0'..=b'9'
+      | b'A'..=b'Z'
+      | b'a'..=b'z'
+  )
+}
+
+/// The bytes of RFC 9110 section 5.5's field-content: field-vchar, with SP and
+/// HTAB between field-vchars.
+///
+/// ```text
+/// field-content = field-vchar [ 1*( SP / HTAB / field-vchar ) field-vchar ]
+/// field-vchar = VCHAR / obs-text
+/// obs-text = %x80-FF
+/// ```
+///
+/// VCHAR is RFC 5234's `%x21-7E`, SP is `%x20` and HTAB is `%x09`.
+fn is_field_content(byte: u8) -> bool {
+  matches!(byte, b'\t' | b' ' | 0x21..=0x7E | 0x80..=0xFF)
+}
+
+/// A built-in class scan, and the RFC 9110 rule it implements.
+struct BuiltIn {
+  name: &'static str,
+  with: fn(Tier, &[u8]) -> usize,
+  original: fn(&[u8]) -> usize,
+  rule: fn(u8) -> bool,
+}
+
+const BUILT_INS: [BuiltIn; 2] = [
+  BuiltIn {
+    name: "skip_tchar",
+    with: memspan::skip_tchar_with,
+    original: memspan::skip_tchar,
+    rule: is_tchar,
+  },
+  BuiltIn {
+    name: "skip_field_content",
+    with: memspan::skip_field_content_with,
+    original: memspan::skip_field_content,
+    rule: is_field_content,
+  },
+];
+
+/// The byte values planted into the built-ins' inputs.
+///
+/// Natively, all 256. Under miri, a member and a non-member of each rule and
+/// both ends of the byte values: miri looks for undefined behaviour, which a
+/// path shows the first time it runs, and the value planted moves only where a
+/// scan stops, which the three positions already vary.
+fn planted_values() -> Vec<u8> {
+  if cfg!(miri) {
+    vec![0x00, b'\t', b' ', b'"', b'a', 0x7F, 0x80, 0xFF]
+  } else {
+    (0..=u8::MAX).collect()
+  }
+}
+
+/// `skip_tchar_with` and `skip_field_content_with`, at every tier this host can
+/// hold, answer as the RFC 9110 rules written out above, with every byte value
+/// planted at the first, the middle and the last byte of a run of the rule's
+/// members. Without a tier, each answers as at `Tier::current()`.
+#[test]
+fn the_rfc_9110_classes_answer_as_their_rules_at_every_tier() {
+  let _guard = lock();
+  let tiers = tiers();
+  let current = Tier::current();
+  let values = planted_values();
+  let mut checked = 0usize;
+  for built_in in &BUILT_INS {
+    let (name, rule) = (built_in.name, built_in.rule);
+    let members: Vec<u8> = (0..=u8::MAX).filter(|&byte| rule(byte)).collect();
+    for len in lengths() {
+      let run: Vec<u8> = (0..len).map(|i| members[i % members.len()]).collect();
+      let mut input = end_aligned(&run, 0);
+      for at in positions(len).into_iter().flatten() {
+        for &value in &values {
+          input[at] = value;
+          let want = input.iter().position(|&byte| !rule(byte)).unwrap_or(len);
+          for &tier in &tiers {
+            assert_eq!(
+              (built_in.with)(tier, &input),
+              want,
+              "{name}_with at {tier:?}, len {len}, {value:#04x} at {at}"
+            );
+          }
+          assert_eq!(
+            (built_in.original)(&input),
+            (built_in.with)(current, &input),
+            "{name} against {name}_with at {current:?}, len {len}, {value:#04x} at {at}"
+          );
+          checked += 1;
+        }
+        input[at] = run[at];
+      }
+    }
+  }
+  println!("{checked} inputs, at {tiers:?}");
+  assert!(checked > 0, "the sweep checked nothing");
+}
+
+// ── the scalar tier over one to three needles ────────────────────────────────
+
+/// The lengths the scalar tier's needle search is checked at: every length from
+/// 0 to 70, which at eight bytes to a word is up to eight whole words, and
+/// every remainder after up to seven of them; and 1000.
+///
+/// Under miri, the lengths below, at and just past 16 bytes, and around three
+/// and four whole words. The scalar tier is safe code, so what miri adds here
+/// is its targets: among them are powerpc64 and s390x, the only big-endian
+/// targets this crate's tests run on.
+fn word_lengths() -> Vec<usize> {
+  if cfg!(miri) {
+    vec![0, 1, 15, 16, 17, 23, 24, 25, 33]
+  } else {
+    (0..=70).chain([1000]).collect()
+  }
+}
+
+/// The bytes written into a run of `FILLER` to make one input, each with its
+/// position.
+type Writes = Vec<(usize, u8)>;
+
+/// The inputs the scalar tier's needle search runs over at one length, as
+/// writes into a run of `FILLER`, which no set holds:
+///
+/// - nothing, so no byte is a hit;
+/// - a hit at each position, cycling through the needles and a non-ASCII byte,
+///   which only `skip_until_or_non_ascii` stops at;
+/// - a hit at each position and a second one after it, so the answer is the
+///   first.
+fn hit_writes(set: &[u8], len: usize) -> Vec<Writes> {
+  let mut hits = set.to_vec();
+  hits.push(NON_ASCII);
+  let mut inputs = vec![Vec::new()];
+  for at in 0..len {
+    let hit = hits[at % hits.len()];
+    inputs.push(vec![(at, hit)]);
+    let later = at + 1 + at % 9;
+    if later < len {
+      inputs.push(vec![(at, hit), (later, hits[(at + 1) % hits.len()])]);
+    }
+  }
+  inputs
+}
+
+/// The inputs that put the byte one bit from a needle, `needle ^ 1`, beside it:
+/// in the seven bytes after the needle, and in the seven before it.
+///
+/// A word-at-a-time search for a needle (memchr's `arch::all`) XORs eight
+/// input bytes with the needle in every byte, so each byte equal to the needle
+/// is a zero byte of `x`, and flags them with `(x - LO) & !x & HI`, where `LO`
+/// and `HI` are `0x01` and `0x80` in every byte. That flags every zero byte,
+/// and can flag the byte above one too: subtracting one from a zero byte
+/// borrows from the byte above it, and when that byte is `0x01`, which is
+/// `needle ^ 1` in the input, the borrow sets its high bit. So only the lowest
+/// flag is sure to be a match. With the word read little-endian, the byte
+/// above is the next one in the input, and a search that read it in the other
+/// order would flag the byte before the needle instead.
+fn flip_writes(set: &[u8], len: usize) -> Vec<Writes> {
+  let mut inputs = Vec::new();
+  for &needle in set {
+    let flip = needle ^ 0x01;
+    for at in 0..len {
+      let after = (at + 1..len.min(at + 8)).map(|i| (i, flip));
+      inputs.push(std::iter::once((at, needle)).chain(after).collect());
+      let before = (at.saturating_sub(7)..at).map(|i| (i, flip));
+      inputs.push(before.chain(std::iter::once((at, needle))).collect());
+    }
+  }
+  inputs
+}
+
+/// Holds `skip_until_with` and `skip_until_or_non_ascii_with`, both at
+/// `Tier::scalar()`, to plain scans on the inputs `writes` makes at each
+/// length.
+struct ScalarSearch<'a> {
+  lengths: &'a [usize],
+  writes: fn(&[u8], usize) -> Vec<Writes>,
+  inputs: usize,
+}
+
+impl NeedleCheck for ScalarSearch<'_> {
+  fn run<Nd: Needles + Copy>(&mut self, shape: &str, needles: Nd, set: &[u8]) {
+    let n = set.len();
+    let tier = Tier::scalar();
+    let hit = |byte: &u8| set.contains(byte);
+    for &len in self.lengths {
+      let mut input = end_aligned(&vec![FILLER; len], 0);
+      for writes in (self.writes)(set, len) {
+        for &(at, byte) in &writes {
+          input[at] = byte;
+        }
+        assert_eq!(
+          memspan::skip_until_with(tier, &input, needles),
+          input.iter().position(hit),
+          "skip_until_with, {shape} of {n} needles at Tier::scalar(), len {len}, writes {writes:?}"
+        );
+        assert_eq!(
+          memspan::skip_until_or_non_ascii_with(tier, &input, needles),
+          input.iter().position(|byte| hit(byte) || !byte.is_ascii()),
+          "skip_until_or_non_ascii_with, {shape} of {n} needles at Tier::scalar(), len {len}, \
+           writes {writes:?}"
+        );
+        for &(at, _) in &writes {
+          input[at] = FILLER;
+        }
+        self.inputs += 1;
+      }
+    }
+  }
+}
+
+/// Hands `check` each needle set of one to three needles, in every shape the
+/// scans take, and the empty set, with which only `skip_until_or_non_ascii`
+/// finds anything. Among the needles are both ends of the byte values, two
+/// needles one bit apart, and non-ASCII needles.
+fn for_each_small_set(check: &mut impl NeedleCheck) {
+  let empty: [u8; 0] = [];
+  check.run("[u8; 0]", empty, &empty);
+  let none: &[u8] = b"";
+  check.run("&[u8]", none, none);
+  check.run("u8", b'"', b"\"");
+  check.run("u8", 0x00u8, &[0x00]);
+  let a1 = [0xFFu8];
+  check.run("[u8; 1]", a1, &a1);
+  let a2 = *b"\"\\";
+  check.run("[u8; 2]", a2, &a2);
+  let a3 = *b"\"\\\n";
+  check.run("[u8; 3]", a3, &a3);
+  let s1: &[u8] = &[0x80];
+  check.run("&[u8]", s1, s1);
+  let s2: &[u8] = &[0x00, 0x01];
+  check.run("&[u8]", s2, s2);
+  let s3: &[u8] = &[0x7F, 0x80, 0xFF];
+  check.run("&[u8]", s3, s3);
+}
+
+/// `skip_until_with` at `Tier::scalar()` over one, two and three needles, and
+/// `skip_until_or_non_ascii_with` there over none to three, answer as plain
+/// scans at every length from 0 to 70 and at 1000, with a hit at every
+/// position, alone and with a second hit after it.
+#[test]
+fn the_scalar_tier_finds_the_first_of_up_to_three_needles() {
+  let _guard = lock();
+  let lengths = word_lengths();
+  let mut search = ScalarSearch {
+    lengths: &lengths,
+    writes: hit_writes,
+    inputs: 0,
+  };
+  for_each_small_set(&mut search);
+  println!("{} inputs at Tier::scalar()", search.inputs);
+  assert!(search.inputs > 0, "the sweep checked nothing");
+}
+
+/// The byte one bit from a needle never moves the scalar tier's answer, after
+/// the needle or before it. `flip_writes` says why a word-at-a-time search can
+/// get this wrong.
+#[test]
+fn a_byte_one_bit_from_a_needle_never_moves_the_answer() {
+  let _guard = lock();
+  let tier = Tier::scalar();
+
+  // The case written out, in two words: `"` is 0x22 and `#` is 0x23.
+  let after = end_aligned(b"...\"#...........", 0);
+  assert_eq!(memspan::skip_until_with(tier, &after, b'"'), Some(3));
+  assert_eq!(memspan::skip_until_with(tier, &after, *b"\"\\"), Some(3));
+  assert_eq!(
+    memspan::skip_until_or_non_ascii_with(tier, &after, b'"'),
+    Some(3)
+  );
+  let before = end_aligned(b"...#\"...........", 0);
+  assert_eq!(memspan::skip_until_with(tier, &before, b'"'), Some(4));
+  assert_eq!(memspan::skip_until_with(tier, &before, *b"\"\\"), Some(4));
+  assert_eq!(
+    memspan::skip_until_or_non_ascii_with(tier, &before, b'"'),
+    Some(4)
+  );
+
+  let lengths = word_lengths();
+  let mut search = ScalarSearch {
+    lengths: &lengths,
+    writes: flip_writes,
+    inputs: 0,
+  };
+  for_each_small_set(&mut search);
+  println!("{} inputs at Tier::scalar()", search.inputs);
+  assert!(search.inputs > 0, "the sweep checked nothing");
+}
+
 /// Under `--cfg memspan_tier_probe`, which counts the kernels each dispatch
 /// tier enters: a scan enters the kernels of the tier it is handed. Modelled
 /// on `tests/tier_probe.rs`.
@@ -625,16 +1197,77 @@ mod probe {
 
   use memspan::{
     __tier_probe::{self, TIERS, Tier as Counter},
-    Tier,
+    Tier, TierKind,
   };
 
   use super::{
-    FILLER, PREFIX_SCANS, end_aligned, lock, needle_answers, needle_originals, prefix_input,
+    FILLER, Mixed, PREFIX_SCANS, end_aligned, lock, needle_answers, needle_originals, prefix_input,
   };
 
   /// Long enough for every tier's vector loop, its 2x-unrolled stride and its
   /// tail.
   const LEN: usize = 4096;
+
+  /// A class scan, at a tier and without one, and a byte it walks past, so a
+  /// run of it takes the scan to the end of its input.
+  struct ClassScan {
+    name: &'static str,
+    with: fn(Tier, &[u8]) -> usize,
+    original: fn(&[u8]) -> usize,
+    fill: u8,
+  }
+
+  /// `skip_until_class_with::<Mixed>`, its `None` as `usize::MAX`.
+  fn skip_until_mixed_with(tier: Tier, input: &[u8]) -> usize {
+    memspan::skip_until_class_with::<Mixed>(tier, input).unwrap_or(usize::MAX)
+  }
+
+  /// `skip_until_class::<Mixed>`, its `None` as `usize::MAX`.
+  fn skip_until_mixed(input: &[u8]) -> usize {
+    memspan::skip_until_class::<Mixed>(input).unwrap_or(usize::MAX)
+  }
+
+  /// The four class scans: the two generic ones over `Mixed`, and the two RFC
+  /// 9110 classes.
+  const CLASS_SCANS: [ClassScan; 4] = [
+    ClassScan {
+      name: "skip_while_class::<Mixed>",
+      with: memspan::skip_while_class_with::<Mixed>,
+      original: memspan::skip_while_class::<Mixed>,
+      fill: b'a',
+    },
+    ClassScan {
+      name: "skip_until_class::<Mixed>",
+      with: skip_until_mixed_with,
+      original: skip_until_mixed,
+      fill: FILLER,
+    },
+    ClassScan {
+      name: "skip_tchar",
+      with: memspan::skip_tchar_with,
+      original: memspan::skip_tchar,
+      fill: b'a',
+    },
+    ClassScan {
+      name: "skip_field_content",
+      with: memspan::skip_field_content_with,
+      original: memspan::skip_field_content,
+      fill: b'a',
+    },
+  ];
+
+  /// The probe's counter for the kernels of a tier of `kind`.
+  fn counter_of(kind: TierKind) -> Counter {
+    match kind {
+      TierKind::Scalar => Counter::Scalar,
+      TierKind::Sse2 => Counter::Sse2,
+      TierKind::Avx2 => Counter::Avx2,
+      TierKind::Avx512 => Counter::Avx512,
+      TierKind::Neon => Counter::Neon,
+      TierKind::Simd128 => Counter::Simd128,
+      other => panic!("the probe has no counter for {other:?}"),
+    }
+  }
 
   /// The kernels each dispatch tier entered while `scans` ran, with no other
   /// test scanning.
@@ -647,7 +1280,8 @@ mod probe {
 
   /// Every `*_with` scan at `tier`, each over `LEN` bytes it walks to the end:
   /// the needle scans over the fill, which holds no needle, and over a run of
-  /// needles, and each prefix scan over its members.
+  /// needles, each prefix scan over its members, and each class scan over the
+  /// byte it walks past.
   fn every_scan(tier: Tier) {
     let fill = end_aligned(&[FILLER; LEN], 0);
     let run = end_aligned(&[b'"'; LEN], 0);
@@ -659,6 +1293,9 @@ mod probe {
     }
     for scan in &PREFIX_SCANS {
       black_box((scan.with)(tier, &prefix_input(scan, LEN, None)));
+    }
+    for scan in &CLASS_SCANS {
+      black_box((scan.with)(tier, &end_aligned(&[scan.fill; LEN], 0)));
     }
   }
 
@@ -701,8 +1338,6 @@ mod probe {
   #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
   #[test]
   fn a_tier_lowered_to_sse2_enters_sse2_kernels_and_no_wider_ones() {
-    use memspan::TierKind;
-
     let start = super::assumed()
       .last()
       .copied()
@@ -773,5 +1408,48 @@ mod probe {
       });
       assert_eq!(original, twin, "{name} against {name}_with at {current:?}");
     }
+    for scan in &CLASS_SCANS {
+      let name = scan.name;
+      let input = end_aligned(&[scan.fill; LEN], 0);
+      let original = kernels_entered(|| {
+        black_box((scan.original)(&input));
+      });
+      let twin = kernels_entered(|| {
+        black_box((scan.with)(current, &input));
+      });
+      assert_eq!(original, twin, "{name} without a tier and at {current:?}");
+    }
+  }
+
+  /// Each class scan, at each tier this host can hold, enters one kernel: its
+  /// tier's own. `LEN` bytes take every tier past its scalar arm, so a class
+  /// scan that ran a lower tier's kernel, or the scalar loop, shows here, which
+  /// the tests above, counting all scans together, would not.
+  #[test]
+  fn each_class_scan_enters_its_own_tiers_kernel() {
+    let tiers = super::tiers();
+    let mut checked = 0usize;
+    for &tier in &tiers {
+      let expected = counter_of(tier.kind());
+      for scan in &CLASS_SCANS {
+        let name = scan.name;
+        let input = end_aligned(&[scan.fill; LEN], 0);
+        let entered = kernels_entered(|| {
+          black_box((scan.with)(tier, &input));
+        });
+        for counter in Counter::ALL {
+          let count = entered[counter as usize];
+          assert_eq!(
+            count,
+            usize::from(counter == expected),
+            "{name} at {tier:?} entered {count} {} kernel(s)",
+            counter.name()
+          );
+        }
+        checked += 1;
+      }
+    }
+    println!("{checked} class scans, at {tiers:?}");
+    assert!(checked > 0, "no class scan ran");
   }
 }

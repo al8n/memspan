@@ -39,7 +39,10 @@ fn an_expectation_needs_the_probe() {
 
 #[cfg(memspan_tier_probe)]
 mod probe {
-  use memspan::__tier_probe::{self, TIERS, Tier};
+  use memspan::{
+    __tier_probe::{self, TIERS, Tier},
+    Class, ClassSpec,
+  };
 
   /// Under the narrowest vector gate of every tier (16 bytes), so each scan
   /// answers it from a scalar arm.
@@ -52,6 +55,16 @@ mod probe {
   memspan::skip_class! {
     /// Lowercase letters, digits and `_`, as a caller would define them.
     fn skip_word(bytes = [b'_'], ranges = [b'a'..=b'z', b'0'..=b'9']);
+  }
+
+  /// `skip_word`'s class as a `ClassSpec`, for the generic class scans.
+  struct Word;
+
+  impl ClassSpec for Word {
+    const CLASS: Class = match Class::new(b"_", &[(b'a', b'z'), (b'0', b'9')]) {
+      Some(class) => class,
+      None => panic!("a range of `Word` has lo > hi"),
+    };
   }
 
   /// `len` copies of `byte`, in a heap allocation of exactly `len` bytes.
@@ -216,6 +229,30 @@ mod probe {
       name: "skip_ascii_control",
       run: |len| {
         assert_eq!(memspan::skip_ascii_control(&run_of(0x7F, len)), len);
+      },
+    },
+    Scan {
+      name: "skip_while_class",
+      run: |len| {
+        assert_eq!(memspan::skip_while_class::<Word>(&run_of(b'a', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_until_class",
+      run: |len| {
+        assert_eq!(memspan::skip_until_class::<Word>(&run_of(b'.', len)), None);
+      },
+    },
+    Scan {
+      name: "skip_tchar",
+      run: |len| {
+        assert_eq!(memspan::skip_tchar(&run_of(b'a', len)), len);
+      },
+    },
+    Scan {
+      name: "skip_field_content",
+      run: |len| {
+        assert_eq!(memspan::skip_field_content(&run_of(b' ', len)), len);
       },
     },
     Scan {
