@@ -84,6 +84,8 @@ All class functions return the byte length of the longest matching prefix.
 | `skip_non_ascii` | `0x80`–`0xFF` |
 | `skip_ascii_graphic` | `0x21`–`0x7E` (printable non-space) |
 | `skip_ascii_control` | `0x00`–`0x1F`, `0x7F` |
+| `skip_tchar` | RFC 9110 `tchar`, the bytes of a token |
+| `skip_field_content` | RFC 9110 field-content: `\t`, `0x20`–`0x7E`, `0x80`–`0xFF` |
 
 ## Generic operations
 
@@ -152,9 +154,57 @@ The AVX-512 tier needs the Ice Lake set: AVX2, AVX-512F, AVX-512BW and
 AVX-512VBMI2. The earlier AVX-512 CPUs, which lower their clock under 512-bit
 work (Skylake-SP, Cascade Lake), run the AVX2 tier.
 
-## Custom classes with `skip_class!`
+## Byte classes
 
-Define your own byte class and get the same SIMD dispatch as the built-ins:
+A class is a type that implements `ClassSpec`. Its `CLASS` is a `Class`: some
+single bytes and some inclusive ranges, built by `Class::new`, which returns
+`None` for a range whose low end is above its high end, so the `match` below
+fails the build on one. Because the class is a type, each scan's kernels are
+compiled for it, and its compares become constants.
+
+`skip_while_class::<C>` returns the length of the leading run of bytes in `C`,
+and `skip_until_class::<C>` the index of the first byte in `C`:
+
+```rust
+use memspan::{Class, ClassSpec, skip_until_class, skip_while_class};
+
+struct Ident;
+
+impl ClassSpec for Ident {
+    const CLASS: Class = match Class::new(b"_", &[(b'a', b'z'), (b'A', b'Z'), (b'0', b'9')]) {
+        Some(class) => class,
+        None => panic!("a range has its low end above its high end"),
+    };
+}
+
+assert_eq!(skip_while_class::<Ident>(b"snake_case = 1"), 10);
+assert_eq!(skip_until_class::<Ident>(b"  = x1"), Some(4));
+assert_eq!(skip_until_class::<Ident>(b" = "), None);
+```
+
+`skip_tchar` and `skip_field_content` are two classes an HTTP parser needs:
+RFC 9110's `tchar`, the bytes of a token such as a field name or a method, and
+the bytes of field-content (HTAB, SP, VCHAR and obs-text), where a field value
+ends at the first other byte, CR and LF among them:
+
+```rust
+use memspan::{skip_field_content, skip_tchar};
+
+let line = b"Content-Type: text/html; charset=utf-8\r\n";
+let name = skip_tchar(line);
+assert_eq!(&line[..name], b"Content-Type");
+assert_eq!(line[name], b':');
+
+let rest = &line[name + 1..];
+let value = skip_field_content(rest);
+assert_eq!(&rest[..value], b" text/html; charset=utf-8");
+assert_eq!(&rest[value..], b"\r\n");
+```
+
+Each of the four has a `*_with` twin that takes a `Tier`.
+
+`skip_class!` is the shorthand: it writes the `ClassSpec` for you, and a
+function that runs `skip_while_class` with it.
 
 ```rust
 memspan::skip_class! {

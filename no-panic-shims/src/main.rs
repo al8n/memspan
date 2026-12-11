@@ -5,10 +5,14 @@
 //! defines, so the release build of this binary fails to link, and the error
 //! names the shim. The five needle scans are crossed with seven needle shapes,
 //! since a shape picks the mask code a scan runs; `contains_any_with`, which is
-//! `skip_until_with` and a comparison, takes one. Every shim takes its `Tier`,
-//! its input and its needles through `black_box`, so every dispatch arm is
-//! compiled into it and none can be folded away. No shim calls `Tier::detect`
-//! or `Tier::current`: no `*_with` scan may contain a detection call.
+//! `skip_until_with` and a comparison, takes one. The two generic class scans,
+//! `skip_while_class_with` and `skip_until_class_with`, take `ShimClass`, a
+//! class of both single bytes and ranges declared here, and the RFC 9110
+//! classes `skip_tchar_with` and `skip_field_content_with` are prefix scans
+//! like the other built-in classes. Every shim takes its `Tier`, its input and
+//! its needles through `black_box`, so every dispatch arm is compiled into it
+//! and none can be folded away. No shim calls `Tier::detect` or
+//! `Tier::current`: no `*_with` scan may contain a detection call.
 //!
 //! A link proves something only about the shims the linker was handed, so:
 //!
@@ -32,7 +36,7 @@
 
 use std::process::ExitCode;
 
-use memspan::Tier;
+use memspan::{Class, ClassSpec, Tier};
 
 /// One shim: `#[no_panic]` in a release build, never inlined, and its answer
 /// through `black_box`, so the call to it cannot be deleted.
@@ -47,8 +51,9 @@ macro_rules! shim {
   };
 }
 
-/// Declares a shim per needle scan and needle shape and one per prefix scan,
-/// then `SHIMS`, their names, and `call_every_shim`, which calls each of them.
+/// Declares a shim per needle scan and needle shape, one per prefix scan and
+/// one per class scan, then `SHIMS`, their names, and `call_every_shim`, which
+/// calls each of them.
 macro_rules! shims {
   (
     needles {
@@ -60,6 +65,9 @@ macro_rules! shims {
     }
     prefixes {
       $($prefix_shim:ident: $prefix_scan:ident),* $(,)?
+    }
+    classes {
+      $($class_shim:ident: $class_scan:ident::<$class:ty> -> $class_ret:ty),* $(,)?
     }
   ) => {
     $($(
@@ -78,10 +86,19 @@ macro_rules! shims {
       }
     )*
 
+    $(
+      shim! {
+        fn $class_shim(tier: Tier, input: &[u8]) -> $class_ret {
+          memspan::$class_scan::<$class>(tier, input)
+        }
+      }
+    )*
+
     /// Every shim's name, in declaration order.
     const SHIMS: &[&str] = &[
       $($(stringify!($needle_shim),)*)*
       $(stringify!($prefix_shim),)*
+      $(stringify!($class_shim),)*
     ];
 
     /// Calls every shim once, each argument through `black_box`, and returns
@@ -101,6 +118,12 @@ macro_rules! shims {
             ::std::hint::black_box(input),
           )),
         )*
+        $(
+          Answer::code($class_shim(
+            ::std::hint::black_box(tier),
+            ::std::hint::black_box(input),
+          )),
+        )*
       ]
     }
   };
@@ -114,6 +137,17 @@ const ARR9: [u8; 9] = *b"\"\\{}[]()<";
 const ARR15: [u8; 15] = *b"\"\\{}[]()<>;:,=+";
 const ARR16: [u8; 16] = *b"\"\\{}[]()<>;:,=+-";
 const SLICE: &[u8] = b"\"\\{";
+
+/// The class the generic class scans take: single bytes and ranges both, so
+/// each kernel runs both kinds of compare.
+struct ShimClass;
+
+impl ClassSpec for ShimClass {
+  const CLASS: Class = match Class::new(b"_-", &[(b'a', b'z'), (b'0', b'9')]) {
+    Some(class) => class,
+    None => panic!("a range of `ShimClass` has lo > hi"),
+  };
+}
 
 shims! {
   needles {
@@ -183,6 +217,12 @@ shims! {
     shim_skip_ascii_graphic: skip_ascii_graphic_with,
     shim_skip_ascii_control: skip_ascii_control_with,
     shim_skip_until_newline: skip_until_newline_with,
+    shim_skip_tchar: skip_tchar_with,
+    shim_skip_field_content: skip_field_content_with,
+  }
+  classes {
+    shim_skip_while_class: skip_while_class_with::<ShimClass> -> usize,
+    shim_skip_until_class: skip_until_class_with::<ShimClass> -> Option<usize>,
   }
 }
 

@@ -80,6 +80,8 @@ memspan = { version = "0.1", default-features = false }
 | `skip_non_ascii` | `0x80`–`0xFF` |
 | `skip_ascii_graphic` | `0x21`–`0x7E`（可打印非空格字符）|
 | `skip_ascii_control` | `0x00`–`0x1F`、`0x7F` |
+| `skip_tchar` | RFC 9110 的 `tchar`，即 token 的字节 |
+| `skip_field_content` | RFC 9110 的 field-content：`\t`、`0x20`–`0x7E`、`0x80`–`0xFF` |
 
 ## 通用操作
 
@@ -134,9 +136,48 @@ assert_eq!(skip_until_with(Tier::scalar(), b"Host: example.com", b':'), Some(4))
 
 AVX-512 层级需要 Ice Lake 特性集：AVX2、AVX-512F、AVX-512BW 和 AVX-512VBMI2。更早的 AVX-512 CPU（Skylake-SP、Cascade Lake）在 512 位负载下会降频，它们运行 AVX2 层级。
 
-## 使用 `skip_class!` 自定义字节类
+## 字节类
 
-定义自己的字节类，并获得与内置函数相同的 SIMD 分发能力：
+字节类是一个实现了 `ClassSpec` 的类型。它的 `CLASS` 是一个 `Class`：若干单个字节和若干闭区间，由 `Class::new` 构造。若某个区间的下界大于上界，`Class::new` 返回 `None`，所以下面的 `match` 会让这样的区间在编译期报错。由于字节类是类型，每个扫描的内核都会针对它编译，其中的比较都成为常量。
+
+`skip_while_class::<C>` 返回开头连续属于 `C` 的字节的长度，`skip_until_class::<C>` 返回第一个属于 `C` 的字节的下标：
+
+```rust
+use memspan::{Class, ClassSpec, skip_until_class, skip_while_class};
+
+struct Ident;
+
+impl ClassSpec for Ident {
+    const CLASS: Class = match Class::new(b"_", &[(b'a', b'z'), (b'A', b'Z'), (b'0', b'9')]) {
+        Some(class) => class,
+        None => panic!("a range has its low end above its high end"),
+    };
+}
+
+assert_eq!(skip_while_class::<Ident>(b"snake_case = 1"), 10);
+assert_eq!(skip_until_class::<Ident>(b"  = x1"), Some(4));
+assert_eq!(skip_until_class::<Ident>(b" = "), None);
+```
+
+`skip_tchar` 和 `skip_field_content` 是 HTTP 解析器需要的两个字节类：RFC 9110 的 `tchar`，即字段名、方法名这类 token 的字节；以及 field-content 的字节（HTAB、SP、VCHAR 和 obs-text），字段值在第一个不属于这些的字节（包括 CR 和 LF）处结束：
+
+```rust
+use memspan::{skip_field_content, skip_tchar};
+
+let line = b"Content-Type: text/html; charset=utf-8\r\n";
+let name = skip_tchar(line);
+assert_eq!(&line[..name], b"Content-Type");
+assert_eq!(line[name], b':');
+
+let rest = &line[name + 1..];
+let value = skip_field_content(rest);
+assert_eq!(&rest[..value], b" text/html; charset=utf-8");
+assert_eq!(&rest[value..], b"\r\n");
+```
+
+这四个扫描函数都有一个以 `Tier` 为参数的 `*_with` 版本。
+
+`skip_class!` 是简写：它替你写出 `ClassSpec`，以及一个用它运行 `skip_while_class` 的函数。
 
 ```rust
 memspan::skip_class! {

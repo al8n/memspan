@@ -232,12 +232,22 @@ jobs:
   # Informational: `continue-on-error` keeps any failure here out of the
   # workflow's result, and the table holds no threshold. A dispatch on `main`
   # compares a commit with itself, which shows this runner's noise floor.
+  #
+  # Both sides run at most AVX2. A base from before `Tier` takes the AVX-512
+  # kernels on AVX-512BW alone, and its `skip_class!` never takes them, while
+  # the head needs the Ice Lake set; so on a runner with AVX-512 a row could
+  # compare two tiers rather than two revisions. Pinned, each row runs one tier
+  # on both sides, and `skip_class_macro` compares `skip_class!` with the
+  # base's own macro at the AVX2 tier, which a change to the macro must not
+  # lose against.
   ab:
     name: ab-ubuntu-x86_64
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 120
+    env:
+      RUSTFLAGS: --cfg memspan_disable_avx512
     steps:
       - uses: actions/checkout@v7
         with:
@@ -248,6 +258,16 @@ jobs:
 
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
+
+      # Without AVX2 both sides would run their 128-bit kernels, and the table
+      # would say nothing about the AVX2 tier.
+      - name: Require AVX2, the tier both sides are pinned to
+        shell: bash
+        run: |
+          if ! missing="$(bash ci/cpu_tier.sh missing avx2)"; then
+            echo "::error::this runner reports no ${missing:-flags line}, so the A/B cannot run at AVX2"
+            exit 1
+          fi
 
       - name: Run the benches on the merge-base and on the head
         shell: bash
@@ -263,7 +283,7 @@ jobs:
       - name: Compare the head with the base
         shell: bash
         run: |
-          host="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs)"
+          host="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs), at most AVX2"
           python3 ci/ab_compare.py --criterion-home "$RUNNER_TEMP/ab/criterion" \
             --base-rev "$AB_BASE_REV" --head-rev "$(git rev-parse HEAD)" --host "$host" \
             | tee -a "$GITHUB_STEP_SUMMARY"
