@@ -323,6 +323,12 @@ jobs:
           # SSE2 disabled under the AVX2 tier: inputs shorter than its chunk run
           # scalar, so the probe admits no SSE2 kernel at all.
           probe avx2 "--cfg memspan_disable_avx512 --cfg memspan_disable_sse2"
+          # And tests/tiers.rs under the same knob: its lowered SSE2 tier takes
+          # every dispatcher's hand-off, so all five scalar arms run.
+          echo "::group::tests/tiers.rs under memspan_disable_sse2"
+          RUSTFLAGS="-Dwarnings --cfg memspan_tier_probe --cfg memspan_disable_avx512 --cfg memspan_disable_sse2" \
+            cargo test --test tiers --target x86_64-unknown-linux-gnu
+          echo "::endgroup::"
           best="$(bash ci/cpu_tier.sh best)"
           probe "$best" ""
       # An SSE2 leg whose AVX2 pin is misspelt `memspan_disable_avx22`.

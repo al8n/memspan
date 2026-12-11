@@ -895,6 +895,7 @@ memspan::skip_class! {
 /// name the macro also uses for the type it generates.
 #[test]
 fn skip_class_byte_expressions_see_the_callers_names() {
+  let _guard = lock();
   assert_eq!(macro_callers_names(b",;,;x"), 4);
   assert_eq!(macro_callers_names(b"x,"), 0);
   assert_eq!(macro_callers_names(b""), 0);
@@ -912,6 +913,7 @@ memspan::skip_class! {
 /// `let mut` included: the expansion makes each one its own inline `const`.
 #[test]
 fn skip_class_takes_a_block_byte_expression() {
+  let _guard = lock();
   assert_eq!(macro_block_byte(b"bbba"), 3);
   assert_eq!(macro_block_byte(b"a"), 0);
 }
@@ -927,10 +929,11 @@ mod caller_constant_named_class {
   }
 }
 
-/// The expansion binds no name, so a caller's constant named `class` changes
-/// nothing.
+/// The expansion binds no pattern name of its own beyond `input`, so a caller's
+/// constant named `class` changes nothing.
 #[test]
 fn skip_class_ignores_a_callers_class_constant() {
+  let _guard = lock();
   assert_eq!(
     caller_constant_named_class::macro_beside_a_class_constant(b"xxy"),
     2

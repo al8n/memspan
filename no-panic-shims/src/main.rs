@@ -46,6 +46,9 @@ macro_rules! shim {
     #[cfg_attr(not(debug_assertions), no_panic::no_panic)]
     #[inline(never)]
     fn $name($($arg: $ty),*) -> $ret {
+      // The shim's own name, through `black_box`: no two shims compile to the
+      // same code, so LLVM merges none of them away and each keeps its symbol.
+      ::std::hint::black_box(::core::stringify!($name));
       ::std::hint::black_box($body)
     }
   };
