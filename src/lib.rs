@@ -17,6 +17,9 @@ pub mod utils;
 
 mod needles;
 
+mod tier;
+pub use tier::{Tier, TierKind};
+
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon_safe;
 
