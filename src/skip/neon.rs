@@ -340,8 +340,6 @@ pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < NEON_CHUNK_SIZE {
     return input
@@ -352,6 +350,8 @@ where
   let mut count = 0usize;
   let mut cur = 0;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * NEON_CHUNK_SIZE <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
       return super::cold_count_matches(input, &needles);
@@ -392,8 +392,6 @@ pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < NEON_CHUNK_SIZE {
     let mut last = None;
@@ -407,6 +405,8 @@ where
   let mut last: Option<usize> = None;
   let mut cur = 0;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * NEON_CHUNK_SIZE <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
       return super::cold_find_last(input, &needles);
@@ -455,8 +455,6 @@ pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
 
   // Precondition normally enforced by the dispatcher; kept as a defensive
@@ -478,6 +476,8 @@ where
 
   let mut cur: usize = NEON_CHUNK_SIZE;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   // 2× unrolled main loop: OR both 16-byte hit masks; one vget_lane_u64
   // covers 32 bytes, halving the SIMD→GPR transfer cost on the no-hit path.
   while cur + 2 * NEON_CHUNK_SIZE <= len {
@@ -540,8 +540,6 @@ pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
 
   // Precondition normally enforced by the dispatcher; kept as a defensive
@@ -563,6 +561,8 @@ where
 
   let mut cur: usize = NEON_CHUNK_SIZE;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   // 2× unrolled: AND both match masks; if the AND is all-ones both chunks are
   // clean. One vget_lane_u64 covers 32 bytes on the hot all-match path.
   while cur + 2 * NEON_CHUNK_SIZE <= len {

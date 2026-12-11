@@ -281,8 +281,6 @@ pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < CHUNK {
     return input
@@ -293,6 +291,8 @@ where
   let mut count = 0usize;
   let mut cur = 0;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::cold_count_matches(input, &needles);
@@ -332,8 +332,6 @@ pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < CHUNK {
     let mut last = None;
@@ -347,6 +345,8 @@ where
   let mut last: Option<usize> = None;
   let mut cur = 0;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::cold_find_last(input, &needles);
@@ -397,8 +397,6 @@ pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < CHUNK {
     return needles.tail_find(input);
@@ -409,6 +407,8 @@ where
 
   let mut cur = CHUNK;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::cold_tail_find(input, &needles);
@@ -462,8 +462,6 @@ pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
   let len = input.len();
   if len < CHUNK {
     return needles.prefix_len(input);
@@ -475,6 +473,8 @@ where
 
   let mut cur = CHUNK;
 
+  // The needle set, read once for every chunk this call scans.
+  let set = NeedleSet::of(&needles);
   while cur + 2 * CHUNK <= len {
     let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
       return super::cold_prefix_len(input, &needles);
