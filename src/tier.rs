@@ -121,7 +121,8 @@ impl Kind {
   }
 
   /// A nonzero code for the detection cache, where 0 means "not detected yet".
-  #[cfg(feature = "std")]
+  /// The cache exists only where detection runs at run time.
+  #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
   const fn code(self) -> u8 {
     match self.tier_kind() {
       TierKind::Scalar => 1,
@@ -135,7 +136,7 @@ impl Kind {
 
   /// The kind [`code`](Self::code) gave `code`, or `None` for 0 or any code
   /// this build never stores.
-  #[cfg(feature = "std")]
+  #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
   const fn from_code(code: u8) -> Option<Kind> {
     let kind = match code {
       1 => TierKind::Scalar,
@@ -172,6 +173,7 @@ const fn features(kind: TierKind) -> u8 {
 
 impl Tier {
   /// The scalar tier, which needs no target feature and runs everywhere.
+  #[inline]
   pub const fn scalar() -> Tier {
     Tier(Kind::Scalar)
   }
@@ -182,6 +184,7 @@ impl Tier {
   /// hosted x86_64 target it is SSE2, and higher under `-C target-cpu` or
   /// `-C target-feature`. On x86_64-unknown-none, which has no SSE2, it is
   /// scalar.
+  #[inline]
   pub const fn baseline() -> Tier {
     Tier(baseline_kind())
   }
@@ -197,6 +200,7 @@ impl Tier {
   /// answer.
   #[cfg(feature = "std")]
   #[cfg_attr(docsrs, doc(cfg(feature = "std")))]
+  #[inline]
   pub fn detect() -> Tier {
     Tier(detect_kind())
   }
@@ -205,24 +209,22 @@ impl Tier {
   /// under `std`, cached after the first call, and [`baseline`](Self::baseline)
   /// otherwise.
   ///
-  /// Take it once and pass it to the `*_with` scans to keep the detection out
+  /// Only x86_64 with `std` asks the CPU at run time; there the answer is a
+  /// cached atomic load after the first call. Every other build's detection is
+  /// its baseline, so this is a compile-time constant and costs a scan nothing.
+  ///
+  /// Take it once and pass it to the `*_with` scans to keep even the load out
   /// of a hot loop.
+  #[inline]
   pub fn current() -> Tier {
-    #[cfg(feature = "std")]
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
     {
-      use core::sync::atomic::{AtomicU8, Ordering};
-
-      // Relaxed is enough: every thread computes the same kind, and the cache
-      // only saves the work.
-      static CACHE: AtomicU8 = AtomicU8::new(0);
-      if let Some(kind) = Kind::from_code(CACHE.load(Ordering::Relaxed)) {
+      if let Some(kind) = Kind::from_code(DETECTED.load(core::sync::atomic::Ordering::Relaxed)) {
         return Tier(kind);
       }
-      let kind = detect_kind();
-      CACHE.store(kind.code(), Ordering::Relaxed);
-      Tier(kind)
+      Tier(detect_and_cache())
     }
-    #[cfg(not(feature = "std"))]
+    #[cfg(not(all(feature = "std", target_arch = "x86_64", target_feature = "sse2")))]
     {
       Tier(baseline_kind())
     }
@@ -256,6 +258,7 @@ impl Tier {
   }
 
   /// Which tier this is.
+  #[inline]
   pub const fn kind(self) -> TierKind {
     self.0.tier_kind()
   }
@@ -269,6 +272,7 @@ impl Tier {
   ///
   /// It can only lower a tier, so it is safe: the result proves less than
   /// `self` does.
+  #[inline]
   pub const fn at_most(self, max: TierKind) -> Tier {
     let have = features(self.kind());
     let want = features(max);
@@ -380,6 +384,23 @@ const fn baseline_kind() -> Kind {
 /// AVX2. A `memspan_disable_sse2` leaves the AVX2 and AVX-512 tiers in place;
 /// their dispatchers then send inputs shorter than their own chunk to the
 /// scalar path rather than to SSE2, so no SSE2 kernel runs at any tier.
+/// [`Tier::current`]'s cache of [`detect_kind`]: a [`Kind`] code, or 0 before
+/// the first call. Relaxed is enough: every thread computes the same kind, and
+/// the cache only saves the work.
+#[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
+static DETECTED: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// [`Tier::current`]'s first call: asks the CPU and caches the answer. Out of
+/// line, so the inlined [`Tier::current`] is a load and a branch.
+#[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline(never)]
+fn detect_and_cache() -> Kind {
+  let kind = detect_kind();
+  DETECTED.store(kind.code(), core::sync::atomic::Ordering::Relaxed);
+  kind
+}
+
 #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
 fn detect_kind() -> Kind {
   if cfg!(memspan_force_scalar) {
@@ -516,7 +537,7 @@ mod tests {
     }
   }
 
-  #[cfg(feature = "std")]
+  #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
   #[test]
   fn the_cache_code_round_trips_and_zero_is_empty() {
     assert_eq!(Kind::from_code(0), None);
