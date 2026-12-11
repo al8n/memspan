@@ -46,13 +46,13 @@ pub mod __macro {
   #[cfg(target_arch = "aarch64")]
   pub use core::arch::aarch64::{uint8x16_t, vceqq_u8, vdupq_n_u8, vld1q_u8, vorrq_u8};
 
-  // ── x86 / SSE4.2 ─────────────────────────────────────────────────────────
+  // ── x86 / SSE2 ─────────────────────────────────────────────────────────
 
-  /// Width of the SSE4.2 and WASM SIMD128 chunks.
+  /// Width of the SSE2 and WASM SIMD128 chunks.
   pub const SSE_CHUNK_SIZE: usize = 16;
 
   #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
-  pub use crate::utils::sse42_available;
+  pub use crate::utils::sse2_available;
 
   #[cfg(target_arch = "x86")]
   pub use core::arch::x86::{
@@ -107,8 +107,8 @@ pub mod __tier_probe {
   pub enum Tier {
     /// The scalar loops.
     Scalar,
-    /// The SSE4.2 kernels, on x86 and x86_64.
-    Sse42,
+    /// The SSE2 kernels, on x86 and x86_64.
+    Sse2,
     /// The AVX2 kernels, on x86_64.
     Avx2,
     /// The AVX-512BW kernels, on x86_64.
@@ -123,7 +123,7 @@ pub mod __tier_probe {
     /// Every tier, in counter order.
     pub const ALL: [Tier; TIERS] = [
       Tier::Scalar,
-      Tier::Sse42,
+      Tier::Sse2,
       Tier::Avx2,
       Tier::Avx512,
       Tier::Neon,
@@ -134,7 +134,7 @@ pub mod __tier_probe {
     pub const fn name(self) -> &'static str {
       match self {
         Tier::Scalar => "scalar",
-        Tier::Sse42 => "sse42",
+        Tier::Sse2 => "sse2",
         Tier::Avx2 => "avx2",
         Tier::Avx512 => "avx512",
         Tier::Neon => "neon",
@@ -195,7 +195,7 @@ macro_rules! __tier_probe_hit {
 /// Define a custom `skip_*` function for an ASCII byte class, generating the
 /// same scalar fallback + SIMD loop the built-in [`skip::skip_digits`],
 /// [`skip::skip_whitespace`], etc. use internally. On x86/x86_64 the
-/// generated function dispatches through AVX2 (256-bit) → SSE4.2 (128-bit)
+/// generated function dispatches through AVX2 (256-bit) → SSE2 (128-bit)
 /// → scalar; on aarch64 through NEON; on wasm32 through SIMD128.
 ///
 /// The generated function returns the length of the leading prefix where
@@ -327,8 +327,8 @@ macro_rules! skip_class {
 
       #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
       {
-        if $crate::__macro::sse42_available() {
-          $crate::__tier_probe_hit!(Sse42);
+        if $crate::__macro::sse2_available() {
+          $crate::__tier_probe_hit!(Sse2);
           return unsafe { sse_path(input) };
         }
       }
@@ -412,7 +412,7 @@ macro_rules! skip_class {
       }
 
       #[cfg(all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2"))]
-      #[target_feature(enable = "sse4.1")]
+      #[target_feature(enable = "sse2")]
       unsafe fn sse_path(input: &[u8]) -> usize {
         use $crate::__macro::{
           SSE_CHUNK_SIZE as CHUNK,
@@ -420,7 +420,7 @@ macro_rules! skip_class {
           _mm_movemask_epi8, _mm_or_si128, _mm_set1_epi8, _mm_setzero_si128, _mm_sub_epi8,
         };
 
-        #[target_feature(enable = "sse4.1")]
+        #[target_feature(enable = "sse2")]
         unsafe fn mask(chunk: __m128i) -> __m128i {
           let mut acc = unsafe { _mm_setzero_si128() };
           $( $(

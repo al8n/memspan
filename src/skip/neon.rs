@@ -62,7 +62,7 @@ const NEON_CHUNK_SIZE: usize = 16;
 /// long-run population — the shape the threshold was tuned for — moves by less
 /// than round-to-round noise, so the trade costs it nothing.
 ///
-/// The same unrolling happens in the SSE4.2, AVX2 and AVX-512 kernels. The two
+/// The same unrolling happens in the SSE2, AVX2 and AVX-512 kernels. The two
 /// x86 tiers have since been measured by `.github/workflows/probe-sweep.yml`
 /// on an EPYC 7763 and now ship 8 as well, for the same reason and on the same
 /// kind of evidence; their `CLASS_PROBE` constants carry the numbers. AVX-512

@@ -1,10 +1,10 @@
-//! SSE4.2 (128-bit) implementations of `skip_until`, `skip_while`, and the
+//! SSE2 (128-bit) implementations of `skip_until`, `skip_while`, and the
 //! specialized ASCII-class scanners.
 //!
 //! Every kernel here is a safe `#[target_feature]` function. Calling one from
 //! code without that feature still takes `unsafe`, so the dispatcher in
-//! `skip/mod.rs` makes each call behind a runtime `sse42_available()` check
-//! and states it. Every vector load goes through `load_at` or `load_last`,
+//! `skip/mod.rs` makes each call behind the SSE2 check it states. Every
+//! vector load goes through `load_at` or `load_last`,
 //! which bounds-check it.
 //!
 //! **Position extraction.** Unlike the NEON path (which uses the
@@ -68,7 +68,7 @@ const _: () = assert!(CLASS_PROBE > 0 && CLASS_PROBE <= CHUNK);
 
 const _: () = assert!(
   super::CLASS_PROBE_OVERRIDE != 0 || CLASS_PROBE == 8,
-  "SSE4.2 ships an 8-byte ASCII-class probe. Widening it reverts a measured \
+  "SSE2 ships an 8-byte ASCII-class probe. Widening it reverts a measured \
    narrowing that no test in this crate can fail on, so it fails here instead. \
    The sweep table that chose 8 is in `CLASS_PROBE`'s doc comment above; moving \
    this number means editing that comment in the same commit."
@@ -81,7 +81,7 @@ const _: () = assert!(
 /// 2. `min(x, hi-lo)` clamps in-range values to themselves, out-of-range to `hi-lo`
 /// 3. `cmpeq(x, min)` is 0xFF only where `x ≤ hi-lo`, i.e. byte ∈ [lo, hi]
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 pub(crate) fn range_mask(chunk: __m128i, lo: u8, hi: u8) -> __m128i {
   let x = _mm_sub_epi8(chunk, _mm_set1_epi8(lo as i8));
   let limit = _mm_set1_epi8(hi.wrapping_sub(lo) as i8);
@@ -91,25 +91,25 @@ pub(crate) fn range_mask(chunk: __m128i, lo: u8, hi: u8) -> __m128i {
 // ── per-class mask functions ─────────────────────────────────────────────────
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn binary_mask(c: __m128i) -> __m128i {
   range_mask(c, b'0', b'1')
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn octal_digit_mask(c: __m128i) -> __m128i {
   range_mask(c, b'0', b'7')
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn digit_mask(c: __m128i) -> __m128i {
   range_mask(c, b'0', b'9')
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn hex_digit_mask(c: __m128i) -> __m128i {
   let digit = digit_mask(c);
   let lower = _mm_or_si128(c, _mm_set1_epi8(0x20u8 as i8));
@@ -128,26 +128,26 @@ fn whitespace_mask(c: __m128i) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn alpha_mask(c: __m128i) -> __m128i {
   let lower = _mm_or_si128(c, _mm_set1_epi8(0x20u8 as i8));
   range_mask(lower, b'a', b'z')
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn alphanumeric_mask(c: __m128i) -> __m128i {
   _mm_or_si128(alpha_mask(c), digit_mask(c))
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn ident_start_mask(c: __m128i) -> __m128i {
   _mm_or_si128(alpha_mask(c), _mm_cmpeq_epi8(c, _mm_set1_epi8(b'_' as i8)))
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn ident_mask(c: __m128i) -> __m128i {
   _mm_or_si128(
     alphanumeric_mask(c),
@@ -156,37 +156,37 @@ fn ident_mask(c: __m128i) -> __m128i {
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn lower_mask(c: __m128i) -> __m128i {
   range_mask(c, b'a', b'z')
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn upper_mask(c: __m128i) -> __m128i {
   range_mask(c, b'A', b'Z')
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn ascii_mask(c: __m128i) -> __m128i {
   range_mask(c, 0x00, 0x7F)
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn non_ascii_mask(c: __m128i) -> __m128i {
   range_mask(c, 0x80, 0xFF)
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn ascii_graphic_mask(c: __m128i) -> __m128i {
   range_mask(c, 0x21, 0x7E)
 }
 
 #[inline]
-#[target_feature(enable = "sse4.1")]
+#[target_feature(enable = "sse2")]
 fn ascii_control_mask(c: __m128i) -> __m128i {
   let ctrl = range_mask(c, 0x00, 0x1F);
   let del = _mm_cmpeq_epi8(c, _mm_set1_epi8(0x7F_u8 as i8));
@@ -298,19 +298,19 @@ macro_rules! skip_ascii_class {
   };
 }
 
-skip_ascii_class!(skip_binary, prefix_len_binary, binary_mask, "sse4.1");
+skip_ascii_class!(skip_binary, prefix_len_binary, binary_mask, "sse2");
 skip_ascii_class!(
   skip_octal_digits,
   prefix_len_octal_digits,
   octal_digit_mask,
-  "sse4.1"
+  "sse2"
 );
-skip_ascii_class!(skip_digits, prefix_len_digits, digit_mask, "sse4.1");
+skip_ascii_class!(skip_digits, prefix_len_digits, digit_mask, "sse2");
 skip_ascii_class!(
   skip_hex_digits,
   prefix_len_hex_digits,
   hex_digit_mask,
-  "sse4.1"
+  "sse2"
 );
 skip_ascii_class!(
   skip_whitespace,
@@ -318,46 +318,41 @@ skip_ascii_class!(
   whitespace_mask,
   "sse2"
 );
-skip_ascii_class!(skip_alpha, prefix_len_alpha, alpha_mask, "sse4.1");
+skip_ascii_class!(skip_alpha, prefix_len_alpha, alpha_mask, "sse2");
 skip_ascii_class!(
   skip_alphanumeric,
   prefix_len_alphanumeric,
   alphanumeric_mask,
-  "sse4.1"
+  "sse2"
 );
 skip_ascii_class!(
   skip_ident_start,
   prefix_len_ident_start,
   ident_start_mask,
-  "sse4.1"
+  "sse2"
 );
-skip_ascii_class!(skip_ident, prefix_len_ident, ident_mask, "sse4.1");
-skip_ascii_class!(skip_lower, prefix_len_lower, lower_mask, "sse4.1");
-skip_ascii_class!(skip_upper, prefix_len_upper, upper_mask, "sse4.1");
-skip_ascii_class!(skip_ascii, prefix_len_ascii, ascii_mask, "sse4.1");
-skip_ascii_class!(
-  skip_non_ascii,
-  prefix_len_non_ascii,
-  non_ascii_mask,
-  "sse4.1"
-);
+skip_ascii_class!(skip_ident, prefix_len_ident, ident_mask, "sse2");
+skip_ascii_class!(skip_lower, prefix_len_lower, lower_mask, "sse2");
+skip_ascii_class!(skip_upper, prefix_len_upper, upper_mask, "sse2");
+skip_ascii_class!(skip_ascii, prefix_len_ascii, ascii_mask, "sse2");
+skip_ascii_class!(skip_non_ascii, prefix_len_non_ascii, non_ascii_mask, "sse2");
 skip_ascii_class!(
   skip_ascii_graphic,
   prefix_len_ascii_graphic,
   ascii_graphic_mask,
-  "sse4.1"
+  "sse2"
 );
 skip_ascii_class!(
   skip_ascii_control,
   prefix_len_ascii_control,
   ascii_control_mask,
-  "sse4.1"
+  "sse2"
 );
 
 // ── count_matches / find_last ────────────────────────────────────────────────
 
 #[inline]
-#[target_feature(enable = "sse4.2")]
+#[target_feature(enable = "sse2")]
 pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
@@ -409,7 +404,7 @@ where
 }
 
 #[inline]
-#[target_feature(enable = "sse4.2")]
+#[target_feature(enable = "sse2")]
 pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
@@ -475,7 +470,7 @@ where
 // ── generic skip_until / skip_while ─────────────────────────────────────────
 
 #[inline]
-#[target_feature(enable = "sse4.2")]
+#[target_feature(enable = "sse2")]
 pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
@@ -541,7 +536,7 @@ where
 }
 
 #[inline]
-#[target_feature(enable = "sse4.2")]
+#[target_feature(enable = "sse2")]
 pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,

@@ -10,13 +10,13 @@ pub(crate) mod neon;
   any(target_arch = "x86", target_arch = "x86_64"),
   target_feature = "sse2"
 ))]
-use crate::utils::sse42_available;
+use crate::utils::sse2_available;
 
 #[cfg(all(
   any(target_arch = "x86", target_arch = "x86_64"),
   target_feature = "sse2"
 ))]
-pub(crate) mod sse42;
+pub(crate) mod sse2;
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use crate::utils::{avx2_available, avx512bw_available};
@@ -308,7 +308,7 @@ pub(crate) const fn class_probe(default: usize, chunk: usize) -> usize {
 
   // Clamp rather than reject, so one sweep value can be handed to every
   // backend at once: `64` means "a whole chunk" on AVX-512 and stays 16 on
-  // SSE4.2 instead of failing the build.
+  // SSE2 instead of failing the build.
   if probe > chunk { chunk } else { probe }
 }
 
@@ -343,12 +343,12 @@ fn dispatch_skip_until_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usi
     // the kernel is compiled with.
     return unsafe { avx2::skip_until(input, needles) };
   }
-  if sse42_available() {
+  if sse2_available() {
     #[cfg(memspan_tier_probe)]
-    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
-    // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+    // SAFETY: `sse2_available()` returned true above, so the CPU has SSE2, which
     // covers every feature the SSE kernels are compiled with.
-    return unsafe { sse42::skip_until(input, needles) };
+    return unsafe { sse2::skip_until(input, needles) };
   }
   #[cfg(memspan_tier_probe)]
   crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -384,12 +384,12 @@ fn dispatch_skip_while_x86<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
     // the kernel is compiled with.
     return unsafe { avx2::skip_while(input, needles) };
   }
-  if sse42_available() {
+  if sse2_available() {
     #[cfg(memspan_tier_probe)]
-    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
-    // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+    // SAFETY: `sse2_available()` returned true above, so the CPU has SSE2, which
     // covers every feature the SSE kernels are compiled with.
-    return unsafe { sse42::skip_while(input, needles) };
+    return unsafe { sse2::skip_while(input, needles) };
   }
   #[cfg(memspan_tier_probe)]
   crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -520,12 +520,12 @@ fn dispatch_count_matches_x86<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
       return unsafe { avx2::count_matches(input, needles) };
     }
   }
-  if sse42_available() {
+  if sse2_available() {
     #[cfg(memspan_tier_probe)]
-    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
-    // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+    // SAFETY: `sse2_available()` returned true above, so the CPU has SSE2, which
     // covers every feature the SSE kernels are compiled with.
-    return unsafe { sse42::count_matches(input, needles) };
+    return unsafe { sse2::count_matches(input, needles) };
   }
   #[cfg(memspan_tier_probe)]
   crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -555,12 +555,12 @@ fn dispatch_find_last_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
       return unsafe { avx2::find_last(input, needles) };
     }
   }
-  if sse42_available() {
+  if sse2_available() {
     #[cfg(memspan_tier_probe)]
-    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
-    // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+    // SAFETY: `sse2_available()` returned true above, so the CPU has SSE2, which
     // covers every feature the SSE kernels are compiled with.
-    return unsafe { sse42::find_last(input, needles) };
+    return unsafe { sse2::find_last(input, needles) };
   }
   #[cfg(memspan_tier_probe)]
   crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -573,7 +573,7 @@ fn dispatch_find_last_x86<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
   target_feature = "sse2"
 ))]
 macro_rules! x86_class_dispatch {
-  ($input:expr, $scalar:ident, $sse42_fn:path, $avx2_fn:path, $avx512_fn:path) => {{
+  ($input:expr, $scalar:ident, $sse2_fn:path, $avx2_fn:path, $avx512_fn:path) => {{
     #[cfg(target_arch = "x86_64")]
     if avx512bw_available() {
       if $input.len() >= 64 {
@@ -597,12 +597,12 @@ macro_rules! x86_class_dispatch {
       // the kernel is compiled with.
       return unsafe { $avx2_fn($input) };
     }
-    if sse42_available() {
+    if sse2_available() {
       #[cfg(memspan_tier_probe)]
-      crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse42);
-      // SAFETY: `sse42_available()` returned true above, so the CPU has SSE4.2, which
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+      // SAFETY: `sse2_available()` returned true above, so the CPU has SSE2, which
       // covers every feature the SSE kernels are compiled with.
-      return unsafe { $sse42_fn($input) };
+      return unsafe { $sse2_fn($input) };
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -612,7 +612,7 @@ macro_rules! x86_class_dispatch {
 
 /// Returns the index of the first byte in `input` that matches any of `needles`.
 ///
-/// Dispatches to AVX-512BW / AVX2 / SSE4.2 (x86_64), NEON (aarch64), or
+/// Dispatches to AVX-512BW / AVX2 / SSE2 (x86_64), NEON (aarch64), or
 /// WASM SIMD128 (wasm32) depending on what the CPU supports at runtime.
 /// Falls back to a scalar loop on unsupported targets or when SIMD is
 /// disabled via `memspan_force_scalar`.
@@ -820,7 +820,7 @@ pub fn skip_binary(input: &[u8]) -> usize {
       prefix_len_binary(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_binary, sse42::skip_binary, avx2::skip_binary, avx512::skip_binary)
+      x86_class_dispatch!(input, prefix_len_binary, sse2::skip_binary, avx2::skip_binary, avx512::skip_binary)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -866,7 +866,7 @@ pub fn skip_digits(input: &[u8]) -> usize {
       prefix_len_digits(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_digits, sse42::skip_digits, avx2::skip_digits, avx512::skip_digits)
+      x86_class_dispatch!(input, prefix_len_digits, sse2::skip_digits, avx2::skip_digits, avx512::skip_digits)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -912,7 +912,7 @@ pub fn skip_hex_digits(input: &[u8]) -> usize {
       prefix_len_hex_digits(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_hex_digits, sse42::skip_hex_digits, avx2::skip_hex_digits, avx512::skip_hex_digits)
+      x86_class_dispatch!(input, prefix_len_hex_digits, sse2::skip_hex_digits, avx2::skip_hex_digits, avx512::skip_hex_digits)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -958,7 +958,7 @@ pub fn skip_octal_digits(input: &[u8]) -> usize {
       prefix_len_octal_digits(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_octal_digits, sse42::skip_octal_digits, avx2::skip_octal_digits, avx512::skip_octal_digits)
+      x86_class_dispatch!(input, prefix_len_octal_digits, sse2::skip_octal_digits, avx2::skip_octal_digits, avx512::skip_octal_digits)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -1004,7 +1004,7 @@ pub fn skip_whitespace(input: &[u8]) -> usize {
       prefix_len_whitespace(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_whitespace, sse42::skip_whitespace, avx2::skip_whitespace, avx512::skip_whitespace)
+      x86_class_dispatch!(input, prefix_len_whitespace, sse2::skip_whitespace, avx2::skip_whitespace, avx512::skip_whitespace)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -1050,7 +1050,7 @@ pub fn skip_alpha(input: &[u8]) -> usize {
       prefix_len_alpha(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_alpha, sse42::skip_alpha, avx2::skip_alpha, avx512::skip_alpha)
+      x86_class_dispatch!(input, prefix_len_alpha, sse2::skip_alpha, avx2::skip_alpha, avx512::skip_alpha)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -1096,7 +1096,7 @@ pub fn skip_alphanumeric(input: &[u8]) -> usize {
       prefix_len_alphanumeric(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_alphanumeric, sse42::skip_alphanumeric, avx2::skip_alphanumeric, avx512::skip_alphanumeric)
+      x86_class_dispatch!(input, prefix_len_alphanumeric, sse2::skip_alphanumeric, avx2::skip_alphanumeric, avx512::skip_alphanumeric)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -1142,7 +1142,7 @@ pub fn skip_ident_start(input: &[u8]) -> usize {
       prefix_len_ident_start(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_ident_start, sse42::skip_ident_start, avx2::skip_ident_start, avx512::skip_ident_start)
+      x86_class_dispatch!(input, prefix_len_ident_start, sse2::skip_ident_start, avx2::skip_ident_start, avx512::skip_ident_start)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -1188,7 +1188,7 @@ pub fn skip_ident(input: &[u8]) -> usize {
       prefix_len_ident(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_ident, sse42::skip_ident, avx2::skip_ident, avx512::skip_ident)
+      x86_class_dispatch!(input, prefix_len_ident, sse2::skip_ident, avx2::skip_ident, avx512::skip_ident)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -1234,7 +1234,7 @@ pub fn skip_lower(input: &[u8]) -> usize {
       prefix_len_lower(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_lower, sse42::skip_lower, avx2::skip_lower, avx512::skip_lower)
+      x86_class_dispatch!(input, prefix_len_lower, sse2::skip_lower, avx2::skip_lower, avx512::skip_lower)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -1280,7 +1280,7 @@ pub fn skip_upper(input: &[u8]) -> usize {
       prefix_len_upper(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_upper, sse42::skip_upper, avx2::skip_upper, avx512::skip_upper)
+      x86_class_dispatch!(input, prefix_len_upper, sse2::skip_upper, avx2::skip_upper, avx512::skip_upper)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -1326,7 +1326,7 @@ pub fn skip_ascii(input: &[u8]) -> usize {
       prefix_len_ascii(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_ascii, sse42::skip_ascii, avx2::skip_ascii, avx512::skip_ascii)
+      x86_class_dispatch!(input, prefix_len_ascii, sse2::skip_ascii, avx2::skip_ascii, avx512::skip_ascii)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -1372,7 +1372,7 @@ pub fn skip_non_ascii(input: &[u8]) -> usize {
       prefix_len_non_ascii(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_non_ascii, sse42::skip_non_ascii, avx2::skip_non_ascii, avx512::skip_non_ascii)
+      x86_class_dispatch!(input, prefix_len_non_ascii, sse2::skip_non_ascii, avx2::skip_non_ascii, avx512::skip_non_ascii)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -1419,7 +1419,7 @@ pub fn skip_ascii_graphic(input: &[u8]) -> usize {
       prefix_len_ascii_graphic(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_ascii_graphic, sse42::skip_ascii_graphic, avx2::skip_ascii_graphic, avx512::skip_ascii_graphic)
+      x86_class_dispatch!(input, prefix_len_ascii_graphic, sse2::skip_ascii_graphic, avx2::skip_ascii_graphic, avx512::skip_ascii_graphic)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {
@@ -1466,7 +1466,7 @@ pub fn skip_ascii_control(input: &[u8]) -> usize {
       prefix_len_ascii_control(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(input, prefix_len_ascii_control, sse42::skip_ascii_control, avx2::skip_ascii_control, avx512::skip_ascii_control)
+      x86_class_dispatch!(input, prefix_len_ascii_control, sse2::skip_ascii_control, avx2::skip_ascii_control, avx512::skip_ascii_control)
     }
     target_arch = "wasm32" => {
       if input.len() < 16 {

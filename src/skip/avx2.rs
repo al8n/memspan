@@ -1,7 +1,7 @@
 //! AVX2 (256-bit) implementations of `skip_until`, `skip_while`, and the
 //! specialized ASCII-class scanners.
 //!
-//! Chunk size doubles to 32 bytes vs SSE4.2; the 2× unrolled main loop
+//! Chunk size doubles to 32 bytes vs SSE2; the 2× unrolled main loop
 //! therefore covers 64 bytes per iteration. `_mm256_movemask_epi8` returns
 //! a 32-bit integer, so `trailing_zeros()` gives the position directly.
 
