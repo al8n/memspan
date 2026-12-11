@@ -928,8 +928,9 @@ jobs:
   # needs a leg of its own, because a build with AVX2 hands only 16- to
   # 31-byte inputs to its SSE2 kernels. No kernel is compiled with SSE4.2, so
   # a `+sse4.2` leg would run the baseline's SSE2 tier a second time. The
-  # scalar loops are safe code, and the `miri-*` legs above run them on the
-  # targets without a SIMD tier.
+  # scalar loops are safe code, and the `miri-*` legs above run them: on the
+  # targets without a SIMD tier, and on every target through `tests/tiers.rs`,
+  # which scans at `Tier::scalar()`.
   #
   # Each leg runs the tier probe first, then a bounded set of differential
   # suites that between them enter every kernel family, under Stacked and under
