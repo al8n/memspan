@@ -1,7 +1,7 @@
 use crate::{
   ClassSpec, Needles, Tier,
   class::{FieldContent, Tchar},
-  needles::OrNonAscii,
+  needles::{NeedleSet, OrNonAscii},
 };
 
 // Only the targets with a SIMD tier match on the kind.
@@ -32,6 +32,8 @@ pub(crate) mod avx512;
 
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) mod simd128;
+
+mod swar;
 
 // ── scalar predicates ────────────────────────────────────────────────────────
 
@@ -329,6 +331,20 @@ pub(crate) const fn class_probe(default: usize, chunk: usize) -> usize {
   if probe > chunk { chunk } else { probe }
 }
 
+// ── the scalar tier's skip_until ─────────────────────────────────────────────
+
+/// `skip_until`'s answer at the scalar tier, and on a target without a SIMD
+/// tier: the word search where it fits the needle set and the input is long
+/// enough, else the set's own byte loop.
+#[inline(always)]
+fn scalar_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+  let set = NeedleSet::of(&needles);
+  if input.len() >= swar::MIN_LEN && swar::fits(set) {
+    return swar::tail_find(input, set);
+  }
+  needles.tail_find(input)
+}
+
 // ── x86/x86_64 dispatch helpers ──────────────────────────────────────────────
 
 #[cfg(all(
@@ -358,7 +374,7 @@ fn dispatch_skip_until_x86<Nd: Needles>(tier: Tier, input: &[u8], needles: Nd) -
   if matches!(kind, Kind::Scalar) {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-    return needles.tail_find(input);
+    return scalar_skip_until(input, needles);
   }
   #[cfg(memspan_tier_probe)]
   crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
@@ -687,7 +703,7 @@ where
       }
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-      needles.tail_find(input)
+      scalar_skip_until(input, needles)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       if needles.needle_count() == 0 { return None; }
@@ -715,14 +731,14 @@ where
       }
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-      needles.tail_find(input)
+      scalar_skip_until(input, needles)
     }
     _ => {
       let _ = tier;
       if needles.needle_count() == 0 { return None; }
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-      needles.tail_find(input)
+      scalar_skip_until(input, needles)
     }
   }
 }

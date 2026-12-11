@@ -7,36 +7,16 @@ mod sealed {
   /// `Seal`, so it cannot pass one: the methods stay implementation detail, not
   /// part of the public API.
   #[derive(Clone, Copy)]
-  #[cfg_attr(
-    not(any(
-      all(target_arch = "aarch64", target_feature = "neon"),
-      all(
-        any(target_arch = "x86", target_arch = "x86_64"),
-        target_feature = "sse2"
-      ),
-      all(target_arch = "wasm32", target_feature = "simd128"),
-    )),
-    allow(
-      dead_code,
-      reason = "no SIMD tier builds here, so nothing reads a needle set's bytes"
-    )
-  )]
   pub struct Seal(());
 
-  /// The one [`Seal`], for the crate's own calls: the per-tier mask modules in
-  /// [`super::arch`], so it is gated on the union of their gates.
-  #[cfg(any(
-    all(target_arch = "aarch64", target_feature = "neon"),
-    all(
-      any(target_arch = "x86", target_arch = "x86_64"),
-      target_feature = "sse2"
-    ),
-    all(target_arch = "wasm32", target_feature = "simd128"),
-  ))]
+  /// The one [`Seal`], for the crate's own calls: `NeedleSet::of`, which every
+  /// target builds, since the scalar tier's word search reads a needle set's
+  /// bytes too.
   pub(crate) const SEAL: Seal = Seal(());
 
   /// Seals [`Needles`](super::Needles), and carries what the per-tier mask
-  /// functions in [`super::arch`] read from a needle set.
+  /// functions in [`super::arch`] and the scalar tier's word search read from a
+  /// needle set.
   ///
   /// Both methods are required, so a forwarding impl cannot forget one.
   pub trait Sealed {
@@ -99,34 +79,20 @@ mod sealed {
   }
 }
 
-/// What the per-tier masks read from a needle set: its bytes and whether every
-/// non-ASCII byte matches too.
+/// What the per-tier masks and the scalar tier's word search
+/// (`skip::swar`) read from a needle set: its bytes and whether every non-ASCII
+/// byte matches too. Built on every target, since the word search runs on every
+/// target.
 ///
 /// A kernel resolves it once, on entry, and hands it to the mask of every chunk.
 /// For a concrete needle type the two reads inline to constants. For a `&dyn
 /// Needles` they are two virtual calls per kernel call rather than per chunk.
-#[cfg(any(
-  all(target_arch = "aarch64", target_feature = "neon"),
-  all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_feature = "sse2"
-  ),
-  all(target_arch = "wasm32", target_feature = "simd128"),
-))]
 #[derive(Clone, Copy)]
 pub(crate) struct NeedleSet<'a> {
   bytes: &'a [u8],
   non_ascii: bool,
 }
 
-#[cfg(any(
-  all(target_arch = "aarch64", target_feature = "neon"),
-  all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_feature = "sse2"
-  ),
-  all(target_arch = "wasm32", target_feature = "simd128"),
-))]
 impl<'a> NeedleSet<'a> {
   /// Resolves `needles` once.
   #[inline(always)]
