@@ -111,10 +111,11 @@ unexpected_cfgs = { level = "warn", check-cfg = [
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
 
-# `no-panic-shims/` is unpublished: the `#[no_panic]` shims CI's `no-panic` job
-# links in release. A member, so `cargo fmt --all` formats it and it shares the
-# lock file and target directory. A command at the root without `-p` or
-# `--workspace` still selects memspan alone, and `cargo package` leaves the
-# member's directory out of memspan's archive.
+# `no-panic-shims/` and `exit-test/` are unpublished: the `#[no_panic]` shims
+# CI's `no-panic` job links in release, and the P3 exit-test timing harness.
+# Members, so `cargo fmt --all` formats them and they share the lock file and
+# target directory. They are never built by a root command without `-p` or
+# `--workspace`, `cargo package` leaves their directories out of memspan's
+# archive.
 [workspace]
-members = ["no-panic-shims"]
+members = ["no-panic-shims", "exit-test"]

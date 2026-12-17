@@ -1,0 +1,11 @@
+[package]
+name = "exit-test"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "P3 exit-test timing harness comparing memspan against its opponents. Never published."
+
+[dependencies]
+memspan = { path = ".." }
+memchr = "=2.8.4"
+fearless_simd = "=1.3.0"
