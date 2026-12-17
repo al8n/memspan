@@ -13,6 +13,8 @@
 #
 # When `AB_SHIFTED_BASE=1`, also builds and times `base-shifted` (the base built
 # with `-C llvm-args=-align-all-functions=6`) on `skip_until` and `skip_while`.
+# When `AB_SHIFTED_HEAD=1`, also builds and times `head-shifted` (the head built
+# with `-C llvm-args=-align-all-functions=6`) on `skip_until` and `skip_while`.
 set -euo pipefail
 
 if [ "$#" -ne 2 ]; then
@@ -26,6 +28,7 @@ head_tree="$PWD"
 base_tree="$work/base"
 criterion_home="$work/criterion"
 shifted_base="${AB_SHIFTED_BASE:-0}"
+shifted_head="${AB_SHIFTED_HEAD:-0}"
 
 mkdir -p "$work" "$criterion_home"
 git worktree add --detach "$base_tree" "$base_rev"
@@ -78,10 +81,10 @@ if [ "${#common[@]}" -eq 0 ]; then
   echo "::error::the base and the head declare no bench target in common"
   exit 1
 fi
-if [ "$shifted_base" = "1" ]; then
+if [ "$shifted_base" = "1" ] || [ "$shifted_head" = "1" ]; then
   for req in skip_until skip_while; do
     if ! printf '%s\n' "${common[@]}" | grep -qx "$req"; then
-      echo "::error::AB_SHIFTED_BASE=1 requires \`$req\` in common benches"
+      echo "::error::AB_SHIFTED_BASE=1 / AB_SHIFTED_HEAD=1 requires \`$req\` in common benches"
       exit 1
     fi
   done
@@ -93,8 +96,10 @@ side() {
   local target_dir="$2"
   local extra_flags="$3"
   shift 3
-  local tree="$head_tree"
-  [ "$name" = head ] || tree="$base_tree"
+  local tree="$base_tree"
+  if [ "$name" = head ] || [ "$name" = head-shifted ]; then
+    tree="$head_tree"
+  fi
   local flags="${RUSTFLAGS:-}"
   if [ -n "$extra_flags" ]; then
     flags="${flags:+$flags }$extra_flags"
@@ -118,6 +123,12 @@ if [ "$shifted_base" = "1" ]; then
     >"$work/build-base-shifted.json"
   extract_exes "$work/build-base-shifted.json" "$work/exes-base-shifted.json"
 fi
+if [ "$shifted_head" = "1" ]; then
+  side head-shifted "$work/target-hshf" "-C llvm-args=-align-all-functions=6" \
+    --bench skip_until --bench skip_while --no-run --message-format=json \
+    >"$work/build-head-shifted.json"
+  extract_exes "$work/build-head-shifted.json" "$work/exes-head-shifted.json"
+fi
 echo "::endgroup::"
 
 index=0
@@ -132,6 +143,12 @@ for bench in "${common[@]}"; do
     echo "::group::$bench on the base-shifted"
     side base-shifted "$work/target-shft" "-C llvm-args=-align-all-functions=6" \
       --bench "$bench" -- --quick --save-baseline base-shifted
+    echo "::endgroup::"
+  fi
+  if [ "$shifted_head" = "1" ] && { [ "$bench" = "skip_until" ] || [ "$bench" = "skip_while" ]; }; then
+    echo "::group::$bench on the head-shifted"
+    side head-shifted "$work/target-hshf" "-C llvm-args=-align-all-functions=6" \
+      --bench "$bench" -- --quick --save-baseline head-shifted
     echo "::endgroup::"
   fi
   index=$((index + 1))

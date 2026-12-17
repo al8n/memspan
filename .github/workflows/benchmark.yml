@@ -303,6 +303,7 @@ jobs:
             fi
             pin_rustflags="--cfg memspan_disable_avx512"
             shifted_base=0
+            shifted_head=0
             rule="base has src/tier.rs -> both sides pinned with --cfg memspan_disable_avx512 (both dispatch through Kind alike; preserves the AVX2-tier table for skip_class_macro)"
             host="${cpu}, at most AVX2 (pinned)"
           else
@@ -316,7 +317,8 @@ jobs:
             fi
             pin_rustflags=""
             shifted_base=1
-            rule="base predates src/tier.rs -> unpinned on an avx2-best runner so compile-time pinning cannot shorten a pre-Tier dispatcher, plus base-shifted (-C llvm-args=-align-all-functions=6) placement floor"
+            shifted_head=1
+            rule="base predates src/tier.rs -> unpinned on an avx2-best runner so compile-time pinning cannot shorten a pre-Tier dispatcher, plus base-shifted and head-shifted (-C llvm-args=-align-all-functions=6) placement controls"
             host="${cpu}, native AVX2 (unpinned)"
           fi
 
@@ -326,6 +328,7 @@ jobs:
             echo "AB_HAS_TIER=$has_tier"
             echo "AB_PIN_RUSTFLAGS=$pin_rustflags"
             echo "AB_SHIFTED_BASE=$shifted_base"
+            echo "AB_SHIFTED_HEAD=$shifted_head"
             echo "AB_HOST=$host"
           } >> "$GITHUB_ENV"
 
@@ -339,7 +342,12 @@ jobs:
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Install Rust
-        run: rustup update stable --no-self-update && rustup default stable
+        shell: bash
+        run: |
+          rustup update stable --no-self-update && rustup default stable
+          rustc_ver="$(rustc --version)"
+          echo "toolchain: ${rustc_ver}"
+          echo "- toolchain: \`${rustc_ver}\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Install Valgrind and check binutils
         shell: bash
@@ -358,7 +366,7 @@ jobs:
       - name: Run the benches on base and head
         shell: bash
         run: |
-          RUSTFLAGS="$AB_PIN_RUSTFLAGS" AB_SHIFTED_BASE="$AB_SHIFTED_BASE" \
+          RUSTFLAGS="$AB_PIN_RUSTFLAGS" AB_SHIFTED_BASE="$AB_SHIFTED_BASE" AB_SHIFTED_HEAD="$AB_SHIFTED_HEAD" \
             bash ci/ab_bench.sh "$AB_BASE_REV" "$RUNNER_TEMP/ab"
 
       - name: Compare wall-clock timings (and placement floor when pre-Tier)
@@ -374,29 +382,51 @@ jobs:
           fi
           cat "$wall_table" >> "$GITHUB_STEP_SUMMARY"
 
-          if [ "$AB_SHIFTED_BASE" = "1" ]; then
-            python3 - "$RUNNER_TEMP/ab/criterion" "$RUNNER_TEMP/ab/criterion-floor" <<'PY'
+          if [ "$AB_SHIFTED_BASE" = "1" ] || [ "$AB_SHIFTED_HEAD" = "1" ]; then
+            python3 - "$RUNNER_TEMP/ab/criterion" "$RUNNER_TEMP/ab" "$AB_SHIFTED_BASE" "$AB_SHIFTED_HEAD" <<'PY'
           import os, shutil, sys
 
-          src_root, dst_root = sys.argv[1], sys.argv[2]
-          count = 0
-          for dirpath, _dirnames, filenames in os.walk(src_root):
-              if os.path.basename(dirpath) != "base-shifted" or "estimates.json" not in filenames:
-                  continue
-              parent = os.path.dirname(dirpath)
-              rel = os.path.relpath(parent, src_root)
-              base_src = os.path.join(parent, "base")
-              if not os.path.isfile(os.path.join(base_src, "estimates.json")):
-                  continue
-              dst_parent = os.path.join(dst_root, rel)
-              shutil.copytree(base_src, os.path.join(dst_parent, "base"), dirs_exist_ok=True)
-              shutil.copytree(dirpath, os.path.join(dst_parent, "head"), dirs_exist_ok=True)
-              count += 1
-          if count == 0:
-              print("::error::no base-shifted criterion estimates found for placement floor", file=sys.stderr)
-              sys.exit(1)
-          print(f"copied {count} base vs base-shifted pairs for placement floor")
+          src_root, ab_dir, shifted_base, shifted_head = sys.argv[1:]
+
+          def pair_criterion(dst_root: str, src_base: str, src_head: str) -> int:
+              count = 0
+              for dirpath, _dirnames, filenames in os.walk(src_root):
+                  if os.path.basename(dirpath) != src_head or "estimates.json" not in filenames:
+                      continue
+                  parent = os.path.dirname(dirpath)
+                  rel = os.path.relpath(parent, src_root)
+                  base_src = os.path.join(parent, src_base)
+                  if not os.path.isfile(os.path.join(base_src, "estimates.json")):
+                      continue
+                  dst_parent = os.path.join(dst_root, rel)
+                  shutil.copytree(base_src, os.path.join(dst_parent, "base"), dirs_exist_ok=True)
+                  shutil.copytree(dirpath, os.path.join(dst_parent, "head"), dirs_exist_ok=True)
+                  count += 1
+              return count
+
+          if shifted_base == "1":
+              n = pair_criterion(os.path.join(ab_dir, "criterion-floor"), "base", "base-shifted")
+              if n == 0:
+                  print("::error::no base-shifted criterion estimates found for placement floor", file=sys.stderr)
+                  sys.exit(1)
+              print(f"copied {n} base vs base-shifted pairs for placement floor")
+
+          if shifted_head == "1":
+              n_h = pair_criterion(os.path.join(ab_dir, "criterion-floor-head"), "head", "head-shifted")
+              if n_h == 0:
+                  print("::error::no head-shifted criterion estimates found for head placement floor", file=sys.stderr)
+                  sys.exit(1)
+              print(f"copied {n_h} head vs head-shifted pairs for head placement floor")
+
+              n_hb = pair_criterion(os.path.join(ab_dir, "criterion-head-shifted-vs-base"), "base", "head-shifted")
+              if n_hb == 0:
+                  print("::error::no base vs head-shifted criterion estimates found", file=sys.stderr)
+                  sys.exit(1)
+              print(f"copied {n_hb} base vs head-shifted pairs")
           PY
+          fi
+
+          if [ "$AB_SHIFTED_BASE" = "1" ]; then
             floor_table="$RUNNER_TEMP/ab/floor-table.md"
             python3 ci/ab_compare.py --criterion-home "$RUNNER_TEMP/ab/criterion-floor" \
               --base-rev "${AB_BASE_REV}-unshifted" --head-rev "${AB_BASE_REV}-shifted" \
@@ -407,6 +437,30 @@ jobs:
               exit 1
             fi
             cat "$floor_table" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          if [ "$AB_SHIFTED_HEAD" = "1" ]; then
+            head_floor_table="$RUNNER_TEMP/ab/head-floor-table.md"
+            python3 ci/ab_compare.py --criterion-home "$RUNNER_TEMP/ab/criterion-floor-head" \
+              --base-rev "${AB_HEAD_REV}-unshifted" --head-rev "${AB_HEAD_REV}-shifted" \
+              --host "$AB_HOST (head-shifted against head; placement floor: -align-all-functions=6)" \
+              | tee "$head_floor_table"
+            if ! grep -q '^|' "$head_floor_table"; then
+              echo "::error::head placement-floor ci/ab_compare.py produced an empty table"
+              exit 1
+            fi
+            cat "$head_floor_table" >> "$GITHUB_STEP_SUMMARY"
+
+            head_shifted_vs_base_table="$RUNNER_TEMP/ab/head-shifted-vs-base-table.md"
+            python3 ci/ab_compare.py --criterion-home "$RUNNER_TEMP/ab/criterion-head-shifted-vs-base" \
+              --base-rev "${AB_BASE_REV}" --head-rev "${AB_HEAD_REV}-shifted" \
+              --host "$AB_HOST (head-shifted against base: -align-all-functions=6)" \
+              | tee "$head_shifted_vs_base_table"
+            if ! grep -q '^|' "$head_shifted_vs_base_table"; then
+              echo "::error::head-shifted vs base ci/ab_compare.py produced an empty table"
+              exit 1
+            fi
+            cat "$head_shifted_vs_base_table" >> "$GITHUB_STEP_SUMMARY"
           fi
 
       - name: Count instructions and branches under Callgrind
@@ -423,6 +477,8 @@ jobs:
             echo "::error::ci/ab_icount.py produced an empty table"
             exit 1
           fi
+          echo "=== sample callgrind jump lines ==="
+          grep -m10 -E '^(jcnd|jump)=' "$RUNNER_TEMP/ab/icount/callgrind"/cg_head_00_0200.out || true
           cat "$icount_table" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Disassemble bench and icount binaries
@@ -442,11 +498,22 @@ jobs:
           BASE_ICOUNT="$RUNNER_TEMP/ab/icount/target-base/release/memspan-icount"
           HEAD_ICOUNT="$RUNNER_TEMP/ab/icount/target-head/release/memspan-icount"
 
+          UNTIL_MATCH=(
+            "skip_until::scan_all_dispatch::<&[u8]>"
+            "memspan::skip::avx2::skip_until::<&[u8]>"
+            "skip_until::bench_graphql_ignored_workload|skip_until::bench_quote_or_escape_workload|skip_until::bench_comment_newline_workload"
+          )
+          WHILE_MATCH=(
+            "skip_while::scan_all_dispatch::<&[u8]>"
+            "memspan::skip::avx2::skip_while::<&[u8]>"
+            "skip_while::bench_pretty_json_workload|skip_while::bench_single_byte_workload"
+          )
+
           python3 ci/ab_disasm.py \
             --base "$BASE_SKIP_UNTIL" \
             --head "$HEAD_SKIP_UNTIL" \
             --callees-json "$RUNNER_TEMP/ab/callees-skip-until.json" \
-            --match "skip_until::scan_all_dispatch::<&[u8]>" "memspan::skip::avx2::skip_until::<&[u8]>" "skip_until::bench_graphql_ignored_workload|skip_until::bench_quote_or_escape_workload|skip_until::bench_comment_newline_workload" \
+            --match "${UNTIL_MATCH[@]}" \
             | tee "$RUNNER_TEMP/ab/disasm-skip-until.md"
           if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-skip-until.md"; then
             echo "::error::ab_disasm.py produced an empty table for skip_until"
@@ -457,7 +524,7 @@ jobs:
             --base "$BASE_SKIP_WHILE" \
             --head "$HEAD_SKIP_WHILE" \
             --callees-json "$RUNNER_TEMP/ab/callees-skip-while.json" \
-            --match "skip_while::scan_all_dispatch::<&[u8]>" "memspan::skip::avx2::skip_while::<&[u8]>" "skip_while::bench_pretty_json_workload|skip_while::bench_single_byte_workload" \
+            --match "${WHILE_MATCH[@]}" \
             | tee "$RUNNER_TEMP/ab/disasm-skip-while.md"
           if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-skip-while.md"; then
             echo "::error::ab_disasm.py produced an empty table for skip_while"
@@ -483,8 +550,41 @@ jobs:
             exit 1
           fi
 
+          eval "$(python3 - "$RUNNER_TEMP/ab" <<'PY'
+          import json, os, shlex, sys
+          ab_dir = sys.argv[1]
+          for target in ("skip_until", "skip_while"):
+              args = []
+              for side in ("base", "base-shifted", "head", "head-shifted"):
+                  p = os.path.join(ab_dir, f"exes-{side}.json")
+                  if os.path.isfile(p):
+                      exes = json.load(open(p))
+                      if target in exes:
+                          args.extend(["--exe", f"{side}={exes[target]}"])
+              print(f"ALIGN_{target.upper()}_ARGS=({' '.join(shlex.quote(a) for a in args)})")
+          PY
+          )"
+
+          python3 ci/ab_disasm.py --alignment --target skip_until "${ALIGN_SKIP_UNTIL_ARGS[@]}" \
+            --match "${UNTIL_MATCH[@]}" \
+            | tee "$RUNNER_TEMP/ab/align-skip-until.md"
+          if ! grep -q '^|' "$RUNNER_TEMP/ab/align-skip-until.md"; then
+            echo "::error::ab_disasm.py --alignment produced an empty table for skip_until"
+            exit 1
+          fi
+
+          python3 ci/ab_disasm.py --alignment --target skip_while "${ALIGN_SKIP_WHILE_ARGS[@]}" \
+            --match "${WHILE_MATCH[@]}" \
+            | tee "$RUNNER_TEMP/ab/align-skip-while.md"
+          if ! grep -q '^|' "$RUNNER_TEMP/ab/align-skip-while.md"; then
+            echo "::error::ab_disasm.py --alignment produced an empty table for skip_while"
+            exit 1
+          fi
+
           python3 - "$GITHUB_STEP_SUMMARY" \
             "$RUNNER_TEMP/ab/callees-compare.md" \
+            "$RUNNER_TEMP/ab/align-skip-until.md" \
+            "$RUNNER_TEMP/ab/align-skip-while.md" \
             "$RUNNER_TEMP/ab/disasm-skip-until.md" \
             "$RUNNER_TEMP/ab/disasm-skip-while.md" \
             "$RUNNER_TEMP/ab/disasm-icount.md" <<'PY'
@@ -516,7 +616,7 @@ jobs:
           import json, os, shutil, sys
 
           ab_dir, stage = sys.argv[1], sys.argv[2]
-          for side in ("base", "head", "base-shifted"):
+          for side in ("base", "head", "base-shifted", "head-shifted"):
               exes_path = os.path.join(ab_dir, f"exes-{side}.json")
               if not os.path.isfile(exes_path):
                   continue

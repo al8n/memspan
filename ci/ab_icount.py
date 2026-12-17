@@ -3,9 +3,10 @@
 
 Lays `head`'s `ci/icount/` over `base`, builds both sides in release with
 `-C symbol-mangling-version=v0` (and `--features tier` iff `src/tier.rs` exists
-in that tree), runs `valgrind --tool=callgrind --branch-sim=yes` at n, 2n and
-3n (default n = 200), checks `Ir` linearity within 0.1%, and prints a
-per-iteration Markdown table of `Ir`, `Bc`, `Bcm`, `Bi` and `Bim`.
+in that tree), runs `valgrind --tool=callgrind --branch-sim=yes
+--collect-jumps=yes --dump-instr=yes` at n, 2n and 3n (default n = 200),
+checks `Ir`, `Bct` and `Jmp` linearity within 0.1%, and prints a per-iteration
+Markdown table of `Ir`, `Bc`, `Bcm`, `Bi`, `Bim`, `Bct` and `Jmp`.
 """
 
 from __future__ import annotations
@@ -19,6 +20,9 @@ import sys
 import tempfile
 
 REQUIRED_EVENTS = ("Ir", "Bc", "Bcm", "Bi", "Bim")
+JUMP_EVENTS = ("Bct", "Jmp")
+OUTPUT_METRICS = REQUIRED_EVENTS + JUMP_EVENTS
+LINEAR_METRICS = ("Ir", "Bct", "Jmp")
 LINEARITY_TOLERANCE = 0.001
 HOST_OPTIONS = (
     ["--sim-hints=fallback-llsc"]
@@ -32,10 +36,13 @@ def die(message: str) -> None:
     sys.exit(1)
 
 
-def parse_callgrind_totals(path: str) -> dict[str, int]:
-    """Read the `events:` and `totals:` lines of one callgrind output file."""
+def parse_callgrind_totals(path: str, require_jumps: bool = True) -> dict[str, int]:
+    """Read `events:`, `totals:`, and `jcnd=`/`jump=` totals of one callgrind file."""
     events: list[str] | None = None
     totals_lines: list[list[int]] = []
+    bct = 0
+    jmp = 0
+    jcnd_lines = 0
 
     with open(path, encoding="utf-8", errors="replace") as handle:
         for line in handle:
@@ -49,6 +56,43 @@ def parse_callgrind_totals(path: str) -> dict[str, int]:
                 except ValueError as err:
                     raise ValueError(f"non-integer token in `totals:` of `{path}`: {err}") from err
                 totals_lines.append(values)
+            elif line.startswith("jcnd="):
+                payload = line[5:].split()
+                if not payload or "/" not in payload[0]:
+                    raise ValueError(
+                        f"malformed `jcnd=` line in `{path}`: {line.rstrip()}"
+                    )
+                taken_s, exec_s = payload[0].split("/", 1)
+                try:
+                    taken = int(taken_s)
+                    executed = int(exec_s)
+                except ValueError as err:
+                    raise ValueError(
+                        f"non-integer count in `jcnd=` line of `{path}`: {line.rstrip()}"
+                    ) from err
+                if taken < 0 or executed < 0:
+                    raise ValueError(
+                        f"negative count in `jcnd=` line of `{path}`: {line.rstrip()}"
+                    )
+                bct += taken
+                jcnd_lines += 1
+            elif line.startswith("jump="):
+                payload = line[5:].split()
+                if not payload:
+                    raise ValueError(
+                        f"malformed `jump=` line in `{path}`: {line.rstrip()}"
+                    )
+                try:
+                    count = int(payload[0])
+                except ValueError as err:
+                    raise ValueError(
+                        f"non-integer count in `jump=` line of `{path}`: {line.rstrip()}"
+                    ) from err
+                if count < 0:
+                    raise ValueError(
+                        f"negative count in `jump=` line of `{path}`: {line.rstrip()}"
+                    )
+                jmp += count
 
     if events is None:
         raise ValueError(f"`{path}` has no `events:` line")
@@ -62,13 +106,18 @@ def parse_callgrind_totals(path: str) -> dict[str, int]:
         raise ValueError(
             f"`{path}` has {len(totals_lines)} `totals:` lines, expected 1"
         )
+    if require_jumps and jcnd_lines == 0:
+        raise ValueError(f"`{path}` has no `jcnd=` lines (jumps were requested)")
     vals = totals_lines[0]
     if len(vals) > len(events):
         raise ValueError(
             f"`{path}` `totals:` has {len(vals)} numbers for {len(events)} events"
         )
     padded = vals + [0] * (len(events) - len(vals))
-    return dict(zip(events, padded))
+    out = dict(zip(events, padded))
+    out["Bct"] = bct
+    out["Jmp"] = jmp
+    return out
 
 
 def compute_per_iter(
@@ -77,29 +126,32 @@ def compute_per_iter(
     base_n: int,
     totals_by_n: dict[int, dict[str, int]],
 ) -> dict[str, float]:
-    """Verify Ir linearity within 0.1% and return per-iteration counts for REQUIRED_EVENTS."""
+    """Verify Ir, Bct, Jmp linearity within 0.1% and return per-iter counts."""
     t1 = totals_by_n[base_n]
     t2 = totals_by_n[2 * base_n]
     t3 = totals_by_n[3 * base_n]
 
-    d1 = t2["Ir"] - t1["Ir"]
-    d2 = t3["Ir"] - t2["Ir"]
-    if d1 <= 0 or d2 <= 0:
-        raise ValueError(
-            f"non-positive Ir growth for `{side}` `{row}`: "
-            f"Ir({2 * base_n})-Ir({base_n})={d1}, Ir({3 * base_n})-Ir({2 * base_n})={d2}"
-        )
-    mean_d = 0.5 * (d1 + d2)
-    rel_diff = abs(d2 - d1) / mean_d
-    if rel_diff > LINEARITY_TOLERANCE:
-        raise ValueError(
-            f"non-linear Ir for `{side}` `{row}`: "
-            f"Ir({2 * base_n})-Ir({base_n})={d1}, Ir({3 * base_n})-Ir({2 * base_n})={d2} "
-            f"({rel_diff:.4%} > {LINEARITY_TOLERANCE:.2%})"
-        )
+    for metric in LINEAR_METRICS:
+        d1 = t2[metric] - t1[metric]
+        d2 = t3[metric] - t2[metric]
+        if d1 <= 0 or d2 <= 0:
+            raise ValueError(
+                f"non-positive {metric} growth for `{side}` `{row}`: "
+                f"{metric}({2 * base_n})-{metric}({base_n})={d1}, "
+                f"{metric}({3 * base_n})-{metric}({2 * base_n})={d2}"
+            )
+        mean_d = 0.5 * (d1 + d2)
+        rel_diff = abs(d2 - d1) / mean_d
+        if rel_diff > LINEARITY_TOLERANCE:
+            raise ValueError(
+                f"non-linear {metric} for `{side}` `{row}`: "
+                f"{metric}({2 * base_n})-{metric}({base_n})={d1}, "
+                f"{metric}({3 * base_n})-{metric}({2 * base_n})={d2} "
+                f"({rel_diff:.4%} > {LINEARITY_TOLERANCE:.2%})"
+            )
 
     span = float(2 * base_n)
-    return {ev: (t3[ev] - t1[ev]) / span for ev in REQUIRED_EVENTS}
+    return {ev: (t3[ev] - t1[ev]) / span for ev in OUTPUT_METRICS}
 
 
 def overlay_icount(base_tree: str, head_tree: str) -> None:
@@ -175,6 +227,8 @@ def run_callgrind_row(
             "valgrind",
             "--tool=callgrind",
             "--branch-sim=yes",
+            "--collect-jumps=yes",
+            "--dump-instr=yes",
             f"--callgrind-out-file={out_path}",
             *HOST_OPTIONS,
             binary,
@@ -210,19 +264,23 @@ def format_table(
         "### Callgrind per-iteration counts (F3 workloads)",
         "",
         f"- iterations: `{base_n}`, `{2 * base_n}`, `{3 * base_n}` "
-        f"(linear Ir tolerance: `{LINEARITY_TOLERANCE:.1%}`)",
-        "- events: `Ir`, `Bc`, `Bcm`, `Bi`, `Bim` (`valgrind --tool=callgrind --branch-sim=yes`)",
+        f"(linear tolerance: `{LINEARITY_TOLERANCE:.1%}` on `Ir`, `Bct`, `Jmp`)",
+        "- events: `Ir`, `Bc`, `Bcm`, `Bi`, `Bim`, `Bct` (`jcnd=` taken), "
+        "`Jmp` (`jump=`) (`valgrind --tool=callgrind --branch-sim=yes "
+        "--collect-jumps=yes --dump-instr=yes`)",
         "",
         "| row | base Ir | head Ir | dIr | base Bc | head Bc | dBc | "
         "base Bcm | head Bcm | dBcm | base Bi | head Bi | dBi | "
-        "base Bim | head Bim | dBim |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "base Bim | head Bim | dBim | base Bct | head Bct | dBct | "
+        "base Jmp | head Jmp | dJmp |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"
+        "---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for row in rows:
         b = results["base"][row]
         h = results["head"][row]
         cells = [f"`{row}`"]
-        for ev in REQUIRED_EVENTS:
+        for ev in OUTPUT_METRICS:
             bv = b[ev]
             hv = h[ev]
             cells.extend([f"{bv:.2f}", f"{hv:.2f}", f"{hv - bv:+.2f}"])
@@ -279,8 +337,14 @@ def selftest() -> int:
         path: str,
         events: str,
         totals: tuple[int, ...] | None,
+        jcnds: tuple[tuple[int, int], ...] = (),
+        jumps: tuple[int, ...] = (),
     ) -> None:
         parts = ["# callgrind format", f"events: {events}"]
+        for taken, executed in jcnds:
+            parts.append(f"jcnd={taken}/{executed} 0x401000")
+        for count in jumps:
+            parts.append(f"jump={count} 0x401020")
         if totals is not None:
             parts.append("totals: " + " ".join(str(x) for x in totals))
         with open(path, "w", encoding="utf-8") as handle:
@@ -293,7 +357,10 @@ def selftest() -> int:
         row = "graphql_ignored/dispatch_dynamic"
         base_n = 200
         results: dict[str, dict[str, dict[str, float]]] = {"base": {}, "head": {}}
-        for side, delta_per_iter in (("base", (100, 20, 2, 1, 0)), ("head", (102, 21, 3, 2, 1))):
+        for side, delta_per_iter in (
+            ("base", (100, 20, 2, 1, 0, 8, 3)),
+            ("head", (102, 21, 3, 2, 1, 15, 5)),
+        ):
             totals_by_n: dict[int, dict[str, int]] = {}
             for mult in (1, 2, 3):
                 n = mult * base_n
@@ -305,24 +372,31 @@ def selftest() -> int:
                     10 + n * delta_per_iter[3],
                     2 + n * delta_per_iter[4],
                 )
-                write_cg(p, ev, vals)
+                bct_total = 100 + n * delta_per_iter[5]
+                jmp_total = 20 + n * delta_per_iter[6]
+                # Split across two lines to test summation of jcnd= and jump=.
+                jcnds = ((bct_total // 2, n * 20), (bct_total - bct_total // 2, n * 5))
+                jumps = (jmp_total // 2, jmp_total - jmp_total // 2)
+                write_cg(p, ev, vals, jcnds=jcnds, jumps=jumps)
                 totals_by_n[n] = parse_callgrind_totals(p)
             results[side][row] = compute_per_iter(side, row, base_n, totals_by_n)
 
         table = format_table([row], results, base_n)
         expect(
-            "valid synthetic totals produce table with Ir/Bc/Bcm/Bi/Bim deltas",
+            "valid synthetic totals produce table with Ir..Bim, Bct, and Jmp deltas",
             "| `graphql_ignored/dispatch_dynamic` | 100.00 | 102.00 | +2.00 |" in table
             and "| 20.00 | 21.00 | +1.00 |" in table
             and "| 2.00 | 3.00 | +1.00 |" in table
             and "| 1.00 | 2.00 | +1.00 |" in table
-            and "| 0.00 | 1.00 | +1.00 |" in table,
+            and "| 0.00 | 1.00 | +1.00 |" in table
+            and "| 8.00 | 15.00 | +7.00 |" in table
+            and "| 3.00 | 5.00 | +2.00 |" in table,
             table,
         )
 
         # 2. Missing `totals:` line must fail.
         missing_totals = os.path.join(root, "missing_totals.out")
-        write_cg(missing_totals, ev, None)
+        write_cg(missing_totals, ev, None, jcnds=((1, 2),))
         try:
             parse_callgrind_totals(missing_totals)
             expect("missing totals: line fails", False, "unexpectedly succeeded")
@@ -331,24 +405,57 @@ def selftest() -> int:
 
         # 3. Missing branch event must fail.
         missing_branch = os.path.join(root, "missing_branch.out")
-        write_cg(missing_branch, "Ir Bc Bcm Bi", (1000, 100, 10, 5))
+        write_cg(missing_branch, "Ir Bc Bcm Bi", (1000, 100, 10, 5), jcnds=((1, 2),))
         try:
             parse_callgrind_totals(missing_branch)
             expect("missing branch event (Bim) fails", False, "unexpectedly succeeded")
         except ValueError as err:
             expect("missing branch event (Bim) fails", "Bim" in str(err), str(err))
 
-        # 4. Non-linear Ir totals (> 0.1%) must fail.
-        nonlin = {
-            200: {"Ir": 10000, "Bc": 100, "Bcm": 10, "Bi": 0, "Bim": 0},
-            400: {"Ir": 20000, "Bc": 200, "Bcm": 20, "Bi": 0, "Bim": 0},
-            600: {"Ir": 30050, "Bc": 300, "Bcm": 30, "Bi": 0, "Bim": 0},
+        # 4. Missing `jcnd=` lines when jumps were requested must fail.
+        missing_jcnd = os.path.join(root, "missing_jcnd.out")
+        write_cg(missing_jcnd, ev, (1000, 100, 10, 5, 0), jumps=(10,))
+        try:
+            parse_callgrind_totals(missing_jcnd, require_jumps=True)
+            expect("missing jcnd= lines fail when jumps requested", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("missing jcnd= lines fail when jumps requested", "jcnd=" in str(err), str(err))
+
+        # 5. Non-linear Ir totals (> 0.1%) must fail.
+        nonlin_ir = {
+            200: {"Ir": 10000, "Bc": 100, "Bcm": 10, "Bi": 0, "Bim": 0, "Bct": 100, "Jmp": 50},
+            400: {"Ir": 20000, "Bc": 200, "Bcm": 20, "Bi": 0, "Bim": 0, "Bct": 200, "Jmp": 100},
+            600: {"Ir": 30050, "Bc": 300, "Bcm": 30, "Bi": 0, "Bim": 0, "Bct": 300, "Jmp": 150},
         }
         try:
-            compute_per_iter("head", row, 200, nonlin)
+            compute_per_iter("head", row, 200, nonlin_ir)
             expect("non-linear Ir totals fail", False, "unexpectedly succeeded")
         except ValueError as err:
             expect("non-linear Ir totals fail", "non-linear Ir" in str(err), str(err))
+
+        # 6. Non-linear Bct totals (> 0.1%) must fail.
+        nonlin_bct = {
+            200: {"Ir": 10000, "Bc": 100, "Bcm": 10, "Bi": 0, "Bim": 0, "Bct": 1000, "Jmp": 50},
+            400: {"Ir": 20000, "Bc": 200, "Bcm": 20, "Bi": 0, "Bim": 0, "Bct": 2000, "Jmp": 100},
+            600: {"Ir": 30000, "Bc": 300, "Bcm": 30, "Bi": 0, "Bim": 0, "Bct": 3050, "Jmp": 150},
+        }
+        try:
+            compute_per_iter("head", row, 200, nonlin_bct)
+            expect("non-linear Bct totals fail", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("non-linear Bct totals fail", "non-linear Bct" in str(err), str(err))
+
+        # 7. Non-linear Jmp totals (> 0.1%) must fail.
+        nonlin_jmp = {
+            200: {"Ir": 10000, "Bc": 100, "Bcm": 10, "Bi": 0, "Bim": 0, "Bct": 100, "Jmp": 1000},
+            400: {"Ir": 20000, "Bc": 200, "Bcm": 20, "Bi": 0, "Bim": 0, "Bct": 200, "Jmp": 2000},
+            600: {"Ir": 30000, "Bc": 300, "Bcm": 30, "Bi": 0, "Bim": 0, "Bct": 300, "Jmp": 3050},
+        }
+        try:
+            compute_per_iter("head", row, 200, nonlin_jmp)
+            expect("non-linear Jmp totals fail", False, "unexpectedly succeeded")
+        except ValueError as err:
+            expect("non-linear Jmp totals fail", "non-linear Jmp" in str(err), str(err))
     finally:
         shutil.rmtree(root, ignore_errors=True)
 

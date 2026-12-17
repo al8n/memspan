@@ -22,7 +22,11 @@ import tempfile
 
 # Matches `crate_name[hex_hash]::` from v0 demangling without touching `[u8]`.
 CRATE_HASH_RE = re.compile(r"(\b[A-Za-z_][A-Za-z0-9_]*)\[[0-9a-f]+\](?=::)")
-FUNC_HEADER_RE = re.compile(r"^[0-9a-fA-F]+\s+<(.+)>:\s*$")
+FUNC_HEADER_RE = re.compile(r"^([0-9a-fA-F]+)\s+<(.+)>:\s*$")
+SYM_LINE_RE = re.compile(
+    r"^([0-9a-fA-F]+)\s+[lgwu!CWIidDfFO ]*?F\s+(\S+)\s+([0-9a-fA-F]+)\s+"
+    r"(?:\.(?:hidden|protected|internal)\s+)?(.+?)\s*$"
+)
 INSN_LINE_RE = re.compile(r"^\s*[0-9a-fA-F]+:\s*(.*?)\s*$")
 # Matches `<raw_addr> <target_sym>` operand emitted by GNU objdump on branches/calls.
 BRANCH_TARGET_RE = re.compile(r"^(\S+\s+)(?:0x)?[0-9a-fA-F]+\s+<(.+)>$")
@@ -94,10 +98,15 @@ def normalize_instruction(raw_insn: str, cur_func: str) -> tuple[str, list[str]]
     return norm, callees
 
 
-def parse_objdump(text: str) -> dict[str, tuple[list[str], list[str]]]:
-    """Parse `objdump -d --no-show-raw-insn --demangle` into `{func: (insns, callees)}`."""
+def parse_objdump_with_addrs(
+    text: str,
+) -> tuple[dict[str, tuple[list[str], list[str]]], dict[str, int], dict[str, str]]:
+    """Parse `objdump -d` into `(funcs, func_addrs, orig_names)`."""
     funcs: dict[str, tuple[list[str], list[str]]] = {}
+    func_addrs: dict[str, int] = {}
+    orig_names: dict[str, str] = {}
     cur_func: str | None = None
+    cur_addr: int = 0
     cur_insns: list[str] = []
     cur_callees: list[str] = []
     seen_callees: set[str] = set()
@@ -112,12 +121,15 @@ def parse_objdump(text: str) -> dict[str, tuple[list[str], list[str]]]:
                 idx += 1
             name = f"{name} #{idx}"
         funcs[name] = (cur_insns, cur_callees)
+        func_addrs[name] = cur_addr
+        orig_names[name] = cur_func
 
     for raw_line in text.splitlines():
         m_hdr = FUNC_HEADER_RE.match(raw_line)
         if m_hdr:
             flush()
-            cur_func = strip_crate_hashes(m_hdr.group(1))
+            cur_addr = int(m_hdr.group(1), 16)
+            cur_func = strip_crate_hashes(m_hdr.group(2))
             cur_insns = []
             cur_callees = []
             seen_callees = set()
@@ -138,17 +150,126 @@ def parse_objdump(text: str) -> dict[str, tuple[list[str], list[str]]]:
                 cur_callees.append(callee)
 
     flush()
+    return funcs, func_addrs, orig_names
+
+
+def parse_objdump(text: str) -> dict[str, tuple[list[str], list[str]]]:
+    """Parse `objdump -d --no-show-raw-insn --demangle` into `{func: (insns, callees)}`."""
+    funcs, _, _ = parse_objdump_with_addrs(text)
     return funcs
 
 
-def run_objdump(objdump_bin: str, exe: str) -> dict[str, tuple[list[str], list[str]]]:
+def run_objdump_with_addrs(
+    objdump_bin: str, exe: str
+) -> tuple[dict[str, tuple[list[str], list[str]]], dict[str, int], dict[str, str]]:
     if not os.path.isfile(exe):
         die(f"executable not found: `{exe}`")
     cmd = [objdump_bin, "-d", "--no-show-raw-insn", "--demangle", exe]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         die(f"`{' '.join(cmd)}` failed ({proc.returncode}): {proc.stderr.strip()}")
-    return parse_objdump(proc.stdout)
+    return parse_objdump_with_addrs(proc.stdout)
+
+
+def run_objdump(objdump_bin: str, exe: str) -> dict[str, tuple[list[str], list[str]]]:
+    funcs, _, _ = run_objdump_with_addrs(objdump_bin, exe)
+    return funcs
+
+
+def parse_objdump_syms(
+    text: str,
+) -> tuple[dict[tuple[int, str], int], dict[str, list[tuple[int, int]]]]:
+    """Parse `objdump -t --demangle` into `(by_addr_name, by_name)`."""
+    by_addr_name: dict[tuple[int, str], int] = {}
+    by_name: dict[str, list[tuple[int, int]]] = {}
+    for raw_line in text.splitlines():
+        m = SYM_LINE_RE.match(raw_line)
+        if not m:
+            continue
+        section = m.group(2)
+        if section == "*UND*":
+            continue
+        addr = int(m.group(1), 16)
+        size = int(m.group(3), 16)
+        name = strip_crate_hashes(m.group(4))
+        by_addr_name[(addr, name)] = size
+        by_name.setdefault(name, []).append((addr, size))
+    return by_addr_name, by_name
+
+
+def run_objdump_syms(
+    objdump_bin: str, exe: str
+) -> tuple[dict[tuple[int, str], int], dict[str, list[tuple[int, int]]]]:
+    if not os.path.isfile(exe):
+        die(f"executable not found: `{exe}`")
+    cmd = [objdump_bin, "-t", "--demangle", exe]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    if proc.returncode != 0:
+        die(f"`{' '.join(cmd)}` failed ({proc.returncode}): {proc.stderr.strip()}")
+    return parse_objdump_syms(proc.stdout)
+
+
+def select_matches_single(
+    funcs: dict[str, tuple[list[str], list[str]]],
+    patterns: list[str],
+    side_label: str,
+) -> list[str]:
+    selected: list[str] = []
+    seen: set[str] = set()
+    for pat in patterns:
+        alts = [alt for alt in pat.split("|") if alt]
+        if not alts:
+            die(f"empty --match pattern `{pat}`")
+        hits = [name for name in funcs if any(alt in name for alt in alts)]
+        if not hits:
+            die(f"pattern `{pat}` matched 0 functions on `{side_label}`")
+        for name in hits:
+            if name not in seen:
+                seen.add(name)
+                selected.append(name)
+    return selected
+
+
+def alignment_report(
+    sides: list[tuple[str, str]],
+    patterns: list[str],
+    objdump_bin: str = "objdump",
+    target: str | None = None,
+) -> str:
+    """List symbol-table start address mod 64 and size for matched functions."""
+    heading = f"### Symbol alignment: `{target}`" if target else "### Symbol alignment"
+    lines = [
+        heading,
+        "",
+        "| side | function | addr | mod 64 | size |",
+        "|---|---|---:|---:|---:|",
+    ]
+    for label, exe in sides:
+        funcs, func_addrs, orig_names = run_objdump_with_addrs(objdump_bin, exe)
+        by_addr_name, by_name = run_objdump_syms(objdump_bin, exe)
+        matched = select_matches_single(funcs, patterns, label)
+        for name in matched:
+            d_addr = func_addrs[name]
+            base_name = orig_names[name]
+            size = by_addr_name.get((d_addr, base_name))
+            sym_addr = d_addr
+            if size is None:
+                candidates = by_name.get(base_name, [])
+                addr_hits = [(a, s) for a, s in candidates if a == d_addr]
+                if len(addr_hits) == 1:
+                    sym_addr, size = addr_hits[0]
+                elif len(candidates) == 1:
+                    sym_addr, size = candidates[0]
+                else:
+                    die(
+                        f"symbol table entry not found for `{name}` "
+                        f"at 0x{d_addr:x} in `{exe}`"
+                    )
+            lines.append(
+                f"| `{label}` | `{name}` | `0x{sym_addr:x}` | "
+                f"{sym_addr % 64} | {size} |"
+            )
+    return "\n".join(lines) + "\n"
 
 
 def select_matches(
@@ -194,8 +315,8 @@ def compare_binaries(
     lines = [
         f"### Disassembly diff: `{os.path.basename(base_exe)}` vs `{os.path.basename(head_exe)}`",
         "",
-        "| function | base insns | head insns | delta | base callees | head callees |",
-        "|---|---:|---:|---:|---|---|",
+        "| function | base insns | head insns | delta | same sequence (addresses normalized) | base callees | head callees |",
+        "|---|---:|---:|---:|---|---|---|",
     ]
 
     summary_json: dict[str, dict[str, object]] = {}
@@ -206,15 +327,22 @@ def compare_binaries(
         h_insns, h_callees = head_funcs.get(name, ([], []))
         b_count = len(b_insns)
         h_count = len(h_insns)
+        both_present = name in base_funcs and name in head_funcs
         delta_str = (
             f"{h_count - b_count:+d}"
-            if (name in base_funcs and name in head_funcs)
+            if both_present
             else ("head-only" if name not in base_funcs else "base-only")
         )
+        if both_present and b_insns == h_insns:
+            identity_str = "yes"
+        elif both_present and b_count == h_count:
+            identity_str = "no (block order changed)"
+        else:
+            identity_str = "no"
         b_c_str = ", ".join(f"`{c}`" for c in b_callees) if b_callees else "(none)"
         h_c_str = ", ".join(f"`{c}`" for c in h_callees) if h_callees else "(none)"
         lines.append(
-            f"| `{name}` | {b_count} | {h_count} | {delta_str} | {b_c_str} | {h_c_str} |"
+            f"| `{name}` | {b_count} | {h_count} | {delta_str} | {identity_str} | {b_c_str} | {h_c_str} |"
         )
         summary_json[name] = {
             "base_insns": b_count,
@@ -410,16 +538,18 @@ def selftest() -> int:
 
         base_dump = os.path.join(root, "base.dump")
         head_dump = os.path.join(root, "head.dump")
+        base_syms = os.path.join(root, "base.syms")
+        head_syms = os.path.join(root, "head.syms")
         with open(base_dump, "w", encoding="utf-8") as handle:
             handle.write(
-                "0000000000041000 <memspan[1111aaaa]::skip::avx2::skip_until::<&[u8]>>:\n"
-                "   41000:\tcmp    $0x10,%rdx\n"
-                "   41004:\tjb     41010 <memspan[1111aaaa]::skip::avx2::skip_until::<&[u8]>+0x10>\n"
-                "   41006:\tlea    0x1234(%rip),%rax        # 42241 <.rodata+0x100>\n"
-                "   4100d:\tcall   30000 <memspan[1111aaaa]::needles::tail_find_a+0x0>\n"
-                "   41012:\tret\n"
+                "0000000000041030 <memspan[1111aaaa]::skip::avx2::skip_until::<&[u8]>>:\n"
+                "   41030:\tcmp    $0x10,%rdx\n"
+                "   41034:\tjb     41040 <memspan[1111aaaa]::skip::avx2::skip_until::<&[u8]>+0x10>\n"
+                "   41036:\tlea    0x1234(%rip),%rax        # 42271 <.rodata+0x100>\n"
+                "   4103d:\tcall   30000 <memspan[1111aaaa]::needles::tail_find_a+0x0>\n"
+                "   41042:\tret\n"
                 "0000000000042000 <criterion[1111]::bencher::Bencher::iter::<usize, skip_until::bench_graphql_ignored_workload::{closure#0}>>:\n"
-                "   42000:\tcall   41000 <memspan[1111aaaa]::skip::avx2::skip_until::<&[u8]>>\n"
+                "   42000:\tcall   41030 <memspan[1111aaaa]::skip::avx2::skip_until::<&[u8]>>\n"
                 "   42005:\tret\n"
             )
         with open(head_dump, "w", encoding="utf-8") as handle:
@@ -435,14 +565,63 @@ def selftest() -> int:
                 "   53000:\tcall   52000 <memspan[2222bbbb]::skip::avx2::skip_until::<&[u8]>>\n"
                 "   53005:\tret\n"
             )
+        with open(base_syms, "w", encoding="utf-8") as handle:
+            handle.write(
+                "SYMBOL TABLE:\n"
+                "0000000000041030 l     F .text\t0000000000000013 .hidden memspan[1111aaaa]::skip::avx2::skip_until::<&[u8]>\n"
+                "0000000000042000 l     F .text\t0000000000000006 criterion[1111]::bencher::Bencher::iter::<usize, skip_until::bench_graphql_ignored_workload::{closure#0}>\n"
+                "0000000000000000       F *UND*\t0000000000000000 memcmp@GLIBC_2.2.5\n"
+            )
+        with open(head_syms, "w", encoding="utf-8") as handle:
+            handle.write(
+                "SYMBOL TABLE:\n"
+                "0000000000052000 l     F .text\t0000000000000014 .hidden memspan[2222bbbb]::skip::avx2::skip_until::<&[u8]>\n"
+                "0000000000053000 l     F .text\t0000000000000006 criterion[2222]::bencher::Bencher::iter::<usize, skip_until::bench_graphql_ignored_workload::{closure#0}>\n"
+            )
+
+        order_base_exe = os.path.join(root, "order_base.bin")
+        order_head_exe = os.path.join(root, "order_head.bin")
+        for p in (order_base_exe, order_head_exe):
+            with open(p, "wb") as handle:
+                handle.write(b"\x7fELF")
+        order_base_dump = os.path.join(root, "order_base.dump")
+        order_head_dump = os.path.join(root, "order_head.dump")
+        with open(order_base_dump, "w", encoding="utf-8") as handle:
+            handle.write(
+                "0000000000041000 <memspan[1111aaaa]::skip::avx2::skip_until::<&[u8]>>:\n"
+                "   41000:\tcmp    $0x1,%al\n"
+                "   41002:\tmov    $0x2,%ecx\n"
+                "   41007:\txor    %eax,%eax\n"
+                "   41009:\tret\n"
+            )
+        with open(order_head_dump, "w", encoding="utf-8") as handle:
+            handle.write(
+                "0000000000051000 <memspan[2222bbbb]::skip::avx2::skip_until::<&[u8]>>:\n"
+                "   51000:\tmov    $0x2,%ecx\n"
+                "   51005:\tcmp    $0x1,%al\n"
+                "   51007:\txor    %eax,%eax\n"
+                "   51009:\tret\n"
+            )
 
         fake_objdump = os.path.join(root, "objdump")
         with open(fake_objdump, "w", encoding="utf-8") as handle:
             handle.write(
                 "#!/bin/sh\n"
-                "for arg in \"$@\"; do last=\"$arg\"; done\n"
-                f"if [ \"$last\" = \"{base_exe}\" ]; then cat \"{base_dump}\"; exit 0; fi\n"
-                f"if [ \"$last\" = \"{head_exe}\" ]; then cat \"{head_dump}\"; exit 0; fi\n"
+                "mode=d\n"
+                "for arg in \"$@\"; do\n"
+                "  if [ \"$arg\" = \"-t\" ]; then mode=t; fi\n"
+                "  last=\"$arg\"\n"
+                "done\n"
+                f"if [ \"$last\" = \"{base_exe}\" ]; then\n"
+                f"  if [ \"$mode\" = \"t\" ]; then cat \"{base_syms}\"; else cat \"{base_dump}\"; fi\n"
+                "  exit 0\n"
+                "fi\n"
+                f"if [ \"$last\" = \"{head_exe}\" ]; then\n"
+                f"  if [ \"$mode\" = \"t\" ]; then cat \"{head_syms}\"; else cat \"{head_dump}\"; fi\n"
+                "  exit 0\n"
+                "fi\n"
+                f"if [ \"$last\" = \"{order_base_exe}\" ]; then cat \"{order_base_dump}\"; exit 0; fi\n"
+                f"if [ \"$last\" = \"{order_head_exe}\" ]; then cat \"{order_head_dump}\"; exit 0; fi\n"
                 "exit 2\n"
             )
         os.chmod(fake_objdump, 0o755)
@@ -469,14 +648,73 @@ def selftest() -> int:
         )
         out = proc.stdout + proc.stderr
         expect(
-            "1-instruction delta and changed callee reported",
+            "1-instruction delta, identity column, and changed callee reported",
             proc.returncode == 0
-            and "| `memspan::skip::avx2::skip_until::<&[u8]>` | 5 | 6 | +1 |" in out
+            and "| `memspan::skip::avx2::skip_until::<&[u8]>` | 5 | 6 | +1 | no |" in out
+            and "| `criterion::bencher::Bencher::iter::<usize, skip_until::bench_graphql_ignored_workload::{closure#0}>` | 2 | 2 | +0 | yes |" in out
+            and "same sequence (addresses normalized)" in out
             and "memspan::needles::tail_find_a" in out
             and "memspan::needles::tail_find_b" in out
             and "skip_until::bench_graphql_ignored_workload::{closure#0}" in out
             and "+nop" in out,
             out,
+        )
+
+        # Same instruction count in different order -> no + block order changed.
+        proc_order = subprocess.run(
+            [
+                sys.executable,
+                os.path.abspath(__file__),
+                "--base",
+                order_base_exe,
+                "--head",
+                order_head_exe,
+                "--objdump",
+                fake_objdump,
+                "--match",
+                "memspan::skip::avx2::skip_until::<&[u8]>",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        out_order = proc_order.stdout + proc_order.stderr
+        expect(
+            "reordered instructions with equal count report no and block order changed",
+            proc_order.returncode == 0
+            and "| `memspan::skip::avx2::skip_until::<&[u8]>` | 4 | 4 | +0 | no (block order changed) |"
+            in out_order,
+            out_order,
+        )
+
+        # Alignment table reports start address mod 64 and size from symbol table.
+        proc_align = subprocess.run(
+            [
+                sys.executable,
+                os.path.abspath(__file__),
+                "--alignment",
+                "--target",
+                "skip_until",
+                "--exe",
+                f"base={base_exe}",
+                "--exe",
+                f"head={head_exe}",
+                "--objdump",
+                fake_objdump,
+                "--match",
+                "memspan::skip::avx2::skip_until::<&[u8]>",
+                "bench_graphql_ignored_workload",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        out_align = proc_align.stdout + proc_align.stderr
+        expect(
+            "alignment table reports mod 64 and size from symbol table",
+            proc_align.returncode == 0
+            and "| `base` | `memspan::skip::avx2::skip_until::<&[u8]>` | `0x41030` | 48 | 19 |" in out_align
+            and "| `head` | `memspan::skip::avx2::skip_until::<&[u8]>` | `0x52000` | 0 | 20 |" in out_align
+            and "| `base` | `criterion::bencher::Bencher::iter::<usize, skip_until::bench_graphql_ignored_workload::{closure#0}>` | `0x42000` | 0 | 6 |" in out_align,
+            out_align,
         )
 
         # Unmatched substring must exit 1.
@@ -521,7 +759,7 @@ def selftest() -> int:
         expect(
             "pipe alternation matches surviving alternative",
             proc_alt.returncode == 0
-            and "| `memspan::skip::avx2::skip_until::<&[u8]>` | 5 | 6 | +1 |"
+            and "| `memspan::skip::avx2::skip_until::<&[u8]>` | 5 | 6 | +1 | no |"
             in proc_alt.stdout,
             proc_alt.stdout + proc_alt.stderr,
         )
@@ -666,6 +904,15 @@ def selftest() -> int:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--selftest", action="store_true")
+    parser.add_argument("--alignment", action="store_true")
+    parser.add_argument("--target")
+    parser.add_argument(
+        "--exe",
+        action="append",
+        default=[],
+        metavar="SIDE=PATH",
+        help="Side label and executable path for --alignment",
+    )
     parser.add_argument("--base")
     parser.add_argument("--head")
     parser.add_argument("--match", action="extend", nargs="+", default=[])
@@ -680,6 +927,26 @@ def main() -> int:
 
     if args.selftest:
         return selftest()
+    if args.alignment:
+        if not (args.exe and args.match):
+            parser.error("--alignment requires at least one --exe SIDE=PATH and --match")
+        sides: list[tuple[str, str]] = []
+        for spec in args.exe:
+            if "=" not in spec:
+                parser.error(f"--exe expects SIDE=PATH, got `{spec}`")
+            side, path = spec.split("=", 1)
+            if not side or not path:
+                parser.error(f"--exe expects non-empty SIDE=PATH, got `{spec}`")
+            sides.append((side, path))
+        sys.stdout.write(
+            alignment_report(
+                sides,
+                args.match,
+                objdump_bin=args.objdump,
+                target=args.target,
+            )
+        )
+        return 0
     if args.compare_callees:
         sys.stdout.write(compare_callees_report(*args.compare_callees))
         return 0
