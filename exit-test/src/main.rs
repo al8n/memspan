@@ -50,29 +50,33 @@ fn lscpu_field(text: &str, prefix: &str) -> Option<String> {
 }
 
 fn gather_host_info(best_override: Option<String>) -> HostInfo {
-  let mut cpu = String::from("unknown");
-  let mut family = String::from("unknown");
-  let mut model = String::from("unknown");
-  let mut hypervisor = String::from("none");
-
   #[cfg(target_os = "linux")]
-  if let Some(out) = run_cmd_stdout("lscpu", &[]) {
-    if let Some(v) = lscpu_field(&out, "Model name:") {
-      cpu = v;
+  let (cpu, family, model, hypervisor) = {
+    let mut cpu = String::from("unknown");
+    let mut family = String::from("unknown");
+    let mut model = String::from("unknown");
+    let mut hypervisor = String::from("none");
+    if let Some(out) = run_cmd_stdout("lscpu", &[]) {
+      if let Some(v) = lscpu_field(&out, "Model name:") {
+        cpu = v;
+      }
+      if let Some(v) = lscpu_field(&out, "CPU family:") {
+        family = v;
+      }
+      if let Some(v) = lscpu_field(&out, "Model:") {
+        model = v;
+      }
+      if let Some(v) = lscpu_field(&out, "Hypervisor vendor:") {
+        hypervisor = v;
+      }
     }
-    if let Some(v) = lscpu_field(&out, "CPU family:") {
-      family = v;
-    }
-    if let Some(v) = lscpu_field(&out, "Model:") {
-      model = v;
-    }
-    if let Some(v) = lscpu_field(&out, "Hypervisor vendor:") {
-      hypervisor = v;
-    }
-  }
+    (cpu, family, model, hypervisor)
+  };
 
   #[cfg(target_os = "macos")]
-  {
+  let (cpu, family, model, hypervisor) = {
+    let mut cpu = String::from("unknown");
+    let mut model = String::from("unknown");
     if let Some(out) = run_cmd_stdout("sysctl", &["-n", "machdep.cpu.brand_string"]) {
       let val = out.trim();
       if !val.is_empty() {
@@ -93,15 +97,24 @@ fn gather_host_info(best_override: Option<String>) -> HostInfo {
         model = val.to_string();
       }
     }
-    family = String::from(std::env::consts::ARCH);
-    hypervisor = String::from("Apple");
-  }
+    (
+      cpu,
+      String::from(std::env::consts::ARCH),
+      model,
+      String::from("Apple"),
+    )
+  };
 
   #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-  {
+  let (cpu, family, model, hypervisor) = {
     let _ = run_cmd_stdout("uname", &["-m"]);
-    let _ = lscpu_field("", "");
-  }
+    (
+      String::from("unknown"),
+      String::from(std::env::consts::ARCH),
+      String::from("unknown"),
+      String::from("none"),
+    )
+  };
 
   let best = best_override.unwrap_or_else(|| tier_kind_name(Tier::current().kind()).to_string());
 

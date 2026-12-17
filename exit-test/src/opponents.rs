@@ -2,7 +2,7 @@
 
 use std::hint::black_box;
 
-use fearless_simd::{Level, Simd, SimdBase, SimdFrom, SimdInt, SimdMask, u8x16};
+use fearless_simd::{Level, Simd, SimdBase, SimdFrom, SimdMask, u8x16};
 use memspan::{
   Tier, TierKind, skip_ascii_with, skip_field_content_with, skip_tchar_with,
   skip_until_or_non_ascii_with, skip_until_with, skip_while_with,
@@ -222,7 +222,7 @@ fn fs_find_any_chunked<S: Simd, const N: usize>(
     let mut m = v.simd_eq(splats[0]);
     let mut i = 1;
     while i < N {
-      m = m | v.simd_eq(splats[i]);
+      m |= v.simd_eq(splats[i]);
       i += 1;
     }
     if m.any_true() {
@@ -367,11 +367,11 @@ enum MemchrArch {
   #[cfg(target_arch = "x86_64")]
   Avx2Three(memchr::arch::x86_64::avx2::memchr::Three),
   #[cfg(target_arch = "aarch64")]
-  NeonOne(memchr::arch::aarch64::neon::memchr::One),
+  One(memchr::arch::aarch64::neon::memchr::One),
   #[cfg(target_arch = "aarch64")]
-  NeonTwo(memchr::arch::aarch64::neon::memchr::Two),
+  Two(memchr::arch::aarch64::neon::memchr::Two),
   #[cfg(target_arch = "aarch64")]
-  NeonThree(memchr::arch::aarch64::neon::memchr::Three),
+  Three(memchr::arch::aarch64::neon::memchr::Three),
 }
 
 impl MemchrArch {
@@ -391,11 +391,11 @@ impl MemchrArch {
       #[cfg(target_arch = "x86_64")]
       MemchrArch::Avx2Three(s) => s.find(haystack),
       #[cfg(target_arch = "aarch64")]
-      MemchrArch::NeonOne(s) => s.find(haystack),
+      MemchrArch::One(s) => s.find(haystack),
       #[cfg(target_arch = "aarch64")]
-      MemchrArch::NeonTwo(s) => s.find(haystack),
+      MemchrArch::Two(s) => s.find(haystack),
       #[cfg(target_arch = "aarch64")]
-      MemchrArch::NeonThree(s) => s.find(haystack),
+      MemchrArch::Three(s) => s.find(haystack),
     }
   }
 }
@@ -430,16 +430,16 @@ fn resolve_memchr_arch(kind: TierKind, n: usize) -> Option<MemchrArch> {
     }
     #[cfg(target_arch = "aarch64")]
     (TierKind::Neon, 1) => {
-      memchr::arch::aarch64::neon::memchr::One::new(DELIMS[0]).map(MemchrArch::NeonOne)
+      memchr::arch::aarch64::neon::memchr::One::new(DELIMS[0]).map(MemchrArch::One)
     }
     #[cfg(target_arch = "aarch64")]
     (TierKind::Neon, 2) => {
-      memchr::arch::aarch64::neon::memchr::Two::new(DELIMS[0], DELIMS[1]).map(MemchrArch::NeonTwo)
+      memchr::arch::aarch64::neon::memchr::Two::new(DELIMS[0], DELIMS[1]).map(MemchrArch::Two)
     }
     #[cfg(target_arch = "aarch64")]
     (TierKind::Neon, 3) => {
       memchr::arch::aarch64::neon::memchr::Three::new(DELIMS[0], DELIMS[1], DELIMS[2])
-        .map(MemchrArch::NeonThree)
+        .map(MemchrArch::Three)
     }
     _ => None,
   }
