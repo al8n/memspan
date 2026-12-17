@@ -14,10 +14,18 @@ on:
     paths:
       - 'benches/**'
       - 'src/**'
+      - 'ci/ab_*'
+      - 'ci/icount/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/benchmark.yml'
   workflow_dispatch:
+    inputs:
+      base:
+        description: 'Base revision to compare against (empty = merge-base with origin/main)'
+        required: false
+        default: ''
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
@@ -246,8 +254,6 @@ jobs:
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 120
-    env:
-      RUSTFLAGS: --cfg memspan_disable_avx512
     steps:
       - uses: actions/checkout@v7
         with:
@@ -259,31 +265,520 @@ jobs:
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
 
-      # Without AVX2 both sides would run their 128-bit kernels, and the table
-      # would say nothing about the AVX2 tier.
-      - name: Require AVX2, the tier both sides are pinned to
+      - name: Install Valgrind and check binutils
         shell: bash
         run: |
-          if ! missing="$(bash ci/cpu_tier.sh missing avx2)"; then
-            echo "::error::this runner reports no ${missing:-flags line}, so the A/B cannot run at AVX2"
+          sudo apt-get update && sudo apt-get install -y valgrind binutils
+          valgrind --version
+          objdump --version | head -n1
+
+      - name: Resolve base revision, tier policy, and runner metadata
+        shell: bash
+        env:
+          BASE_INPUT: ${{ inputs.base }}
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          if [ -n "$BASE_INPUT" ]; then
+            if ! git cat-file -e "${BASE_INPUT}^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$BASE_INPUT"
+            fi
+            base_rev="$(git rev-parse --verify "${BASE_INPUT}^{commit}")"
+          else
+            base_rev="$(git merge-base HEAD "origin/$BASE_REF")"
+          fi
+          head_rev="$(git rev-parse HEAD)"
+
+          if git cat-file -e "${base_rev}:src/tier.rs" 2>/dev/null; then
+            has_tier=true
+          else
+            has_tier=false
+          fi
+
+          cpu="$(lscpu | awk -F: '/^Model name:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
+          family="$(lscpu | awk -F: '/^CPU family:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
+          model="$(lscpu | awk -F: '/^Model:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
+          hypervisor="$(lscpu | awk -F: '/^Hypervisor vendor:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
+          cpu="${cpu:-unknown}"
+          family="${family:-unknown}"
+          model="${model:-unknown}"
+          hypervisor="${hypervisor:-none}"
+          best="$(bash ci/cpu_tier.sh best)"
+
+          echo "runner: cpu=${cpu} | family=${family} | model=${model} | hypervisor=${hypervisor} | best=${best}"
+
+          if [ "$has_tier" = true ]; then
+            if ! missing="$(bash ci/cpu_tier.sh missing avx2)"; then
+              echo "::error::this runner reports no ${missing:-flags line}, so the A/B cannot run at AVX2"
+              exit 1
+            fi
+            pin_rustflags="--cfg memspan_disable_avx512"
+            shifted_base=0
+            rule="base has src/tier.rs -> both sides pinned with --cfg memspan_disable_avx512 (both dispatch through Kind alike; preserves the AVX2-tier table for skip_class_macro)"
+            host="${cpu}, at most AVX2 (pinned)"
+          else
+            if [ "$best" = "avx512" ]; then
+              echo "::error::re-dispatch: this runner holds AVX-512, and a pin would make a pre-Tier base's dispatcher one compare shorter"
+              exit 1
+            fi
+            if [ "$best" != "avx2" ]; then
+              echo "::error::this runner reports best=${best} (expected avx2 for pre-Tier F3 attribution)"
+              exit 1
+            fi
+            pin_rustflags=""
+            shifted_base=1
+            rule="base predates src/tier.rs -> unpinned on an avx2-best runner so compile-time pinning cannot shorten a pre-Tier dispatcher, plus base-shifted (-C llvm-args=-align-all-functions=6) placement floor"
+            host="${cpu}, native AVX2 (unpinned)"
+          fi
+
+          {
+            echo "AB_BASE_REV=$base_rev"
+            echo "AB_HEAD_REV=$head_rev"
+            echo "AB_HAS_TIER=$has_tier"
+            echo "AB_PIN_RUSTFLAGS=$pin_rustflags"
+            echo "AB_SHIFTED_BASE=$shifted_base"
+            echo "AB_HOST=$host"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "## ab runner & policy"
+            echo ""
+            echo "- base \`${base_rev}\` (has \`src/tier.rs\`: \`${has_tier}\`), head \`${head_rev}\`"
+            echo "- model fields: cpu=\`${cpu}\`, family=\`${family}\`, model=\`${model}\`, hypervisor=\`${hypervisor}\`, best=\`${best}\`"
+            echo "- rule: ${rule}"
+            echo ""
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Run selftests for A/B tooling
+        shell: bash
+        run: |
+          python3 ci/ab_compare.py --selftest
+          python3 ci/ab_icount.py --selftest
+          python3 ci/ab_disasm.py --selftest
+
+      - name: Run the benches on base and head
+        shell: bash
+        run: |
+          RUSTFLAGS="$AB_PIN_RUSTFLAGS" AB_SHIFTED_BASE="$AB_SHIFTED_BASE" \
+            bash ci/ab_bench.sh "$AB_BASE_REV" "$RUNNER_TEMP/ab"
+
+      - name: Compare wall-clock timings (and placement floor when pre-Tier)
+        shell: bash
+        run: |
+          wall_table="$RUNNER_TEMP/ab/wall-table.md"
+          python3 ci/ab_compare.py --criterion-home "$RUNNER_TEMP/ab/criterion" \
+            --base-rev "$AB_BASE_REV" --head-rev "$AB_HEAD_REV" --host "$AB_HOST" \
+            | tee "$wall_table"
+          if ! grep -q '^|' "$wall_table"; then
+            echo "::error::ci/ab_compare.py produced an empty table"
+            exit 1
+          fi
+          cat "$wall_table" >> "$GITHUB_STEP_SUMMARY"
+
+          if [ "$AB_SHIFTED_BASE" = "1" ]; then
+            python3 - "$RUNNER_TEMP/ab/criterion" "$RUNNER_TEMP/ab/criterion-floor" <<'PY'
+          import os, shutil, sys
+
+          src_root, dst_root = sys.argv[1], sys.argv[2]
+          count = 0
+          for dirpath, _dirnames, filenames in os.walk(src_root):
+              if os.path.basename(dirpath) != "base-shifted" or "estimates.json" not in filenames:
+                  continue
+              parent = os.path.dirname(dirpath)
+              rel = os.path.relpath(parent, src_root)
+              base_src = os.path.join(parent, "base")
+              if not os.path.isfile(os.path.join(base_src, "estimates.json")):
+                  continue
+              dst_parent = os.path.join(dst_root, rel)
+              shutil.copytree(base_src, os.path.join(dst_parent, "base"), dirs_exist_ok=True)
+              shutil.copytree(dirpath, os.path.join(dst_parent, "head"), dirs_exist_ok=True)
+              count += 1
+          if count == 0:
+              print("::error::no base-shifted criterion estimates found for placement floor", file=sys.stderr)
+              sys.exit(1)
+          print(f"copied {count} base vs base-shifted pairs for placement floor")
+          PY
+            floor_table="$RUNNER_TEMP/ab/floor-table.md"
+            python3 ci/ab_compare.py --criterion-home "$RUNNER_TEMP/ab/criterion-floor" \
+              --base-rev "${AB_BASE_REV}-unshifted" --head-rev "${AB_BASE_REV}-shifted" \
+              --host "$AB_HOST (placement floor: -align-all-functions=6)" \
+              | tee "$floor_table"
+            if ! grep -q '^|' "$floor_table"; then
+              echo "::error::placement-floor ci/ab_compare.py produced an empty table"
+              exit 1
+            fi
+            cat "$floor_table" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Count instructions and branches under Callgrind
+        shell: bash
+        run: |
+          icount_table="$RUNNER_TEMP/ab/icount-table.md"
+          python3 ci/ab_icount.py \
+            --base-tree "$RUNNER_TEMP/ab/base" \
+            --head-tree "$PWD" \
+            --work-dir "$RUNNER_TEMP/ab/icount" \
+            --rustflags "$AB_PIN_RUSTFLAGS" \
+            | tee "$icount_table"
+          if ! grep -q '^|' "$icount_table"; then
+            echo "::error::ci/ab_icount.py produced an empty table"
+            exit 1
+          fi
+          cat "$icount_table" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Disassemble bench and icount binaries
+        shell: bash
+        run: |
+          eval "$(python3 - "$RUNNER_TEMP/ab/exes-base.json" "$RUNNER_TEMP/ab/exes-head.json" <<'PY'
+          import json, shlex, sys
+          b = json.load(open(sys.argv[1]))
+          h = json.load(open(sys.argv[2]))
+          for target in ("skip_until", "skip_while"):
+              if target not in b or target not in h:
+                  raise SystemExit(f"missing {target} executable in base/head exes JSON")
+              print(f"BASE_{target.upper()}={shlex.quote(b[target])}")
+              print(f"HEAD_{target.upper()}={shlex.quote(h[target])}")
+          PY
+          )"
+          BASE_ICOUNT="$RUNNER_TEMP/ab/icount/target-base/release/memspan-icount"
+          HEAD_ICOUNT="$RUNNER_TEMP/ab/icount/target-head/release/memspan-icount"
+
+          python3 ci/ab_disasm.py \
+            --base "$BASE_SKIP_UNTIL" \
+            --head "$HEAD_SKIP_UNTIL" \
+            --callees-json "$RUNNER_TEMP/ab/callees-skip-until.json" \
+            --match bench_graphql_ignored_workload bench_quote_or_escape_workload bench_comment_newline_workload "memspan::skip::avx2::skip_until::<&[u8]>" \
+            | tee "$RUNNER_TEMP/ab/disasm-skip-until.md"
+          if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-skip-until.md"; then
+            echo "::error::ab_disasm.py produced an empty table for skip_until"
             exit 1
           fi
 
-      - name: Run the benches on the merge-base and on the head
+          python3 ci/ab_disasm.py \
+            --base "$BASE_SKIP_WHILE" \
+            --head "$HEAD_SKIP_WHILE" \
+            --callees-json "$RUNNER_TEMP/ab/callees-skip-while.json" \
+            --match bench_pretty_json_workload bench_single_byte_workload "memspan::skip::avx2::skip_while::<&[u8]>" \
+            | tee "$RUNNER_TEMP/ab/disasm-skip-while.md"
+          if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-skip-while.md"; then
+            echo "::error::ab_disasm.py produced an empty table for skip_while"
+            exit 1
+          fi
+
+          python3 ci/ab_disasm.py \
+            --base "$BASE_ICOUNT" \
+            --head "$HEAD_ICOUNT" \
+            --callees-json "$RUNNER_TEMP/ab/callees-icount.json" \
+            --match row_graphql_ignored_dynamic row_quote_or_escape_dynamic row_comment_newline_dynamic row_pretty_json_dynamic row_spaces_dynamic "memspan::skip::avx2::skip_until::<&[u8]>" "memspan::skip::avx2::skip_while::<&[u8]>" \
+            | tee "$RUNNER_TEMP/ab/disasm-icount.md"
+          if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-icount.md"; then
+            echo "::error::ab_disasm.py produced an empty table for memspan-icount"
+            exit 1
+          fi
+
+          python3 ci/ab_disasm.py \
+            --compare-callees "$RUNNER_TEMP/ab/callees-skip-until.json" "$RUNNER_TEMP/ab/callees-skip-while.json" "$RUNNER_TEMP/ab/callees-icount.json" \
+            | tee "$RUNNER_TEMP/ab/callees-compare.md"
+          if ! grep -q '^|' "$RUNNER_TEMP/ab/callees-compare.md"; then
+            echo "::error::ab_disasm.py --compare-callees produced an empty table"
+            exit 1
+          fi
+
+          python3 - "$GITHUB_STEP_SUMMARY" \
+            "$RUNNER_TEMP/ab/callees-compare.md" \
+            "$RUNNER_TEMP/ab/disasm-skip-until.md" \
+            "$RUNNER_TEMP/ab/disasm-skip-while.md" \
+            "$RUNNER_TEMP/ab/disasm-icount.md" <<'PY'
+          import os, sys
+          summary_path = sys.argv[1]
+          limit = 900 * 1024
+          used = os.path.getsize(summary_path) if os.path.exists(summary_path) else 0
+          with open(summary_path, "a", encoding="utf-8") as out:
+              for path in sys.argv[2:]:
+                  text = open(path, encoding="utf-8").read()
+                  if used + len(text.encode("utf-8")) <= limit:
+                      out.write(text + "\n")
+                      used += len(text.encode("utf-8")) + 1
+                  else:
+                      table_only = "\n".join(line for line in text.splitlines() if line.startswith("#") or line.startswith("|") or not line)
+                      snippet = table_only + "\n\n_(diffs truncated in step summary due to size limit; see step log)_\n\n"
+                      if used + len(snippet.encode("utf-8")) <= limit:
+                          out.write(snippet)
+                          used += len(snippet.encode("utf-8"))
+          PY
+
+      - name: Stage bench and icount binaries
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          stage="$RUNNER_TEMP/ab/artifacts"
+          mkdir -p "$stage/base" "$stage/head"
+          python3 - "$RUNNER_TEMP/ab" "$stage" <<'PY'
+          import json, os, shutil, sys
+
+          ab_dir, stage = sys.argv[1], sys.argv[2]
+          for side in ("base", "head", "base-shifted"):
+              exes_path = os.path.join(ab_dir, f"exes-{side}.json")
+              if not os.path.isfile(exes_path):
+                  continue
+              side_dir = os.path.join(stage, side)
+              os.makedirs(side_dir, exist_ok=True)
+              exes = json.load(open(exes_path))
+              for name in ("skip_until", "skip_while"):
+                  if name in exes and os.path.isfile(exes[name]):
+                      shutil.copy2(exes[name], os.path.join(side_dir, name))
+              ic = os.path.join(ab_dir, "icount", f"target-{side}", "release", "memspan-icount")
+              if os.path.isfile(ic):
+                  shutil.copy2(ic, os.path.join(side_dir, "memspan-icount"))
+          PY
+          ls -la "$stage"/*
+
+      - name: Upload A/B binaries
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ab-bench-binaries-ab
+          path: ${{ runner.temp }}/ab/artifacts
+          retention-days: 14
+
+  ab-native:
+    name: ab-native-ubuntu-x86_64
+    if: github.event_name != 'push'
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Resolve base revision and check Tier availability
         shell: bash
         env:
+          BASE_INPUT: ${{ inputs.base }}
           BASE_REF: ${{ github.base_ref || 'main' }}
         run: |
-          base_rev="$(git merge-base HEAD "origin/$BASE_REF")"
-          echo "AB_BASE_REV=$base_rev" >> "$GITHUB_ENV"
-          echo "base: $base_rev, the merge-base with origin/$BASE_REF"
-          echo "head: $(git rev-parse HEAD)"
-          bash ci/ab_bench.sh "$base_rev" "$RUNNER_TEMP/ab"
+          if [ -n "$BASE_INPUT" ]; then
+            if ! git cat-file -e "${BASE_INPUT}^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$BASE_INPUT"
+            fi
+            base_rev="$(git rev-parse --verify "${BASE_INPUT}^{commit}")"
+          else
+            base_rev="$(git merge-base HEAD "origin/$BASE_REF")"
+          fi
+          head_rev="$(git rev-parse HEAD)"
 
-      - name: Compare the head with the base
+          cpu="$(lscpu | awk -F: '/^Model name:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
+          family="$(lscpu | awk -F: '/^CPU family:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
+          model="$(lscpu | awk -F: '/^Model:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
+          hypervisor="$(lscpu | awk -F: '/^Hypervisor vendor:/ {sub(/^[ \t]+/, "", $2); print $2; exit}')"
+          cpu="${cpu:-unknown}"
+          family="${family:-unknown}"
+          model="${model:-unknown}"
+          hypervisor="${hypervisor:-none}"
+          best="$(bash ci/cpu_tier.sh best)"
+          echo "runner: cpu=${cpu} | family=${family} | model=${model} | hypervisor=${hypervisor} | best=${best}"
+
+          if ! git cat-file -e "${base_rev}:src/tier.rs" 2>/dev/null; then
+            echo "AB_NATIVE_SKIP=1" >> "$GITHUB_ENV"
+            msg="ab-native skipped cleanly: base \`${base_rev}\` predates \`src/tier.rs\`, so unpinned native comparison does not apply."
+            echo "$msg"
+            {
+              echo "## ab-native runner & policy"
+              echo ""
+              echo "- base \`${base_rev}\`, head \`${head_rev}\`"
+              echo "- model fields: cpu=\`${cpu}\`, family=\`${family}\`, model=\`${model}\`, hypervisor=\`${hypervisor}\`, best=\`${best}\`"
+              echo "- rule: ${msg}"
+              echo ""
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          {
+            echo "AB_NATIVE_SKIP=0"
+            echo "AB_BASE_REV=$base_rev"
+            echo "AB_HEAD_REV=$head_rev"
+            echo "AB_HOST=${cpu}, native unpinned (cpu_tier.sh best: ${best})"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "## ab-native runner & policy"
+            echo ""
+            echo "- base \`${base_rev}\` (has \`src/tier.rs\`), head \`${head_rev}\`"
+            echo "- model fields: cpu=\`${cpu}\`, family=\`${family}\`, model=\`${model}\`, hypervisor=\`${hypervisor}\`, best=\`${best}\`"
+            echo "- rule: base has src/tier.rs -> unpinned native run (no memspan_disable_avx512) to compare native AVX-512 or native AVX2 kernels directly"
+            echo ""
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Rust
+        if: env.AB_NATIVE_SKIP != '1'
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Install Valgrind and check binutils
+        if: env.AB_NATIVE_SKIP != '1'
         shell: bash
         run: |
-          host="$(grep -m1 'model name' /proc/cpuinfo | cut -d: -f2- | xargs), at most AVX2"
+          sudo apt-get update && sudo apt-get install -y valgrind binutils
+          valgrind --version
+          objdump --version | head -n1
+
+      - name: Run the unpinned native benches on base and head
+        if: env.AB_NATIVE_SKIP != '1'
+        shell: bash
+        run: |
+          RUSTFLAGS="" AB_SHIFTED_BASE=0 \
+            bash ci/ab_bench.sh "$AB_BASE_REV" "$RUNNER_TEMP/ab"
+
+      - name: Compare native wall-clock timings
+        if: env.AB_NATIVE_SKIP != '1'
+        shell: bash
+        run: |
+          wall_table="$RUNNER_TEMP/ab/wall-table.md"
           python3 ci/ab_compare.py --criterion-home "$RUNNER_TEMP/ab/criterion" \
-            --base-rev "$AB_BASE_REV" --head-rev "$(git rev-parse HEAD)" --host "$host" \
-            | tee -a "$GITHUB_STEP_SUMMARY"
+            --base-rev "$AB_BASE_REV" --head-rev "$AB_HEAD_REV" --host "$AB_HOST" \
+            | tee "$wall_table"
+          if ! grep -q '^|' "$wall_table"; then
+            echo "::error::ci/ab_compare.py produced an empty table"
+            exit 1
+          fi
+          cat "$wall_table" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Count instructions and branches and report native tiers
+        if: env.AB_NATIVE_SKIP != '1'
+        shell: bash
+        run: |
+          icount_table="$RUNNER_TEMP/ab/icount-table.md"
+          python3 ci/ab_icount.py \
+            --base-tree "$RUNNER_TEMP/ab/base" \
+            --head-tree "$PWD" \
+            --work-dir "$RUNNER_TEMP/ab/icount" \
+            --rustflags "" \
+            | tee "$icount_table"
+          if ! grep -q '^|' "$icount_table"; then
+            echo "::error::ci/ab_icount.py produced an empty table"
+            exit 1
+          fi
+          base_tier="$("$RUNNER_TEMP/ab/icount/target-base/release/memspan-icount" --tier)"
+          head_tier="$("$RUNNER_TEMP/ab/icount/target-head/release/memspan-icount" --tier)"
+          echo "memspan-icount --tier: base=${base_tier}, head=${head_tier}"
+          {
+            echo "- \`memspan-icount --tier\`: base \`${base_tier}\`, head \`${head_tier}\`"
+            echo ""
+            cat "$icount_table"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Disassemble native bench and icount binaries
+        if: env.AB_NATIVE_SKIP != '1'
+        shell: bash
+        run: |
+          eval "$(python3 - "$RUNNER_TEMP/ab/exes-base.json" "$RUNNER_TEMP/ab/exes-head.json" <<'PY'
+          import json, shlex, sys
+          b = json.load(open(sys.argv[1]))
+          h = json.load(open(sys.argv[2]))
+          for target in ("skip_until", "skip_while"):
+              if target not in b or target not in h:
+                  raise SystemExit(f"missing {target} executable in base/head exes JSON")
+              print(f"BASE_{target.upper()}={shlex.quote(b[target])}")
+              print(f"HEAD_{target.upper()}={shlex.quote(h[target])}")
+          PY
+          )"
+          BASE_ICOUNT="$RUNNER_TEMP/ab/icount/target-base/release/memspan-icount"
+          HEAD_ICOUNT="$RUNNER_TEMP/ab/icount/target-head/release/memspan-icount"
+
+          python3 ci/ab_disasm.py \
+            --base "$BASE_SKIP_UNTIL" \
+            --head "$HEAD_SKIP_UNTIL" \
+            --callees-json "$RUNNER_TEMP/ab/callees-skip-until.json" \
+            --match bench_graphql_ignored_workload bench_quote_or_escape_workload bench_comment_newline_workload "memspan::skip::avx2::skip_until::<&[u8]>" \
+            | tee "$RUNNER_TEMP/ab/disasm-skip-until.md"
+          if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-skip-until.md"; then
+            echo "::error::ab_disasm.py produced an empty table for skip_until"
+            exit 1
+          fi
+
+          python3 ci/ab_disasm.py \
+            --base "$BASE_SKIP_WHILE" \
+            --head "$HEAD_SKIP_WHILE" \
+            --callees-json "$RUNNER_TEMP/ab/callees-skip-while.json" \
+            --match bench_pretty_json_workload bench_single_byte_workload "memspan::skip::avx2::skip_while::<&[u8]>" \
+            | tee "$RUNNER_TEMP/ab/disasm-skip-while.md"
+          if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-skip-while.md"; then
+            echo "::error::ab_disasm.py produced an empty table for skip_while"
+            exit 1
+          fi
+
+          python3 ci/ab_disasm.py \
+            --base "$BASE_ICOUNT" \
+            --head "$HEAD_ICOUNT" \
+            --callees-json "$RUNNER_TEMP/ab/callees-icount.json" \
+            --match row_graphql_ignored_dynamic row_quote_or_escape_dynamic row_comment_newline_dynamic row_pretty_json_dynamic row_spaces_dynamic "memspan::skip::avx2::skip_until::<&[u8]>" "memspan::skip::avx2::skip_while::<&[u8]>" \
+            | tee "$RUNNER_TEMP/ab/disasm-icount.md"
+          if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-icount.md"; then
+            echo "::error::ab_disasm.py produced an empty table for memspan-icount"
+            exit 1
+          fi
+
+          python3 ci/ab_disasm.py \
+            --compare-callees "$RUNNER_TEMP/ab/callees-skip-until.json" "$RUNNER_TEMP/ab/callees-skip-while.json" "$RUNNER_TEMP/ab/callees-icount.json" \
+            | tee "$RUNNER_TEMP/ab/callees-compare.md"
+          if ! grep -q '^|' "$RUNNER_TEMP/ab/callees-compare.md"; then
+            echo "::error::ab_disasm.py --compare-callees produced an empty table"
+            exit 1
+          fi
+
+          python3 - "$GITHUB_STEP_SUMMARY" \
+            "$RUNNER_TEMP/ab/callees-compare.md" \
+            "$RUNNER_TEMP/ab/disasm-skip-until.md" \
+            "$RUNNER_TEMP/ab/disasm-skip-while.md" \
+            "$RUNNER_TEMP/ab/disasm-icount.md" <<'PY'
+          import os, sys
+          summary_path = sys.argv[1]
+          limit = 900 * 1024
+          used = os.path.getsize(summary_path) if os.path.exists(summary_path) else 0
+          with open(summary_path, "a", encoding="utf-8") as out:
+              for path in sys.argv[2:]:
+                  text = open(path, encoding="utf-8").read()
+                  if used + len(text.encode("utf-8")) <= limit:
+                      out.write(text + "\n")
+                      used += len(text.encode("utf-8")) + 1
+                  else:
+                      table_only = "\n".join(line for line in text.splitlines() if line.startswith("#") or line.startswith("|") or not line)
+                      snippet = table_only + "\n\n_(diffs truncated in step summary due to size limit; see step log)_\n\n"
+                      if used + len(snippet.encode("utf-8")) <= limit:
+                          out.write(snippet)
+                          used += len(snippet.encode("utf-8"))
+          PY
+
+      - name: Stage native bench and icount binaries
+        if: ${{ !cancelled() && env.AB_NATIVE_SKIP != '1' }}
+        shell: bash
+        run: |
+          stage="$RUNNER_TEMP/ab/artifacts"
+          mkdir -p "$stage/base" "$stage/head"
+          python3 - "$RUNNER_TEMP/ab" "$stage" <<'PY'
+          import json, os, shutil, sys
+
+          ab_dir, stage = sys.argv[1], sys.argv[2]
+          for side in ("base", "head"):
+              exes_path = os.path.join(ab_dir, f"exes-{side}.json")
+              if not os.path.isfile(exes_path):
+                  continue
+              side_dir = os.path.join(stage, side)
+              os.makedirs(side_dir, exist_ok=True)
+              exes = json.load(open(exes_path))
+              for name in ("skip_until", "skip_while"):
+                  if name in exes and os.path.isfile(exes[name]):
+                      shutil.copy2(exes[name], os.path.join(side_dir, name))
+              ic = os.path.join(ab_dir, "icount", f"target-{side}", "release", "memspan-icount")
+              if os.path.isfile(ic):
+                  shutil.copy2(ic, os.path.join(side_dir, "memspan-icount"))
+          PY
+          ls -la "$stage"/*
+
+      - name: Upload native A/B binaries
+        if: ${{ !cancelled() && env.AB_NATIVE_SKIP != '1' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ab-bench-binaries-ab-native
+          path: ${{ runner.temp }}/ab/artifacts
+          retention-days: 14
