@@ -1439,6 +1439,7 @@ mod probe {
         entered[Counter::Scalar as usize] > 0,
         "{start:?} lowered to SSE2 under memspan_disable_sse2 entered no scalar arm"
       );
+      println!("memspan_disable_sse2: {start:?} lowered to SSE2 answered from the scalar path");
     } else {
       assert!(
         entered[Counter::Sse2 as usize] > 0,
