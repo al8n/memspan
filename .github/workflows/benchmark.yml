@@ -262,16 +262,6 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
 
-      - name: Install Rust
-        run: rustup update stable --no-self-update && rustup default stable
-
-      - name: Install Valgrind and check binutils
-        shell: bash
-        run: |
-          sudo apt-get update && sudo apt-get install -y valgrind binutils
-          valgrind --version
-          objdump --version | head -n1
-
       - name: Resolve base revision, tier policy, and runner metadata
         shell: bash
         env:
@@ -347,6 +337,16 @@ jobs:
             echo "- rule: ${rule}"
             echo ""
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+
+      - name: Install Valgrind and check binutils
+        shell: bash
+        run: |
+          sudo apt-get update && sudo apt-get install -y valgrind binutils
+          valgrind --version
+          objdump --version | head -n1
 
       - name: Run selftests for A/B tooling
         shell: bash
@@ -446,7 +446,7 @@ jobs:
             --base "$BASE_SKIP_UNTIL" \
             --head "$HEAD_SKIP_UNTIL" \
             --callees-json "$RUNNER_TEMP/ab/callees-skip-until.json" \
-            --match bench_graphql_ignored_workload bench_quote_or_escape_workload bench_comment_newline_workload "memspan::skip::avx2::skip_until::<&[u8]>" \
+            --match "skip_until::scan_all_dispatch::<&[u8]>" "memspan::skip::avx2::skip_until::<&[u8]>" "skip_until::bench_graphql_ignored_workload|skip_until::bench_quote_or_escape_workload|skip_until::bench_comment_newline_workload" \
             | tee "$RUNNER_TEMP/ab/disasm-skip-until.md"
           if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-skip-until.md"; then
             echo "::error::ab_disasm.py produced an empty table for skip_until"
@@ -457,7 +457,7 @@ jobs:
             --base "$BASE_SKIP_WHILE" \
             --head "$HEAD_SKIP_WHILE" \
             --callees-json "$RUNNER_TEMP/ab/callees-skip-while.json" \
-            --match bench_pretty_json_workload bench_single_byte_workload "memspan::skip::avx2::skip_while::<&[u8]>" \
+            --match "skip_while::scan_all_dispatch::<&[u8]>" "memspan::skip::avx2::skip_while::<&[u8]>" "skip_while::bench_pretty_json_workload|skip_while::bench_single_byte_workload" \
             | tee "$RUNNER_TEMP/ab/disasm-skip-while.md"
           if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-skip-while.md"; then
             echo "::error::ab_disasm.py produced an empty table for skip_while"
@@ -468,7 +468,7 @@ jobs:
             --base "$BASE_ICOUNT" \
             --head "$HEAD_ICOUNT" \
             --callees-json "$RUNNER_TEMP/ab/callees-icount.json" \
-            --match row_graphql_ignored_dynamic row_quote_or_escape_dynamic row_comment_newline_dynamic row_pretty_json_dynamic row_spaces_dynamic "memspan::skip::avx2::skip_until::<&[u8]>" "memspan::skip::avx2::skip_while::<&[u8]>" \
+            --match row_graphql_ignored_dynamic row_quote_or_escape_dynamic row_comment_newline_dynamic row_pretty_json_dynamic row_spaces_dynamic "memspan_icount::scan_all_until::<&[u8]>" "memspan_icount::scan_all_while::<&[u8]>" "memspan::skip::avx2::skip_until::<&[u8]>" "memspan::skip::avx2::skip_while::<&[u8]>" \
             | tee "$RUNNER_TEMP/ab/disasm-icount.md"
           if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-icount.md"; then
             echo "::error::ab_disasm.py produced an empty table for memspan-icount"
@@ -689,7 +689,7 @@ jobs:
             --base "$BASE_SKIP_UNTIL" \
             --head "$HEAD_SKIP_UNTIL" \
             --callees-json "$RUNNER_TEMP/ab/callees-skip-until.json" \
-            --match bench_graphql_ignored_workload bench_quote_or_escape_workload bench_comment_newline_workload "memspan::skip::avx2::skip_until::<&[u8]>" \
+            --match "skip_until::scan_all_dispatch::<&[u8]>" "memspan::skip::avx2::skip_until::<&[u8]>" "skip_until::bench_graphql_ignored_workload|skip_until::bench_quote_or_escape_workload|skip_until::bench_comment_newline_workload" \
             | tee "$RUNNER_TEMP/ab/disasm-skip-until.md"
           if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-skip-until.md"; then
             echo "::error::ab_disasm.py produced an empty table for skip_until"
@@ -700,7 +700,7 @@ jobs:
             --base "$BASE_SKIP_WHILE" \
             --head "$HEAD_SKIP_WHILE" \
             --callees-json "$RUNNER_TEMP/ab/callees-skip-while.json" \
-            --match bench_pretty_json_workload bench_single_byte_workload "memspan::skip::avx2::skip_while::<&[u8]>" \
+            --match "skip_while::scan_all_dispatch::<&[u8]>" "memspan::skip::avx2::skip_while::<&[u8]>" "skip_while::bench_pretty_json_workload|skip_while::bench_single_byte_workload" \
             | tee "$RUNNER_TEMP/ab/disasm-skip-while.md"
           if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-skip-while.md"; then
             echo "::error::ab_disasm.py produced an empty table for skip_while"
@@ -711,7 +711,7 @@ jobs:
             --base "$BASE_ICOUNT" \
             --head "$HEAD_ICOUNT" \
             --callees-json "$RUNNER_TEMP/ab/callees-icount.json" \
-            --match row_graphql_ignored_dynamic row_quote_or_escape_dynamic row_comment_newline_dynamic row_pretty_json_dynamic row_spaces_dynamic "memspan::skip::avx2::skip_until::<&[u8]>" "memspan::skip::avx2::skip_while::<&[u8]>" \
+            --match row_graphql_ignored_dynamic row_quote_or_escape_dynamic row_comment_newline_dynamic row_pretty_json_dynamic row_spaces_dynamic "memspan_icount::scan_all_until::<&[u8]>" "memspan_icount::scan_all_while::<&[u8]>" "memspan::skip::avx2::skip_until::<&[u8]>" "memspan::skip::avx2::skip_while::<&[u8]>" \
             | tee "$RUNNER_TEMP/ab/disasm-icount.md"
           if ! grep -q '^|' "$RUNNER_TEMP/ab/disasm-icount.md"; then
             echo "::error::ab_disasm.py produced an empty table for memspan-icount"

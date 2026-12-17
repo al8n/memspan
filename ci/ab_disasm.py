@@ -159,8 +159,11 @@ def select_matches(
     selected: list[str] = []
     seen: set[str] = set()
     for pat in patterns:
-        base_hits = [name for name in base_funcs if pat in name]
-        head_hits = [name for name in head_funcs if pat in name]
+        alts = [alt for alt in pat.split("|") if alt]
+        if not alts:
+            die(f"empty --match pattern `{pat}`")
+        base_hits = [name for name in base_funcs if any(alt in name for alt in alts)]
+        head_hits = [name for name in head_funcs if any(alt in name for alt in alts)]
         if not base_hits or not head_hits:
             missing_sides = []
             if not base_hits:
@@ -263,79 +266,115 @@ def compare_callees_report(
         icount_data = json.load(h)
 
     specs = [
-        (until_data, "bench_graphql_ignored_workload", "row_graphql_ignored_dynamic"),
-        (until_data, "bench_quote_or_escape_workload", "row_quote_or_escape_dynamic"),
-        (until_data, "bench_comment_newline_workload", "row_comment_newline_dynamic"),
-        (while_data, "bench_pretty_json_workload", "row_pretty_json_dynamic"),
-        (while_data, "bench_single_byte_workload", "row_spaces_dynamic"),
+        (until_data, "bench_graphql_ignored_workload", "scan_all_dispatch::<&[u8]>", "row_graphql_ignored_dynamic"),
+        (until_data, "bench_quote_or_escape_workload", "scan_all_dispatch::<&[u8]>", "row_quote_or_escape_dynamic"),
+        (until_data, "bench_comment_newline_workload", "scan_all_dispatch::<&[u8]>", "row_comment_newline_dynamic"),
+        (while_data, "bench_pretty_json_workload", "scan_all_dispatch::<&[u8]>", "row_pretty_json_dynamic"),
+        (while_data, "bench_single_byte_workload", "scan_all_dispatch::<&[u8]>", "row_spaces_dynamic"),
     ]
 
     lines = [
         "### Bench `dispatch_dynamic` closures vs `memspan-icount` callee sets",
         "",
-        "| workload | bench closure | icount row | base match | head match | bench callees (base / head) | icount callees (base / head) |",
+        "| workload | bench closure (base / head) | icount row | base match | head match | bench callees (base / head) | icount callees (base / head) |",
         "|---|---|---|---:|---:|---|---|",
     ]
 
-    def find_dynamic_closures(data: dict, bench_fn: str) -> list[tuple[str, dict]]:
-        candidates = [
+    def resolve_callees(data: dict, func_name: str, side_key: str) -> list[str]:
+        visited: set[str] = set()
+        stack = [func_name]
+        out: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur in visited or cur not in data:
+                continue
+            visited.add(cur)
+            for callee in data[cur].get(side_key, []):
+                if "memspan::" in callee or callee.startswith("indirect:"):
+                    out.add(callee)
+                if callee in data and callee not in visited:
+                    stack.append(callee)
+        return sorted(out)
+
+    def find_dynamic_closure_for_side(
+        data: dict, bench_fn: str, fallback_helper: str, insns_key: str, callees_key: str
+    ) -> tuple[str | None, bool]:
+        exact = [
             (name, info)
             for name, info in data.items()
-            if bench_fn in name and "Bencher" in name
+            if bench_fn in name and "Bencher" in name and info.get(insns_key, 0) > 0
         ]
-        slice_hits = [
-            (name, info)
-            for name, info in candidates
-            if any(
-                "&[u8]" in c
-                for c in info.get("base_callees", []) + info.get("head_callees", [])
-            )
+        exact_dyn = [
+            name
+            for name, info in exact
+            if any("&[u8]" in c for c in info.get(callees_key, []))
         ]
-        return slice_hits or candidates
+        if exact_dyn:
+            return exact_dyn[0], False
+        # ICF can fold identical `dispatch_dynamic` closures across workloads into
+        # another workload's `Bencher::iter` calling `scan_all_dispatch::<&[u8]>`.
+        folded = [
+            name
+            for name, info in data.items()
+            if "Bencher" in name
+            and info.get(insns_key, 0) > 0
+            and any(fallback_helper in c for c in info.get(callees_key, []))
+        ]
+        if folded:
+            return folded[0], True
+        # Fall back directly to `scan_all_dispatch::<&[u8]>` if `Bencher` was absent.
+        helpers = [
+            name
+            for name, info in data.items()
+            if fallback_helper in name and info.get(insns_key, 0) > 0
+        ]
+        if helpers:
+            return helpers[0], True
+        return None, False
 
-    def find_icount_row(row_fn: str) -> tuple[str | None, dict]:
-        for name, info in icount_data.items():
+    def find_icount_row(row_fn: str) -> str | None:
+        for name in icount_data:
             if row_fn in name:
-                return name, info
-        return None, {}
-
-    def relevant_callees(callees: list[str]) -> list[str]:
-        return sorted(
-            {c for c in callees if "memspan::" in c or c.startswith("indirect:")}
-        )
+                return name
+        return None
 
     all_matched = True
-    for bench_data, bench_fn, icount_fn in specs:
-        closures = find_dynamic_closures(bench_data, bench_fn)
-        ic_name, ic_info = find_icount_row(icount_fn)
-        if not closures or ic_name is None:
+    for bench_data, bench_fn, helper_sub, icount_fn in specs:
+        b_cname, b_folded = find_dynamic_closure_for_side(
+            bench_data, bench_fn, helper_sub, "base_insns", "base_callees"
+        )
+        h_cname, h_folded = find_dynamic_closure_for_side(
+            bench_data, bench_fn, helper_sub, "head_insns", "head_callees"
+        )
+        ic_name = find_icount_row(icount_fn)
+        if not (b_cname and h_cname and ic_name):
             all_matched = False
             lines.append(
-                f"| `{bench_fn}` | `{len(closures)} candidates` | `{ic_name or 'MISSING'}` | no | no | - | - |"
+                f"| `{bench_fn}` | `{b_cname or 'MISSING'}` / `{h_cname or 'MISSING'}` | "
+                f"`{ic_name or 'MISSING'}` | no | no | - | - |"
             )
             continue
 
-        ic_base = relevant_callees(ic_info.get("base_callees", []))
-        ic_head = relevant_callees(ic_info.get("head_callees", []))
-        matched_closure = None
-        for cname, cinfo in closures:
-            c_base = relevant_callees(cinfo.get("base_callees", []))
-            c_head = relevant_callees(cinfo.get("head_callees", []))
-            if c_base == ic_base and c_head == ic_head:
-                matched_closure = (cname, cinfo)
-                break
-        cname, cinfo = matched_closure or closures[0]
-        c_base = relevant_callees(cinfo.get("base_callees", []))
-        c_head = relevant_callees(cinfo.get("head_callees", []))
-        base_ok = c_base == ic_base
-        head_ok = c_head == ic_head
+        b_bench = resolve_callees(bench_data, b_cname, "base_callees")
+        h_bench = resolve_callees(bench_data, h_cname, "head_callees")
+        b_ic = resolve_callees(icount_data, ic_name, "base_callees")
+        h_ic = resolve_callees(icount_data, ic_name, "head_callees")
+        base_ok = bool(b_bench) and b_bench == b_ic
+        head_ok = bool(h_bench) and h_bench == h_ic
         if not (base_ok and head_ok):
             all_matched = False
+
+        if b_cname == h_cname:
+            closure_disp = f"`{b_cname}`" + (" (ICF-folded)" if b_folded else "")
+        else:
+            closure_disp = (
+                f"`{b_cname}`{' (ICF)' if b_folded else ''} / "
+                f"`{h_cname}`{' (ICF)' if h_folded else ''}"
+            )
         lines.append(
-            f"| `{bench_fn}` | `{cname}` | `{ic_name}` | "
+            f"| `{bench_fn}` | {closure_disp} | `{ic_name}` | "
             f"{'yes' if base_ok else 'no'} | {'yes' if head_ok else 'no'} | "
-            f"`{cinfo.get('base_callees', [])}` / `{cinfo.get('head_callees', [])}` | "
-            f"`{ic_info.get('base_callees', [])}` / `{ic_info.get('head_callees', [])}` |"
+            f"`{b_bench}` / `{h_bench}` | `{b_ic}` / `{h_ic}` |"
         )
 
     lines.append("")
@@ -463,6 +502,53 @@ def selftest() -> int:
             proc_miss.stdout + proc_miss.stderr,
         )
 
+        proc_alt = subprocess.run(
+            [
+                sys.executable,
+                os.path.abspath(__file__),
+                "--base",
+                base_exe,
+                "--head",
+                head_exe,
+                "--objdump",
+                fake_objdump,
+                "--match",
+                "does_not_exist|memspan::skip::avx2::skip_until::<&[u8]>",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        expect(
+            "pipe alternation matches surviving alternative",
+            proc_alt.returncode == 0
+            and "| `memspan::skip::avx2::skip_until::<&[u8]>` | 5 | 6 | +1 |"
+            in proc_alt.stdout,
+            proc_alt.stdout + proc_alt.stderr,
+        )
+
+        proc_alt_miss = subprocess.run(
+            [
+                sys.executable,
+                os.path.abspath(__file__),
+                "--base",
+                base_exe,
+                "--head",
+                head_exe,
+                "--objdump",
+                fake_objdump,
+                "--match",
+                "missing_a|missing_b",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        expect(
+            "pipe alternation with all missing exits 1",
+            proc_alt_miss.returncode == 1
+            and "matched 0 functions" in proc_alt_miss.stderr,
+            proc_alt_miss.stdout + proc_alt_miss.stderr,
+        )
+
         # Callee comparison helper covers matching bench closure and icount row.
         until_j = os.path.join(root, "until.json")
         while_j = os.path.join(root, "while.json")
@@ -472,16 +558,28 @@ def selftest() -> int:
                 until_j,
                 {
                     "criterion::Bencher::iter::<bench_graphql_ignored_workload::{closure#1}>": {
-                        "base_callees": ["std::time::Instant::now", "memspan::skip::avx2::skip_until::<&[u8]>"],
-                        "head_callees": ["std::time::Instant::now", "memspan::skip::avx2::skip_until::<&[u8]>"],
+                        "base_insns": 91,
+                        "head_insns": 91,
+                        "base_callees": ["std::time::Instant::now", "skip_until::scan_all_dispatch::<&[u8]>"],
+                        "head_callees": ["std::time::Instant::now", "skip_until::scan_all_dispatch::<&[u8]>"],
                     },
                     "criterion::Bencher::iter::<bench_quote_or_escape_workload::{closure#1}>": {
-                        "base_callees": ["std::time::Instant::now", "memspan::skip::avx2::skip_until::<&[u8]>"],
-                        "head_callees": ["std::time::Instant::now", "memspan::skip::avx2::skip_until::<&[u8]>"],
+                        "base_insns": 91,
+                        "head_insns": 91,
+                        "base_callees": ["std::time::Instant::now", "skip_until::scan_all_dispatch::<&[u8]>"],
+                        "head_callees": ["std::time::Instant::now", "skip_until::scan_all_dispatch::<&[u8]>"],
                     },
                     "criterion::Bencher::iter::<bench_comment_newline_workload::{closure#1}>": {
-                        "base_callees": ["std::time::Instant::now", "memspan::skip::avx2::skip_until::<&[u8]>"],
-                        "head_callees": ["std::time::Instant::now", "memspan::skip::avx2::skip_until::<&[u8]>"],
+                        "base_insns": 91,
+                        "head_insns": 91,
+                        "base_callees": ["std::time::Instant::now", "skip_until::scan_all_dispatch::<&[u8]>"],
+                        "head_callees": ["std::time::Instant::now", "skip_until::scan_all_dispatch::<&[u8]>"],
+                    },
+                    "skip_until::scan_all_dispatch::<&[u8]>": {
+                        "base_insns": 3404,
+                        "head_insns": 3404,
+                        "base_callees": ["memspan::skip::avx2::skip_until::<&[u8]>"],
+                        "head_callees": ["memspan::skip::avx2::skip_until::<&[u8]>"],
                     },
                 },
             ),
@@ -489,10 +587,14 @@ def selftest() -> int:
                 while_j,
                 {
                     "criterion::Bencher::iter::<bench_pretty_json_workload::{closure#1}>": {
-                        "base_callees": ["memspan::skip::avx2::skip_while::<&[u8]>"],
-                        "head_callees": ["memspan::skip::avx2::skip_while::<&[u8]>"],
+                        "base_insns": 91,
+                        "head_insns": 91,
+                        "base_callees": ["std::time::Instant::now", "skip_while::scan_all_dispatch::<&[u8]>"],
+                        "head_callees": ["std::time::Instant::now", "skip_while::scan_all_dispatch::<&[u8]>"],
                     },
-                    "criterion::Bencher::iter::<bench_single_byte_workload::{closure#1}>": {
+                    "skip_while::scan_all_dispatch::<&[u8]>": {
+                        "base_insns": 2904,
+                        "head_insns": 2904,
                         "base_callees": ["memspan::skip::avx2::skip_while::<&[u8]>"],
                         "head_callees": ["memspan::skip::avx2::skip_while::<&[u8]>"],
                     },
@@ -502,22 +604,44 @@ def selftest() -> int:
                 ic_j,
                 {
                     "memspan_icount::row_graphql_ignored_dynamic": {
-                        "base_callees": ["memspan::skip::avx2::skip_until::<&[u8]>"],
-                        "head_callees": ["memspan::skip::avx2::skip_until::<&[u8]>"],
+                        "base_insns": 28,
+                        "head_insns": 28,
+                        "base_callees": ["memspan_icount::scan_all_until::<&[u8]>"],
+                        "head_callees": ["memspan_icount::scan_all_until::<&[u8]>"],
                     },
                     "memspan_icount::row_quote_or_escape_dynamic": {
-                        "base_callees": ["memspan::skip::avx2::skip_until::<&[u8]>"],
-                        "head_callees": ["memspan::skip::avx2::skip_until::<&[u8]>"],
+                        "base_insns": 28,
+                        "head_insns": 28,
+                        "base_callees": ["memspan_icount::scan_all_until::<&[u8]>"],
+                        "head_callees": ["memspan_icount::scan_all_until::<&[u8]>"],
                     },
                     "memspan_icount::row_comment_newline_dynamic": {
+                        "base_insns": 28,
+                        "head_insns": 28,
+                        "base_callees": ["memspan_icount::scan_all_until::<&[u8]>"],
+                        "head_callees": ["memspan_icount::scan_all_until::<&[u8]>"],
+                    },
+                    "memspan_icount::scan_all_until::<&[u8]>": {
+                        "base_insns": 3404,
+                        "head_insns": 3404,
                         "base_callees": ["memspan::skip::avx2::skip_until::<&[u8]>"],
                         "head_callees": ["memspan::skip::avx2::skip_until::<&[u8]>"],
                     },
                     "memspan_icount::row_pretty_json_dynamic": {
-                        "base_callees": ["memspan::skip::avx2::skip_while::<&[u8]>"],
-                        "head_callees": ["memspan::skip::avx2::skip_while::<&[u8]>"],
+                        "base_insns": 28,
+                        "head_insns": 28,
+                        "base_callees": ["memspan_icount::scan_all_while::<&[u8]>"],
+                        "head_callees": ["memspan_icount::scan_all_while::<&[u8]>"],
                     },
                     "memspan_icount::row_spaces_dynamic": {
+                        "base_insns": 28,
+                        "head_insns": 28,
+                        "base_callees": ["memspan_icount::scan_all_while::<&[u8]>"],
+                        "head_callees": ["memspan_icount::scan_all_while::<&[u8]>"],
+                    },
+                    "memspan_icount::scan_all_while::<&[u8]>": {
+                        "base_insns": 2904,
+                        "head_insns": 2904,
                         "base_callees": ["memspan::skip::avx2::skip_while::<&[u8]>"],
                         "head_callees": ["memspan::skip::avx2::skip_while::<&[u8]>"],
                     },
