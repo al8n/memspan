@@ -17,8 +17,6 @@ SIMD-accelerated byte-class scanning for lexers and parsers.
 
 [<img alt="Discord" src="https://img.shields.io/discord/835936528140206122?style=for-the-badge&logo=discord&logoColor=white&label=Discord&color=7289da" height="22">][discord]
 
-English | [简体中文][zh-cn-url]
-
 </div>
 
 ## Quick start
@@ -334,5 +332,4 @@ Copyright (c) 2026 Al Liu.
 [doc-url]: https://docs.rs/memspan
 [crates-url]: https://crates.io/crates/memspan
 [codecov-url]: https://app.codecov.io/gh/al8n/memspan/
-[zh-cn-url]: https://github.com/al8n/memspan/tree/main/README-zh_CN.md
 [discord]: https://discord.gg/PwzU6zVzy5
