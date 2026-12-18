@@ -563,7 +563,7 @@ where
   // register-setup the function would do up front. For hit-poor inputs the
   // probe misses and we fall through to the SIMD loop, having already
   // covered the first 16 bytes — no duplicate work.
-  if let Some(hit) = needles.tail_find(&input[..NEON_CHUNK_SIZE]) {
+  if let Some(hit) = crate::needles::probe_find(&needles, &input[..NEON_CHUNK_SIZE]) {
     return Some(hit);
   }
 
