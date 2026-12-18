@@ -1538,4 +1538,74 @@ mod probe {
     println!("{checked} class scans, at {tiers:?}");
     assert!(checked > 0, "no class scan ran");
   }
+
+  /// Asserts that `entered` counts only scalar kernels, and at least one.
+  fn only_scalar(entered: &[usize; TIERS], what: &str) {
+    assert!(
+      entered[Counter::Scalar as usize] > 0,
+      "{what} entered no scalar arm"
+    );
+    for counter in Counter::ALL {
+      if counter != Counter::Scalar {
+        let count = entered[counter as usize];
+        assert_eq!(
+          count,
+          0,
+          "{what} entered {count} {} kernel(s)",
+          counter.name()
+        );
+      }
+    }
+  }
+
+  /// The scans without a tier argument answer an input shorter than one SSE2
+  /// chunk from their scalar loops, with no kernel entered, and as they answer
+  /// at `Tier::scalar()`: the prefix scans, the four class scans, and on x86
+  /// `count_matches` and `find_last`, whose short-input exit is x86's alone.
+  /// Each scan runs under `kernels_entered`, which holds `LOCK`, the
+  /// `Tier::scalar()` answers too.
+  #[test]
+  fn the_plain_scans_answer_short_inputs_without_a_kernel() {
+    let mut checked = 0usize;
+    for len in 0..16 {
+      for scan in &PREFIX_SCANS {
+        let name = scan.name;
+        let input = prefix_input(scan, len, None);
+        let (mut answer, mut scalar) = (0, 0);
+        let entered = kernels_entered(|| answer = black_box((scan.original)(&input)));
+        only_scalar(&entered, &format!("{name} over {len} bytes"));
+        kernels_entered(|| scalar = (scan.with)(Tier::scalar(), &input));
+        assert_eq!(answer, scalar, "{name} over {len} bytes");
+        checked += 1;
+      }
+      for scan in &CLASS_SCANS {
+        let name = scan.name;
+        let input = end_aligned(&vec![scan.fill; len], 0);
+        let (mut answer, mut scalar) = (0, 0);
+        let entered = kernels_entered(|| answer = black_box((scan.original)(&input)));
+        only_scalar(&entered, &format!("{name} over {len} bytes"));
+        kernels_entered(|| scalar = (scan.with)(Tier::scalar(), &input));
+        assert_eq!(answer, scalar, "{name} over {len} bytes");
+        checked += 1;
+      }
+      #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+      {
+        let needles = *b"\"\\";
+        let input = end_aligned(&[b'"'; 16][..len], 0);
+        let (mut counted, mut scalar) = (0, 0);
+        let entered =
+          kernels_entered(|| counted = black_box(memspan::count_matches(&input, needles)));
+        only_scalar(&entered, &format!("count_matches over {len} bytes"));
+        kernels_entered(|| scalar = memspan::count_matches_with(Tier::scalar(), &input, needles));
+        assert_eq!(counted, scalar, "count_matches over {len} bytes");
+        let (mut last, mut scalar) = (None, None);
+        let entered = kernels_entered(|| last = black_box(memspan::find_last(&input, needles)));
+        only_scalar(&entered, &format!("find_last over {len} bytes"));
+        kernels_entered(|| scalar = memspan::find_last_with(Tier::scalar(), &input, needles));
+        assert_eq!(last, scalar, "find_last over {len} bytes");
+        checked += 2;
+      }
+    }
+    println!("{checked} short scans");
+  }
 }
