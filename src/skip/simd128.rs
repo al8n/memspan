@@ -494,7 +494,7 @@ where
   if len < CHUNK {
     return needles.tail_find(input);
   }
-  if let Some(hit) = needles.tail_find(&input[..CHUNK]) {
+  if let Some(hit) = crate::needles::probe_find(&needles, &input[..CHUNK]) {
     return Some(hit);
   }
 

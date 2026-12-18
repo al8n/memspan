@@ -70,24 +70,30 @@ pub enum TierKind {
 }
 
 /// The tiers this build has kernels for. A variant exists only on the targets
-/// whose kernels it selects, so a dispatcher's `match` names exactly the
-/// kernels it can run.
+/// whose kernels it selects.
+///
+/// Each discriminant is its kind's [`features`]: the bits a [`Proven`] carries
+/// and the dispatchers test. Every variant names its discriminant. One added
+/// without would take its predecessor's plus one, which can be a set no tier
+/// proves (2 is the AVX2 bit without SSE2's), and the dispatchers would read it
+/// as that set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub(crate) enum Kind {
-  Scalar,
+  Scalar = features(TierKind::Scalar),
   #[cfg(all(
     any(target_arch = "x86", target_arch = "x86_64"),
     target_feature = "sse2"
   ))]
-  Sse2,
+  Sse2 = features(TierKind::Sse2),
   #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-  Avx2,
+  Avx2 = features(TierKind::Avx2),
   #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-  Avx512,
+  Avx512 = features(TierKind::Avx512),
   #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-  Neon,
+  Neon = features(TierKind::Neon),
   #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
-  Simd128,
+  Simd128 = features(TierKind::Simd128),
 }
 
 impl Kind {
@@ -135,18 +141,12 @@ impl Kind {
     }
   }
 
-  /// A nonzero code for the detection cache, where 0 means "not detected yet".
-  /// The cache exists only where detection runs at run time.
+  /// The detection cache's code for this kind: its bits with [`VALID`] set, so
+  /// that no kind's code is 0, which means "not detected yet". The cache exists
+  /// only where detection runs at run time.
   #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
   const fn code(self) -> u8 {
-    match self.tier_kind() {
-      TierKind::Scalar => 1,
-      TierKind::Sse2 => 2,
-      TierKind::Avx2 => 3,
-      TierKind::Avx512 => 4,
-      TierKind::Neon => 5,
-      TierKind::Simd128 => 6,
-    }
+    VALID | self as u8
   }
 
   /// The kind [`code`](Self::code) gave `code`, or `None` for 0 or any code
@@ -154,26 +154,58 @@ impl Kind {
   #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
   #[inline]
   const fn from_code(code: u8) -> Option<Kind> {
-    let kind = match code {
-      1 => TierKind::Scalar,
-      2 => TierKind::Sse2,
-      3 => TierKind::Avx2,
-      4 => TierKind::Avx512,
-      5 => TierKind::Neon,
-      6 => TierKind::Simd128,
-      _ => return None,
-    };
-    Kind::from_tier_kind(kind)
+    if code & VALID == 0 {
+      return None;
+    }
+    let bits = code & !VALID;
+    if bits == Kind::Scalar as u8 {
+      Some(Kind::Scalar)
+    } else if bits == Kind::Sse2 as u8 {
+      Some(Kind::Sse2)
+    } else if bits == Kind::Avx2 as u8 {
+      Some(Kind::Avx2)
+    } else if bits == Kind::Avx512 as u8 {
+      Some(Kind::Avx512)
+    } else {
+      None
+    }
   }
 }
 
-// The features each kind proves, as bits: what `at_most` compares. One bit
-// stands for the whole Ice Lake set, because the AVX-512 tier needs all of it.
+// The features each kind proves, as bits: what `at_most` compares, and what
+// the dispatchers test (`Proven`). One bit stands for the whole Ice Lake set,
+// because the AVX-512 tier needs all of it.
 const SSE2: u8 = 1;
 const AVX2: u8 = 1 << 1;
 const AVX512_ICE_LAKE: u8 = 1 << 2;
 const NEON: u8 = 1 << 3;
 const SIMD128: u8 = 1 << 4;
+
+/// The detection cache's flag: set in every code it stores, and in no feature
+/// bit, so a cached scalar tier is not 0.
+#[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
+const VALID: u8 = 1 << 7;
+
+// Every discriminant is its kind's features, so the bits a `Proven` carries are
+// what its tier proves; the cache's flag is none of them.
+const _: () = {
+  assert!(Kind::Scalar as u8 == features(TierKind::Scalar));
+  #[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ))]
+  assert!(Kind::Sse2 as u8 == features(TierKind::Sse2));
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  assert!(Kind::Avx2 as u8 == features(TierKind::Avx2));
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  assert!(Kind::Avx512 as u8 == features(TierKind::Avx512));
+  #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+  assert!(Kind::Neon as u8 == features(TierKind::Neon));
+  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+  assert!(Kind::Simd128 as u8 == features(TierKind::Simd128));
+  #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
+  assert!(VALID & (SSE2 | AVX2 | AVX512_ICE_LAKE | NEON | SIMD128) == 0);
+};
 
 /// The features a tier of kind `kind` proves.
 #[inline]
@@ -307,22 +339,101 @@ impl Tier {
     }
   }
 
-  /// The kind the dispatchers match on. Only the targets with a SIMD tier
-  /// dispatch, so elsewhere only the tests call it.
-  #[cfg_attr(
-    not(any(
-      all(
-        any(target_arch = "x86", target_arch = "x86_64"),
-        target_feature = "sse2"
-      ),
-      all(target_arch = "aarch64", target_feature = "neon"),
-      all(target_arch = "wasm32", target_feature = "simd128")
-    )),
-    allow(dead_code)
-  )]
+  /// The features this tier proves, as the dispatchers test them.
   #[inline(always)]
-  pub(crate) const fn select(self) -> Kind {
+  pub(crate) const fn proven(self) -> Proven {
+    Proven(self.0 as u8)
+  }
+
+  /// This tier's kind, for the unit tests.
+  #[cfg(test)]
+  const fn select(self) -> Kind {
     self.0
+  }
+}
+
+/// The features a tier proves, as [`features`] bits: what the dispatchers test.
+///
+/// It is built only by [`Tier::proven`], from a tier, and by
+/// [`Proven::current`], from the detection cache, which holds `VALID` and the
+/// bits of `detect_kind`'s kind. A set bit is therefore a feature of a tier
+/// this CPU has (`Tier`'s invariant). Testing a bit decodes nothing, so a
+/// dispatcher reads its arms as bit tests rather than as a match on a kind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+  not(any(
+    all(
+      any(target_arch = "x86", target_arch = "x86_64"),
+      target_feature = "sse2"
+    ),
+    all(target_arch = "aarch64", target_feature = "neon"),
+    all(target_arch = "wasm32", target_feature = "simd128")
+  )),
+  allow(
+    dead_code,
+    reason = "no SIMD tier builds here, so no dispatcher tests a bit"
+  )
+)]
+pub(crate) struct Proven(u8);
+
+impl Proven {
+  /// The tier [`Tier::current`] gives, as its proof, with no kind decoded.
+  ///
+  /// Only x86_64 with `std` reads the CPU at run time: there this is one load
+  /// of the cache and a test of its flag after the first call. Every other
+  /// build's tier is its baseline, a constant.
+  #[inline(always)]
+  pub(crate) fn current() -> Proven {
+    #[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
+    {
+      let code = DETECTED.load(core::sync::atomic::Ordering::Relaxed);
+      if code & VALID != 0 {
+        return Proven(code & !VALID);
+      }
+      Proven(detect_and_cache() as u8)
+    }
+    #[cfg(not(all(feature = "std", target_arch = "x86_64", target_feature = "sse2")))]
+    {
+      Proven(baseline_kind() as u8)
+    }
+  }
+
+  /// Whether the tier proves SSE2: every x86 tier but the scalar one.
+  #[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ))]
+  #[inline(always)]
+  pub(crate) const fn sse2(self) -> bool {
+    self.0 & SSE2 != 0
+  }
+
+  /// Whether the tier proves AVX2: an AVX2 or an AVX-512 tier.
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  #[inline(always)]
+  pub(crate) const fn avx2(self) -> bool {
+    self.0 & AVX2 != 0
+  }
+
+  /// Whether the tier proves the AVX-512 tier's set: an AVX-512 tier only.
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  #[inline(always)]
+  pub(crate) const fn avx512(self) -> bool {
+    self.0 & AVX512_ICE_LAKE != 0
+  }
+
+  /// Whether the tier proves NEON.
+  #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+  #[inline(always)]
+  pub(crate) const fn neon(self) -> bool {
+    self.0 & NEON != 0
+  }
+
+  /// Whether the tier proves SIMD128.
+  #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+  #[inline(always)]
+  pub(crate) const fn simd128(self) -> bool {
+    self.0 & SIMD128 != 0
   }
 }
 
@@ -566,12 +677,42 @@ mod tests {
   #[test]
   fn the_cache_code_round_trips_and_zero_is_empty() {
     assert_eq!(Kind::from_code(0), None);
+    // A kind's bits without the flag, and a flagged set no kind has (the AVX2
+    // bit without SSE2's), are not codes.
     assert_eq!(Kind::from_code(7), None);
+    assert_eq!(Kind::from_code(VALID | AVX2), None);
     for tier in tiers() {
       let code = tier.select().code();
       assert_ne!(code, 0);
       assert_eq!(Kind::from_code(code), Some(tier.select()));
     }
+  }
+
+  /// A tier's proof is its kind's features, for every tier this build holds
+  /// and every lowering of it.
+  #[test]
+  fn every_tier_proves_its_features() {
+    for tier in tiers() {
+      assert_eq!(tier.proven(), Proven(features(tier.kind())), "{tier:?}");
+      for max in ALL {
+        let lowered = tier.at_most(max);
+        assert_eq!(
+          lowered.proven(),
+          Proven(features(lowered.kind())),
+          "{tier:?} at most {max:?}"
+        );
+      }
+    }
+  }
+
+  /// The plain scans' tier source agrees with `Tier::current`. A test cannot
+  /// arrange an empty cache, since any earlier call in the binary fills it, so
+  /// this checks the filled one.
+  #[test]
+  fn proven_current_is_current_proven() {
+    let current = Tier::current();
+    assert_eq!(Proven::current(), current.proven());
+    assert_eq!(Proven::current(), Tier::current().proven());
   }
 
   #[cfg(feature = "std")]
