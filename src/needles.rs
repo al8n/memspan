@@ -16,15 +16,19 @@ mod sealed {
 
   /// Seals [`Needles`](super::Needles), and carries what the per-tier mask
   /// functions in [`super::arch`] and the scalar tier's word search read from a
-  /// needle set.
+  /// needle set, and what the dispatchers ask of its type.
   ///
-  /// Both methods are required, so a forwarding impl cannot forget one.
+  /// Every method is required, so a forwarding impl cannot forget one.
   pub trait Sealed {
     /// The needle bytes, in the order the set holds them.
     fn bytes(&self, seal: Seal) -> &[u8];
 
     /// Whether every non-ASCII byte (`0x80..=0xFF`) matches too.
     fn non_ascii(&self, seal: Seal) -> bool;
+
+    /// Whether the set's size is fixed by its type: `true` for `u8` and
+    /// `[u8; N]`, `false` for `[u8]`. A wrapper answers for the set it wraps.
+    fn fixed_count(&self, seal: Seal) -> bool;
   }
 
   impl<T> Sealed for &T
@@ -40,6 +44,11 @@ mod sealed {
     fn non_ascii(&self, seal: Seal) -> bool {
       (**self).non_ascii(seal)
     }
+
+    #[inline(always)]
+    fn fixed_count(&self, seal: Seal) -> bool {
+      (**self).fixed_count(seal)
+    }
   }
 
   impl Sealed for u8 {
@@ -51,6 +60,11 @@ mod sealed {
     #[inline(always)]
     fn non_ascii(&self, _: Seal) -> bool {
       false
+    }
+
+    #[inline(always)]
+    fn fixed_count(&self, _: Seal) -> bool {
+      true
     }
   }
 
@@ -64,6 +78,11 @@ mod sealed {
     fn non_ascii(&self, _: Seal) -> bool {
       false
     }
+
+    #[inline(always)]
+    fn fixed_count(&self, _: Seal) -> bool {
+      false
+    }
   }
 
   impl<const N: usize> Sealed for [u8; N] {
@@ -75,6 +94,11 @@ mod sealed {
     #[inline(always)]
     fn non_ascii(&self, _: Seal) -> bool {
       false
+    }
+
+    #[inline(always)]
+    fn fixed_count(&self, _: Seal) -> bool {
+      true
     }
   }
 }
@@ -114,6 +138,14 @@ impl<'a> NeedleSet<'a> {
   pub(crate) const fn non_ascii(self) -> bool {
     self.non_ascii
   }
+}
+
+/// Whether `needles`' size is fixed by its type (`Sealed::fixed_count`). The
+/// x86_64 needle dispatchers run a slice set's SSE2 arm out of line on it.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+pub(crate) fn fixed_count<Nd: Needles + ?Sized>(needles: &Nd) -> bool {
+  needles.fixed_count(sealed::SEAL)
 }
 
 /// Whether `byte` is one of `needles`.
@@ -385,6 +417,11 @@ impl<Nd: Needles> sealed::Sealed for OrNonAscii<Nd> {
   fn non_ascii(&self, _: sealed::Seal) -> bool {
     true
   }
+
+  #[inline(always)]
+  fn fixed_count(&self, seal: sealed::Seal) -> bool {
+    self.0.fixed_count(seal)
+  }
 }
 
 impl<Nd: Needles> Needles for OrNonAscii<Nd> {
@@ -434,6 +471,48 @@ impl<Nd: Needles> Needles for OrNonAscii<Nd> {
         return i;
       }
     }
+  }
+}
+
+/// `Nd`, under a type of its own: the x86_64 needle dispatchers' cold slice
+/// arm passes it, so the SSE2 kernel instance it reaches has no other caller
+/// and stays inside `cold_run`. Every method forwards.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) struct ColdNeedles<Nd>(pub(crate) Nd);
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+impl<Nd: Needles> sealed::Sealed for ColdNeedles<Nd> {
+  #[inline(always)]
+  fn bytes(&self, seal: sealed::Seal) -> &[u8] {
+    self.0.bytes(seal)
+  }
+
+  #[inline(always)]
+  fn non_ascii(&self, seal: sealed::Seal) -> bool {
+    self.0.non_ascii(seal)
+  }
+
+  #[inline(always)]
+  fn fixed_count(&self, seal: sealed::Seal) -> bool {
+    self.0.fixed_count(seal)
+  }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+impl<Nd: Needles> Needles for ColdNeedles<Nd> {
+  #[inline(always)]
+  fn needle_count(&self) -> usize {
+    self.0.needle_count()
+  }
+
+  #[inline(always)]
+  fn tail_find(&self, tail: &[u8]) -> Option<usize> {
+    self.0.tail_find(tail)
+  }
+
+  #[inline(always)]
+  fn prefix_len(&self, input: &[u8]) -> usize {
+    self.0.prefix_len(input)
   }
 }
 

@@ -371,10 +371,25 @@ fn dispatch_skip_until_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd) ->
   if !p.sse2() || cfg!(memspan_disable_sse2) {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-    return scalar_skip_until(input, needles);
+    return cold_run(|| scalar_skip_until(input, needles));
   }
   #[cfg(memspan_tier_probe)]
   crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+  // A slice's SSE2 kernel holds a mask for every set size. Inlined at a call
+  // site it took the hot AVX2 path's registers (F3). On `ColdNeedles` its
+  // instance has no other caller, so it stays inside `cold_run`, one call, as
+  // 8e9275f's SSE4.2 kernel was. A fixed set's call below stays inline.
+  #[cfg(target_arch = "x86_64")]
+  if !crate::needles::fixed_count(&needles) {
+    return cold_run(|| {
+      // SAFETY: `p.sse2()` holds here, since the scalar arm returned
+      // otherwise, and every tier with SSE2's bit proves SSE2, the feature
+      // this kernel is compiled with (`Tier`'s invariant). `cold_run` runs this
+      // closure once, at once, on this thread, so that still holds when it
+      // runs. `ColdNeedles` only forwards: the kernel reads the same set.
+      unsafe { sse2::skip_until(input, crate::needles::ColdNeedles(needles)) }
+    });
+  }
   // SAFETY: `p.sse2()` holds here, since the scalar arm returned otherwise, and
   // every tier with SSE2's bit proves SSE2, the feature this kernel is
   // compiled with (`Tier`'s invariant).
@@ -412,10 +427,25 @@ fn dispatch_skip_while_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd) ->
   if !p.sse2() || cfg!(memspan_disable_sse2) {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-    return needles.prefix_len(input);
+    return cold_prefix_len(input, &needles);
   }
   #[cfg(memspan_tier_probe)]
   crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+  // A slice's SSE2 kernel holds a mask for every set size. Inlined at a call
+  // site it took the hot AVX2 path's registers (F3). On `ColdNeedles` its
+  // instance has no other caller, so it stays inside `cold_run`, one call, as
+  // 8e9275f's SSE4.2 kernel was. A fixed set's call below stays inline.
+  #[cfg(target_arch = "x86_64")]
+  if !crate::needles::fixed_count(&needles) {
+    return cold_run(|| {
+      // SAFETY: `p.sse2()` holds here, since the scalar arm returned
+      // otherwise, and every tier with SSE2's bit proves SSE2, the feature
+      // this kernel is compiled with (`Tier`'s invariant). `cold_run` runs this
+      // closure once, at once, on this thread, so that still holds when it
+      // runs. `ColdNeedles` only forwards: the kernel reads the same set.
+      unsafe { sse2::skip_while(input, crate::needles::ColdNeedles(needles)) }
+    });
+  }
   // SAFETY: `p.sse2()` holds here, since the scalar arm returned otherwise, and
   // every tier with SSE2's bit proves SSE2, the feature this kernel is
   // compiled with (`Tier`'s invariant).
@@ -552,6 +582,23 @@ pub(crate) fn cold_find_last<Nd: Needles>(input: &[u8], needles: &Nd) -> Option<
   find_last_scalar(input, needles)
 }
 
+/// Runs `f` out of every call site: a dispatcher's cold arms. On x86 these are
+/// the scalar arm, which runs only at the scalar tier (an explicit
+/// `Tier::scalar()`, or `Tier::current` under `memspan_force_scalar`) or under
+/// `memspan_disable_sse2`, and on x86_64 a slice set's SSE2 arm. `#[cold]`
+/// keeps the call, and what `f` calls, out of the caller; `#[inline]` gives
+/// each codegen unit its own copy, so the no-panic proof holds without fat LTO
+/// (see above).
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[cold]
+#[inline]
+pub(crate) fn cold_run<R>(f: impl FnOnce() -> R) -> R {
+  f()
+}
+
 #[cfg(all(
   any(target_arch = "x86", target_arch = "x86_64"),
   target_feature = "sse2"
@@ -583,7 +630,7 @@ fn dispatch_count_matches_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd)
   if !p.sse2() || cfg!(memspan_disable_sse2) {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-    return count_matches_scalar(input, needles);
+    return cold_count_matches(input, &needles);
   }
   #[cfg(memspan_tier_probe)]
   crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
@@ -624,7 +671,7 @@ fn dispatch_find_last_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd) -> 
   if !p.sse2() || cfg!(memspan_disable_sse2) {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-    return find_last_scalar(input, needles);
+    return cold_find_last(input, &needles);
   }
   #[cfg(memspan_tier_probe)]
   crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
@@ -676,7 +723,7 @@ macro_rules! x86_class_dispatch {
     if !p.sse2() || cfg!(memspan_disable_sse2) {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-      return $scalar($input);
+      return cold_run(|| $scalar($input));
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);

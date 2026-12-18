@@ -32,6 +32,9 @@
 //! every position of every length up to 70 and of 1000, and beside the bytes
 //! that a word-at-a-time search can misreport.
 //!
+//! A slice set's SSE2 arm, which on x86_64 runs out of line, is checked from a
+//! generic caller and from a plain one, on the 16 to 31 bytes that reach it.
+//!
 //! Under miri the lengths shrink to the boundaries; `lengths` says why.
 //!
 //! Under `--cfg memspan_tier_probe`, the `probe` module also checks which
@@ -1254,6 +1257,107 @@ fn a_byte_one_bit_from_a_needle_never_moves_the_answer() {
   for_each_small_set(&mut search);
   println!("{} inputs at Tier::scalar()", search.inputs);
   assert!(search.inputs > 0, "the sweep checked nothing");
+}
+
+/// `skip_until` over `until` and `skip_while` over `run`, at `tier`, or without
+/// a tier for `None`, from a caller generic over the needle type.
+#[inline(never)]
+fn slice_scans_generic<Nd: Needles + Copy>(
+  tier: Option<Tier>,
+  until: &[u8],
+  run: &[u8],
+  needles: Nd,
+) -> (Option<usize>, usize) {
+  match tier {
+    Some(tier) => (
+      memspan::skip_until_with(tier, until, needles),
+      memspan::skip_while_with(tier, run, needles),
+    ),
+    None => (
+      memspan::skip_until(until, needles),
+      memspan::skip_while(run, needles),
+    ),
+  }
+}
+
+/// [`slice_scans_generic`], from a caller that names `&[u8]`.
+#[inline(never)]
+fn slice_scans_plain(
+  tier: Option<Tier>,
+  until: &[u8],
+  run: &[u8],
+  needles: &[u8],
+) -> (Option<usize>, usize) {
+  match tier {
+    Some(tier) => (
+      memspan::skip_until_with(tier, until, needles),
+      memspan::skip_while_with(tier, run, needles),
+    ),
+    None => (
+      memspan::skip_until(until, needles),
+      memspan::skip_while(run, needles),
+    ),
+  }
+}
+
+/// A slice set's SSE2 arm answers as the scalar tier does, from a caller
+/// generic over the needle type and from one that names `&[u8]`. On x86_64
+/// that arm runs out of line, on a needle type of its own. The inputs are 16
+/// to 31 bytes long, which reach the SSE2 kernel at every x86 tier above
+/// scalar, and the sets hold one to nine needles, every count the kernel
+/// treats apart. A needle, or in a run of needles a byte outside the set, sits
+/// at the first, the middle or the last byte, or nowhere.
+#[test]
+fn a_slice_sets_sse2_arm_answers_from_generic_and_plain_callers() {
+  const SET: &[u8] = b"\n,;:|#@!?";
+  let _guard = lock();
+  let tiers: Vec<Option<Tier>> = std::iter::once(None)
+    .chain(tiers().into_iter().map(Some))
+    .collect();
+  let lengths: Vec<usize> = if cfg!(miri) {
+    vec![16, 17, 31]
+  } else {
+    (16..32).collect()
+  };
+  let mut inputs = 0usize;
+  for n in 1..=SET.len() {
+    let set = &SET[..n];
+    for &len in &lengths {
+      for at in positions(len) {
+        let mut until = vec![FILLER; len];
+        let mut run: Vec<u8> = (0..len).map(|i| set[i % n]).collect();
+        if let Some(at) = at {
+          until[at] = set[at % n];
+          run[at] = FILLER;
+        }
+        let (until, run) = (end_aligned(&until, 0), end_aligned(&run, 0));
+        let scalar = (
+          memspan::skip_until_with(Tier::scalar(), &until, set),
+          memspan::skip_while_with(Tier::scalar(), &run, set),
+        );
+        assert_eq!(
+          scalar,
+          (at, at.unwrap_or(len)),
+          "{n} needles at Tier::scalar(), len {len}, at {at:?}"
+        );
+        for &tier in &tiers {
+          assert_eq!(
+            slice_scans_generic(tier, &until, &run, set),
+            scalar,
+            "{n} needles from a generic caller at {tier:?}, len {len}, at {at:?}"
+          );
+          assert_eq!(
+            slice_scans_plain(tier, &until, &run, set),
+            scalar,
+            "{n} needles from a plain caller at {tier:?}, len {len}, at {at:?}"
+          );
+        }
+        inputs += 1;
+      }
+    }
+  }
+  println!("{inputs} inputs, without a tier and at {tiers:?}");
+  assert!(inputs > 0, "the sweep checked nothing");
 }
 
 /// Under `--cfg memspan_tier_probe`, which counts the kernels each dispatch
