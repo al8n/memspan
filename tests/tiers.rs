@@ -4,9 +4,14 @@
 //! the 26 `*_with` scans has to answer at every tier this host can hold exactly
 //! as it answers at `Tier::scalar()`. The tiers are the safe constructors,
 //! `scalar`, `baseline`, `current` and, under `std`, `detect`; on x86_64 also
-//! `assume_avx2` and `assume_avx512`, each taken only where
+//! `assume_x86_64_v3` and `assume_ice_lake`, each taken only where
 //! `is_x86_feature_detected!` confirms every feature its `# Safety` names; and
 //! each of those lowered by `at_most` to every `TierKind`.
+//!
+//! On x86_64 the two sets those `# Safety` sections name, 18 and 34 features,
+//! are written out by hand here rather than taken from `src/tier.rs`. They are
+//! the independent reading of the CPU that the assumed tiers rest on, and that
+//! `Tier::detect` is held to.
 //!
 //! The inputs are 0 to 130 bytes long, which reaches every tier's scalar
 //! answer, its 16-, 32- or 64-byte chunk, the 2x-unrolled loops of the 16- and
@@ -108,32 +113,144 @@ fn detected() -> Option<Tier> {
   None
 }
 
-/// The tiers only an `unsafe` constructor makes: `assume_avx2` and
-/// `assume_avx512`, each where this CPU has every feature its `# Safety`
+/// The listed target features this CPU does not report, in the sense
+/// `is_x86_feature_detected!` checks. That macro takes literal tokens only, so
+/// each list is written out at its call.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+macro_rules! undetected {
+  ($($feature:tt),+ $(,)?) => {{
+    let mut missing: Vec<&'static str> = Vec::new();
+    $(
+      if !std::arch::is_x86_feature_detected!($feature) {
+        missing.push($feature);
+      }
+    )+
+    missing
+  }};
+}
+
+/// The features of x86-64-v3, the AVX2 tier's set, that this CPU lacks. The 18
+/// are written out by hand, as `rustc --print cfg -C target-cpu=x86-64-v3`
+/// lists them, and not read from `src/tier.rs`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn missing_x86_64_v3() -> Vec<&'static str> {
+  undetected!(
+    "avx",
+    "avx2",
+    "bmi1",
+    "bmi2",
+    "cmpxchg16b",
+    "f16c",
+    "fma",
+    "fxsr",
+    "lzcnt",
+    "movbe",
+    "popcnt",
+    "sse",
+    "sse2",
+    "sse3",
+    "sse4.1",
+    "sse4.2",
+    "ssse3",
+    "xsave",
+  )
+}
+
+/// The features of the Ice Lake set, the AVX-512 tier's, that this CPU lacks.
+/// The 34 are written out by hand, and not read from `src/tier.rs`: the 18 of
+/// x86-64-v3, and the 16 Ice Lake features with a 512-bit vector form or
+/// implied by one.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn missing_ice_lake() -> Vec<&'static str> {
+  undetected!(
+    "avx",
+    "avx2",
+    "bmi1",
+    "bmi2",
+    "cmpxchg16b",
+    "f16c",
+    "fma",
+    "fxsr",
+    "lzcnt",
+    "movbe",
+    "popcnt",
+    "sse",
+    "sse2",
+    "sse3",
+    "sse4.1",
+    "sse4.2",
+    "ssse3",
+    "xsave",
+    "aes",
+    "avx512bitalg",
+    "avx512bw",
+    "avx512cd",
+    "avx512dq",
+    "avx512f",
+    "avx512ifma",
+    "avx512vbmi",
+    "avx512vbmi2",
+    "avx512vl",
+    "avx512vnni",
+    "avx512vpopcntdq",
+    "gfni",
+    "pclmulqdq",
+    "vaes",
+    "vpclmulqdq",
+  )
+}
+
+/// The tiers only an `unsafe` constructor makes: `assume_x86_64_v3` and
+/// `assume_ice_lake`, each where this CPU has every feature its `# Safety`
 /// names. The highest comes last.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 fn assumed() -> Vec<Tier> {
-  use std::arch::is_x86_feature_detected;
-
   let mut tiers = Vec::new();
-  if is_x86_feature_detected!("sse2") && is_x86_feature_detected!("avx2") {
-    // SAFETY: `assume_avx2`'s `# Safety` names AVX2 and SSE2, and
-    // `is_x86_feature_detected!` has just confirmed both on the CPU that runs
-    // this test, which is the CPU that runs every scan the tier is handed to.
-    tiers.push(unsafe { Tier::assume_avx2() });
+  if missing_x86_64_v3().is_empty() {
+    // SAFETY: `assume_x86_64_v3`'s `# Safety` names the 18 features of
+    // x86-64-v3. `is_x86_feature_detected!` has just confirmed each of them,
+    // from this file's own list (`missing_x86_64_v3`), which is written out by
+    // hand as the independent oracle rather than taken from the crate, on the
+    // CPU that runs this test: the CPU that runs every scan the tier is handed
+    // to.
+    tiers.push(unsafe { Tier::assume_x86_64_v3() });
   }
-  if is_x86_feature_detected!("avx2")
-    && is_x86_feature_detected!("avx512f")
-    && is_x86_feature_detected!("avx512bw")
-    && is_x86_feature_detected!("avx512vbmi2")
-  {
-    // SAFETY: `assume_avx512`'s `# Safety` names AVX2, AVX-512F, AVX-512BW and
-    // AVX-512VBMI2, and `is_x86_feature_detected!` has just confirmed all four
-    // on the CPU that runs this test, which is the CPU that runs every scan the
-    // tier is handed to.
-    tiers.push(unsafe { Tier::assume_avx512() });
+  if missing_ice_lake().is_empty() {
+    // SAFETY: `assume_ice_lake`'s `# Safety` names the 34 features of the Ice
+    // Lake set. `is_x86_feature_detected!` has just confirmed each of them,
+    // from this file's own list (`missing_ice_lake`), which is written out by
+    // hand as the independent oracle rather than taken from the crate, on the
+    // CPU that runs this test: the CPU that runs every scan the tier is handed
+    // to.
+    tiers.push(unsafe { Tier::assume_ice_lake() });
   }
   tiers
+}
+
+/// `Tier::detect` takes the tier this file's own reading of the CPU names: the
+/// AVX-512 tier when the CPU reports all 34 features of the Ice Lake set, else
+/// the AVX2 tier when it reports all 18 of x86-64-v3, else SSE2, each lowered
+/// by CI's cfgs as `detect` lowers it. On the CPUs CI has, this shows that
+/// each set suffices; that each member is required is the static check's to
+/// show.
+#[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
+#[test]
+fn detect_matches_an_independent_reading_of_the_cpu() {
+  let (missing_v3, missing) = (missing_x86_64_v3(), missing_ice_lake());
+  let expected = if cfg!(memspan_force_scalar) {
+    TierKind::Scalar
+  } else if !cfg!(memspan_disable_avx512) && !cfg!(memspan_disable_avx2) && missing.is_empty() {
+    TierKind::Avx512
+  } else if !cfg!(memspan_disable_avx2) && missing_v3.is_empty() {
+    TierKind::Avx2
+  } else if cfg!(memspan_disable_sse2) {
+    // `detect` then falls back to the baseline lowered to SSE2, and under this
+    // knob a baseline without the x86-64-v3 set is scalar.
+    TierKind::Scalar
+  } else {
+    TierKind::Sse2
+  };
+  assert_eq!(Tier::detect().kind(), expected, "{missing:?}");
 }
 
 /// Off x86_64 no tier needs an `unsafe` constructor.

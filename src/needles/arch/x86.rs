@@ -95,7 +95,7 @@ pub(in crate::needles) fn high_bit_mask_sse2(chunk: __m128i) -> __m128i {
 /// matches any needle.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 pub(in crate::needles) fn eq_any_mask_dynamic_avx2(chunk: __m256i, needles: &[u8]) -> __m256i {
   let mut acc = _mm256_setzero_si256();
   for &n in needles {
@@ -107,7 +107,7 @@ pub(in crate::needles) fn eq_any_mask_dynamic_avx2(chunk: __m256i, needles: &[u8
 /// Const-dispatch variant for AVX2: unrolled balanced OR tree for 0–8 needles.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 pub(in crate::needles) fn eq_any_mask_const_avx2<const N: usize>(
   chunk: __m256i,
   needles: [u8; N],
@@ -165,7 +165,7 @@ pub(in crate::needles) fn eq_any_mask_const_avx2<const N: usize>(
 /// not ASCII (`0x80..=0xFF`): the AVX2 form of [`high_bit_mask_sse2`].
 #[cfg(target_arch = "x86_64")]
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 pub(in crate::needles) fn high_bit_mask_avx2(chunk: __m256i) -> __m256i {
   _mm256_cmpgt_epi8(_mm256_setzero_si256(), chunk)
 }
@@ -177,7 +177,9 @@ pub(in crate::needles) fn high_bit_mask_avx2(chunk: __m256i) -> __m256i {
 /// directly — no `movemask` conversion needed.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 pub(in crate::needles) fn eq_any_mask_dynamic_avx512(chunk: __m512i, needles: &[u8]) -> u64 {
   let mut acc: u64 = 0;
   for &n in needles {
@@ -189,7 +191,9 @@ pub(in crate::needles) fn eq_any_mask_dynamic_avx512(chunk: __m512i, needles: &[
 /// Const-dispatch variant for AVX-512BW: unrolled balanced OR for 0–8 needles.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 pub(in crate::needles) fn eq_any_mask_const_avx512<const N: usize>(
   chunk: __m512i,
   needles: [u8; N],
@@ -218,7 +222,9 @@ pub(in crate::needles) fn eq_any_mask_const_avx512<const N: usize>(
 /// straight into the mask (`vpmovb2m`), so no compare is needed.
 #[cfg(target_arch = "x86_64")]
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 pub(in crate::needles) fn high_bit_mask_avx512(chunk: __m512i) -> u64 {
   _mm512_movepi8_mask(chunk)
 }
@@ -267,40 +273,46 @@ pub(crate) use token::{Avx2, Avx512};
 /// except through its `new`.
 #[cfg(target_arch = "x86_64")]
 mod token {
-  /// Proof that the CPU has AVX2, for `eq_any_mask_avx2`.
+  /// Proof that the CPU has the x86-64-v3 set, the AVX2 tier's, for
+  /// `eq_any_mask_avx2`.
   ///
-  /// [`Avx2::new`] is the only constructor, and it is a `#[target_feature(enable
-  /// = "avx2")]` function: the compiler lets code call it without `unsafe` only
-  /// from functions compiled with AVX2. So a value exists only where AVX2 is
-  /// present. It is zero-sized and free to pass.
+  /// [`Avx2::new`] is the only constructor, and it is compiled with the whole
+  /// set (`#[target_feature]`): the compiler lets code call it without
+  /// `unsafe` only from functions compiled with every feature of it. So a value
+  /// exists only where the set is present. It is zero-sized and free to pass.
   ///
   /// A token proves exactly its constructor's features: a kernel that needs
-  /// more needs a token of its own.
+  /// more needs a token of its own. `avx2_token_covers_its_helpers` holds the
+  /// helpers it unlocks to those features.
   #[derive(Clone, Copy)]
   pub(crate) struct Avx2 {
     _proof: (),
   }
 
   impl Avx2 {
-    /// The proof, made inside code that already runs with AVX2.
+    /// The proof, made inside code that already runs with the x86-64-v3 set.
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
     pub(crate) fn new() -> Self {
       Self { _proof: () }
     }
   }
 
-  /// Proof that the CPU has AVX-512BW, for `eq_any_mask_avx512`, as [`Avx2`]
-  /// is for AVX2.
+  /// Proof that the CPU has the Ice Lake set, the AVX-512 tier's, for
+  /// `eq_any_mask_avx512`, as [`Avx2`] is for the x86-64-v3 set.
+  /// `avx512_token_covers_its_helpers` holds the helpers it unlocks to its
+  /// constructor's features.
   #[derive(Clone, Copy)]
   pub(crate) struct Avx512 {
     _proof: (),
   }
 
   impl Avx512 {
-    /// The proof, made inside code that already runs with AVX-512BW.
+    /// The proof, made inside code that already runs with the Ice Lake set.
     #[inline]
-    #[target_feature(enable = "avx512bw")]
+    #[target_feature(
+      enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+    )]
     pub(crate) fn new() -> Self {
       Self { _proof: () }
     }
@@ -308,13 +320,16 @@ mod token {
 }
 
 /// The AVX2 mask of `needles` over `chunk`, as [`eq_any_mask_sse2`] is for
-/// SSE2. The [`Avx2`] proves the CPU has AVX2, so this stays safe and
-/// `#[inline(always)]`.
+/// SSE2. The [`Avx2`] proves the CPU has the x86-64-v3 set, so this stays safe
+/// and `#[inline(always)]`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn eq_any_mask_avx2(_avx2: Avx2, set: NeedleSet<'_>, chunk: __m256i) -> __m256i {
-  // SAFETY: an `Avx2` exists only where the CPU has AVX2 (see `Avx2::new`),
-  // and AVX2 is all the helpers called here need.
+  // SAFETY: an `Avx2` exists only where the CPU has the x86-64-v3 set (see
+  // `Avx2::new`), and the helpers called here are compiled with no feature
+  // outside it: `avx2_token_covers_its_helpers` calls each of them without
+  // `unsafe` from code compiled with exactly `Avx2::new`'s features, which
+  // would not build otherwise.
   unsafe {
     let mask = match set.bytes() {
       [] => _mm256_setzero_si256(),
@@ -338,13 +353,16 @@ pub(crate) fn eq_any_mask_avx2(_avx2: Avx2, set: NeedleSet<'_>, chunk: __m256i) 
 
 /// The AVX-512BW mask of `needles` over `chunk`, as a bitmask: bit `i` is set
 /// when byte lane `i` is a needle, or is non-ASCII and the set says so. The
-/// [`Avx512`] proves the CPU has AVX-512BW, so this stays safe and
+/// [`Avx512`] proves the CPU has the Ice Lake set, so this stays safe and
 /// `#[inline(always)]`.
 #[cfg(target_arch = "x86_64")]
 #[inline(always)]
 pub(crate) fn eq_any_mask_avx512(_avx512: Avx512, set: NeedleSet<'_>, chunk: __m512i) -> u64 {
-  // SAFETY: an `Avx512` exists only where the CPU has AVX-512BW (see
-  // `Avx512::new`), and AVX-512BW is all the helpers called here need.
+  // SAFETY: an `Avx512` exists only where the CPU has the Ice Lake set (see
+  // `Avx512::new`), and the helpers called here are compiled with no feature
+  // outside it: `avx512_token_covers_its_helpers` calls each of them without
+  // `unsafe` from code compiled with exactly `Avx512::new`'s features, which
+  // would not build otherwise.
   unsafe {
     let mask = match set.bytes() {
       [] => 0,
@@ -364,4 +382,39 @@ pub(crate) fn eq_any_mask_avx512(_avx512: Avx512, set: NeedleSet<'_>, chunk: __m
       mask
     }
   }
+}
+
+// ── Token coverage, checked by the compiler ─────────────────────────────────
+//
+// Each function below is compiled with exactly its token's `new` attribute and
+// calls that token's three helpers, with zeroed arguments, without `unsafe`.
+// A `#[target_feature]` function is safe to call only from code compiled with
+// every feature it is, so if a helper ever named a feature outside `new`'s
+// list, its call here would need `unsafe` and the crate would not build. They
+// are never called.
+
+/// The [`Avx2`] token's helpers, called from code with exactly `Avx2::new`'s
+/// features.
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn avx2_token_covers_its_helpers() {
+  let chunk = _mm256_setzero_si256();
+  let _ = eq_any_mask_dynamic_avx2(chunk, &[]);
+  let _ = eq_any_mask_const_avx2(chunk, [0u8; 1]);
+  let _ = high_bit_mask_avx2(chunk);
+}
+
+/// The [`Avx512`] token's helpers, called from code with exactly
+/// `Avx512::new`'s features.
+#[cfg(target_arch = "x86_64")]
+#[allow(dead_code)]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn avx512_token_covers_its_helpers() {
+  let chunk = _mm512_setzero_si512();
+  let _ = eq_any_mask_dynamic_avx512(chunk, &[]);
+  let _ = eq_any_mask_const_avx512(chunk, [0u8; 1]);
+  let _ = high_bit_mask_avx512(chunk);
 }

@@ -144,7 +144,7 @@ assert_eq!(skip_until_with(Tier::scalar(), b"Host: example.com", b':'), Some(4))
 The other safe constructors are `Tier::scalar()`, which runs on every target,
 `Tier::baseline()`, the highest tier the compile-time target features prove,
 and, under `std`, `Tier::detect()`, which asks the CPU on every call. On
-x86\_64 the `unsafe` `Tier::assume_avx2()` and `Tier::assume_avx512()` skip the
+x86\_64 the `unsafe` `Tier::assume_x86_64_v3()` and `Tier::assume_ice_lake()` skip the
 check: the caller promises that every CPU that runs the scans has the tier's
 features.
 

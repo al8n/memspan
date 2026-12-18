@@ -351,17 +351,17 @@ fn dispatch_skip_until_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd) ->
     if p.avx512() && input.len() >= 64 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
-      // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof (`Proven`).
-      // That tier proves the Ice Lake set and with it AVX-512BW, the feature
-      // this kernel is compiled with (`Tier`'s invariant).
+      // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof (`Proven`),
+      // and that tier proves the Ice Lake set, the features this kernel is
+      // compiled with (`Tier`'s invariant).
       return unsafe { avx512::skip_until(input, needles) };
     }
     if p.avx2() && input.len() >= 32 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's proof,
-      // and both prove AVX2, the feature this kernel is compiled with (`Tier`'s
-      // invariant).
+      // and both prove the x86-64-v3 set, the features this kernel is compiled
+      // with (`Tier`'s invariant).
       return unsafe { avx2::skip_until(input, needles) };
     }
   }
@@ -407,17 +407,17 @@ fn dispatch_skip_while_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd) ->
     if p.avx512() && input.len() >= 64 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
-      // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof (`Proven`).
-      // That tier proves the Ice Lake set and with it AVX-512BW, the feature
-      // this kernel is compiled with (`Tier`'s invariant).
+      // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof (`Proven`),
+      // and that tier proves the Ice Lake set, the features this kernel is
+      // compiled with (`Tier`'s invariant).
       return unsafe { avx512::skip_while(input, needles) };
     }
     if p.avx2() && input.len() >= 32 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's proof,
-      // and both prove AVX2, the feature this kernel is compiled with (`Tier`'s
-      // invariant).
+      // and both prove the x86-64-v3 set, the features this kernel is compiled
+      // with (`Tier`'s invariant).
       return unsafe { avx2::skip_while(input, needles) };
     }
   }
@@ -610,17 +610,17 @@ fn dispatch_count_matches_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd)
     if p.avx512() {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
-      // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof (`Proven`).
-      // That tier proves the Ice Lake set and with it AVX-512BW, the feature
-      // this kernel is compiled with (`Tier`'s invariant).
+      // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof (`Proven`),
+      // and that tier proves the Ice Lake set, the features this kernel is
+      // compiled with (`Tier`'s invariant).
       return unsafe { avx512::count_matches(input, needles) };
     }
     if p.avx2() {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's proof,
-      // and both prove AVX2, the feature this kernel is compiled with (`Tier`'s
-      // invariant).
+      // and both prove the x86-64-v3 set, the features this kernel is compiled
+      // with (`Tier`'s invariant).
       return unsafe { avx2::count_matches(input, needles) };
     }
   }
@@ -651,17 +651,17 @@ fn dispatch_find_last_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd) -> 
     if p.avx512() {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
-      // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof (`Proven`).
-      // That tier proves the Ice Lake set and with it AVX-512BW, the feature
-      // this kernel is compiled with (`Tier`'s invariant).
+      // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof (`Proven`),
+      // and that tier proves the Ice Lake set, the features this kernel is
+      // compiled with (`Tier`'s invariant).
       return unsafe { avx512::find_last(input, needles) };
     }
     if p.avx2() {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's proof,
-      // and both prove AVX2, the feature this kernel is compiled with (`Tier`'s
-      // invariant).
+      // and both prove the x86-64-v3 set, the features this kernel is compiled
+      // with (`Tier`'s invariant).
       return unsafe { avx2::find_last(input, needles) };
     }
   }
@@ -704,16 +704,16 @@ macro_rules! x86_class_dispatch {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
         // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof
-        // (`Proven`). That tier proves the Ice Lake set and with it AVX-512BW,
-        // the feature this kernel is compiled with (`Tier`'s invariant).
+        // (`Proven`), and that tier proves the Ice Lake set, the features this
+        // kernel is compiled with (`Tier`'s invariant).
         return unsafe { $avx512_fn($input) };
       }
       if p.avx2() && $input.len() >= 32 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
         // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's
-        // proof, and both prove AVX2, the feature this kernel is compiled with
-        // (`Tier`'s invariant).
+        // proof, and both prove the x86-64-v3 set, the features this kernel is
+        // compiled with (`Tier`'s invariant).
         return unsafe { $avx2_fn($input) };
       }
     }

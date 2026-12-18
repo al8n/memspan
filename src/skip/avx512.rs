@@ -49,7 +49,9 @@ const _: () = assert!(
 /// unsigned). `_mm512_cmple_epu8_mask` then does an unsigned ≤ comparison and
 /// returns a `u64` mask directly — no further conversion needed.
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 pub(crate) fn range_mask(chunk: __m512i, lo: u8, hi: u8) -> u64 {
   let x = _mm512_sub_epi8(chunk, _mm512_set1_epi8(lo as i8));
   _mm512_cmple_epu8_mask(x, _mm512_set1_epi8(hi.wrapping_sub(lo) as i8))
@@ -58,25 +60,33 @@ pub(crate) fn range_mask(chunk: __m512i, lo: u8, hi: u8) -> u64 {
 // ── per-class mask functions (return u64) ────────────────────────────────────
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn binary_mask(c: __m512i) -> u64 {
   range_mask(c, b'0', b'1')
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn octal_digit_mask(c: __m512i) -> u64 {
   range_mask(c, b'0', b'7')
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn digit_mask(c: __m512i) -> u64 {
   range_mask(c, b'0', b'9')
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn hex_digit_mask(c: __m512i) -> u64 {
   let digit = digit_mask(c);
   let lower = _mm512_or_si512(c, _mm512_set1_epi8(0x20u8 as i8));
@@ -85,7 +95,9 @@ fn hex_digit_mask(c: __m512i) -> u64 {
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn whitespace_mask(c: __m512i) -> u64 {
   let sp = _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(b' ' as i8));
   let tab = _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(b'\t' as i8));
@@ -95,62 +107,82 @@ fn whitespace_mask(c: __m512i) -> u64 {
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn alpha_mask(c: __m512i) -> u64 {
   let lower = _mm512_or_si512(c, _mm512_set1_epi8(0x20u8 as i8));
   range_mask(lower, b'a', b'z')
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn alphanumeric_mask(c: __m512i) -> u64 {
   alpha_mask(c) | digit_mask(c)
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn ident_start_mask(c: __m512i) -> u64 {
   alpha_mask(c) | _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(b'_' as i8))
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn ident_mask(c: __m512i) -> u64 {
   alphanumeric_mask(c) | _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(b'_' as i8))
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn lower_mask(c: __m512i) -> u64 {
   range_mask(c, b'a', b'z')
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn upper_mask(c: __m512i) -> u64 {
   range_mask(c, b'A', b'Z')
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn ascii_mask(c: __m512i) -> u64 {
   range_mask(c, 0x00, 0x7F)
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn non_ascii_mask(c: __m512i) -> u64 {
   range_mask(c, 0x80, 0xFF)
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn ascii_graphic_mask(c: __m512i) -> u64 {
   range_mask(c, 0x21, 0x7E)
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn ascii_control_mask(c: __m512i) -> u64 {
   let ctrl = range_mask(c, 0x00, 0x1F);
   let del = _mm512_cmpeq_epi8_mask(c, _mm512_set1_epi8(0x7F_u8 as i8));
@@ -167,7 +199,9 @@ fn ascii_control_mask(c: __m512i) -> u64 {
 /// unreachable. That arm still returns the scalar answer, so it would be correct
 /// if it were reached.
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn load_at(input: &[u8], at: usize) -> Option<__m512i> {
   let bytes: &[u8; CHUNK] = input.get(at..)?.first_chunk()?;
   // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `_mm512_loadu_si512`
@@ -178,7 +212,9 @@ fn load_at(input: &[u8], at: usize) -> Option<__m512i> {
 /// The last `CHUNK` bytes of `input`, or `None` when it is shorter: the load the
 /// overlap tails make, through the same check as [`load_at`].
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn load_last(input: &[u8]) -> Option<__m512i> {
   let bytes: &[u8; CHUNK] = input.last_chunk()?;
   // SAFETY: as in `load_at`: `CHUNK` readable bytes, and no alignment needed.
@@ -188,21 +224,21 @@ fn load_last(input: &[u8]) -> Option<__m512i> {
 macro_rules! skip_ascii_class {
   ($name:ident, $prefix_len:ident, $mask:ident) => {
     #[inline]
-    #[target_feature(enable = "avx512bw")]
+    #[target_feature(enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr")]
     pub(super) fn $name(input: &[u8]) -> usize {
       skip_ascii_class!(@while input, super::$prefix_len, $mask)
     }
   };
   (generic_while $name:ident) => {
     #[inline]
-    #[target_feature(enable = "avx512bw")]
+    #[target_feature(enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr")]
     pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> usize {
       skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
     }
   };
   (generic_until $name:ident) => {
     #[inline]
-    #[target_feature(enable = "avx512bw")]
+    #[target_feature(enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr")]
     pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
       skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
     }
@@ -332,7 +368,9 @@ macro_rules! skip_ascii_class {
 /// one range test per range. `C::CLASS` is a constant here, so both loops
 /// unroll and every splat folds.
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 fn class_mask<C: crate::ClassSpec>(chunk: __m512i) -> u64 {
   let class = C::CLASS;
   let mut acc = 0u64;
@@ -380,7 +418,9 @@ skip_ascii_class!(
 // ── count_matches / find_last ────────────────────────────────────────────────
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
@@ -434,7 +474,9 @@ where
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
@@ -502,7 +544,9 @@ where
 // ── generic skip_until / skip_while ─────────────────────────────────────────
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
@@ -568,7 +612,9 @@ where
 }
 
 #[inline]
-#[target_feature(enable = "avx512bw")]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
 pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,

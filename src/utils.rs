@@ -40,6 +40,11 @@ pub const fn sse2_available() -> bool {
 }
 
 /// AVX2 availability — std variant (runtime detection).
+///
+/// This answers a narrower question than the AVX2 tier: one feature, not the
+/// tier's whole x86-64-v3 set, which [`Tier::detect`](crate::Tier::detect)
+/// checks and [`Tier::assume_x86_64_v3`](crate::Tier::assume_x86_64_v3) asks
+/// its caller to promise.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[inline(always)]
 pub fn avx2_available() -> bool {
@@ -50,6 +55,11 @@ pub fn avx2_available() -> bool {
 }
 
 /// AVX2 availability — no-std variant (compile-time).
+///
+/// This answers a narrower question than the AVX2 tier: one feature, not the
+/// tier's whole x86-64-v3 set, which
+/// [`Tier::assume_x86_64_v3`](crate::Tier::assume_x86_64_v3) asks its caller
+/// to promise.
 #[cfg(all(target_arch = "x86_64", not(feature = "std")))]
 #[inline(always)]
 pub const fn avx2_available() -> bool {
@@ -59,9 +69,11 @@ pub const fn avx2_available() -> bool {
 /// AVX-512BW availability — std variant (runtime detection).
 ///
 /// AVX-512BW is required for 512-bit byte-level operations
-/// (`_mm512_cmpeq_epi8_mask`, `_mm512_cmple_epu8_mask`, …). This is a CPU
-/// query, not the AVX-512 tier's predicate: that tier needs the whole Ice Lake
-/// set, which `Tier::detect` checks.
+/// (`_mm512_cmpeq_epi8_mask`, `_mm512_cmple_epu8_mask`, …). This answers a
+/// narrower question than the AVX-512 tier: one feature, not the tier's whole
+/// Ice Lake set, which [`Tier::detect`](crate::Tier::detect) checks and
+/// [`Tier::assume_ice_lake`](crate::Tier::assume_ice_lake) asks its caller to
+/// promise.
 #[cfg(all(target_arch = "x86_64", feature = "std"))]
 #[inline(always)]
 pub fn avx512bw_available() -> bool {
@@ -72,6 +84,11 @@ pub fn avx512bw_available() -> bool {
 }
 
 /// AVX-512BW availability — no-std variant (compile-time).
+///
+/// This answers a narrower question than the AVX-512 tier: one feature, not
+/// the tier's whole Ice Lake set, which
+/// [`Tier::assume_ice_lake`](crate::Tier::assume_ice_lake) asks its caller to
+/// promise.
 #[cfg(all(target_arch = "x86_64", not(feature = "std")))]
 #[inline(always)]
 pub const fn avx512bw_available() -> bool {

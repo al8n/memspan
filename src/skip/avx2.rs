@@ -65,7 +65,7 @@ const _: () = assert!(
 );
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 pub(crate) fn range_mask(chunk: __m256i, lo: u8, hi: u8) -> __m256i {
   let x = _mm256_sub_epi8(chunk, _mm256_set1_epi8(lo as i8));
   let limit = _mm256_set1_epi8(hi.wrapping_sub(lo) as i8);
@@ -75,25 +75,25 @@ pub(crate) fn range_mask(chunk: __m256i, lo: u8, hi: u8) -> __m256i {
 // ── per-class mask functions ─────────────────────────────────────────────────
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn binary_mask(c: __m256i) -> __m256i {
   range_mask(c, b'0', b'1')
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn octal_digit_mask(c: __m256i) -> __m256i {
   range_mask(c, b'0', b'7')
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn digit_mask(c: __m256i) -> __m256i {
   range_mask(c, b'0', b'9')
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn hex_digit_mask(c: __m256i) -> __m256i {
   let digit = digit_mask(c);
   let lower = _mm256_or_si256(c, _mm256_set1_epi8(0x20u8 as i8));
@@ -102,7 +102,7 @@ fn hex_digit_mask(c: __m256i) -> __m256i {
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn whitespace_mask(c: __m256i) -> __m256i {
   let sp = _mm256_cmpeq_epi8(c, _mm256_set1_epi8(b' ' as i8));
   let tab = _mm256_cmpeq_epi8(c, _mm256_set1_epi8(b'\t' as i8));
@@ -112,20 +112,20 @@ fn whitespace_mask(c: __m256i) -> __m256i {
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn alpha_mask(c: __m256i) -> __m256i {
   let lower = _mm256_or_si256(c, _mm256_set1_epi8(0x20u8 as i8));
   range_mask(lower, b'a', b'z')
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn alphanumeric_mask(c: __m256i) -> __m256i {
   _mm256_or_si256(alpha_mask(c), digit_mask(c))
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn ident_start_mask(c: __m256i) -> __m256i {
   _mm256_or_si256(
     alpha_mask(c),
@@ -134,7 +134,7 @@ fn ident_start_mask(c: __m256i) -> __m256i {
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn ident_mask(c: __m256i) -> __m256i {
   _mm256_or_si256(
     alphanumeric_mask(c),
@@ -143,37 +143,37 @@ fn ident_mask(c: __m256i) -> __m256i {
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn lower_mask(c: __m256i) -> __m256i {
   range_mask(c, b'a', b'z')
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn upper_mask(c: __m256i) -> __m256i {
   range_mask(c, b'A', b'Z')
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn ascii_mask(c: __m256i) -> __m256i {
   range_mask(c, 0x00, 0x7F)
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn non_ascii_mask(c: __m256i) -> __m256i {
   range_mask(c, 0x80, 0xFF)
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn ascii_graphic_mask(c: __m256i) -> __m256i {
   range_mask(c, 0x21, 0x7E)
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn ascii_control_mask(c: __m256i) -> __m256i {
   let ctrl = range_mask(c, 0x00, 0x1F);
   let del = _mm256_cmpeq_epi8(c, _mm256_set1_epi8(0x7F_u8 as i8));
@@ -181,7 +181,7 @@ fn ascii_control_mask(c: __m256i) -> __m256i {
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn movemask(m: __m256i) -> u32 {
   _mm256_movemask_epi8(m) as u32
 }
@@ -194,7 +194,7 @@ fn movemask(m: __m256i) -> u32 {
 /// unreachable. That arm still returns the scalar answer, so it would be correct
 /// if it were reached.
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn load_at(input: &[u8], at: usize) -> Option<__m256i> {
   let bytes: &[u8; CHUNK] = input.get(at..)?.first_chunk()?;
   // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `_mm256_loadu_si256`
@@ -205,7 +205,7 @@ fn load_at(input: &[u8], at: usize) -> Option<__m256i> {
 /// The last `CHUNK` bytes of `input`, or `None` when it is shorter: the load the
 /// overlap tails make, through the same check as [`load_at`].
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn load_last(input: &[u8]) -> Option<__m256i> {
   let bytes: &[u8; CHUNK] = input.last_chunk()?;
   // SAFETY: as in `load_at`: `CHUNK` readable bytes, and no alignment needed.
@@ -217,21 +217,21 @@ fn load_last(input: &[u8]) -> Option<__m256i> {
 macro_rules! skip_ascii_class {
   ($name:ident, $prefix_len:ident, $mask:ident) => {
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
     pub(super) fn $name(input: &[u8]) -> usize {
       skip_ascii_class!(@while input, super::$prefix_len, $mask)
     }
   };
   (generic_while $name:ident) => {
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
     pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> usize {
       skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
     }
   };
   (generic_until $name:ident) => {
     #[inline]
-    #[target_feature(enable = "avx2")]
+    #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
     pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
       skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
     }
@@ -364,7 +364,7 @@ macro_rules! skip_ascii_class {
 /// byte and one range test per range. `C::CLASS` is a constant here, so both
 /// loops unroll and every splat folds.
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn class_mask<C: crate::ClassSpec>(chunk: __m256i) -> __m256i {
   let class = C::CLASS;
   let mut acc = _mm256_setzero_si256();
@@ -412,7 +412,7 @@ skip_ascii_class!(
 // ── count_matches / find_last ────────────────────────────────────────────────
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
@@ -466,7 +466,7 @@ where
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
@@ -534,7 +534,7 @@ where
 // ── generic skip_until / skip_while ─────────────────────────────────────────
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
@@ -602,7 +602,7 @@ where
 }
 
 #[inline]
-#[target_feature(enable = "avx2")]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
