@@ -1,5 +1,5 @@
 //! Instruction and branch counting binary for the five F3 8 KiB slice
-//! workloads and their fixed-array or `u8` twins.
+//! workloads and their fixed-array or `u8` twins, plus the 16 probe-miss rows.
 //!
 //! Uses only `memspan::{Needles, skip::{skip_until, skip_while}}` (and
 //! `memspan::Tier` under the `tier` feature), so the same crate builds against
@@ -177,6 +177,75 @@ fn row_spaces_u8(input: &[u8]) -> usize {
   black_box(scan_all_while(black_box(input), black_box(b' ')))
 }
 
+// Probe-miss rows (Task 6 note, section 8.2): `until` rows miss the whole
+// 32-byte probe and find the set's last needle at offset 47 of a 48-byte
+// period; `while` rows see only members for 40 bytes, then `x`, a period of 41.
+const PROBE_MISS_UNTIL_SET: [u8; 8] = *b"\n,;:|#@!";
+const PROBE_MISS_WHILE_SET: [u8; 8] = *b" \t\r\n,;:|";
+
+const fn probe_miss_until_fragment(n: usize) -> [u8; 48] {
+  let mut out = [0u8; 48];
+  let mut i = 0;
+  while i < 47 {
+    out[i] = b'a' + (i % 26) as u8;
+    i += 1;
+  }
+  out[47] = PROBE_MISS_UNTIL_SET[n - 1];
+  out
+}
+
+const fn probe_miss_while_fragment(n: usize) -> [u8; 41] {
+  let mut out = [0u8; 41];
+  let mut i = 0;
+  while i < 40 {
+    out[i] = PROBE_MISS_WHILE_SET[i % n];
+    i += 1;
+  }
+  out[40] = b'x';
+  out
+}
+
+macro_rules! probe_miss_until_row {
+  ($func:ident, $fragment:ident, $n:literal) => {
+    const $fragment: [u8; 48] = probe_miss_until_fragment($n);
+
+    #[inline(never)]
+    fn $func(input: &[u8]) -> usize {
+      let needles: &[u8] = &PROBE_MISS_UNTIL_SET[..$n];
+      black_box(scan_all_until(black_box(input), black_box(needles)))
+    }
+  };
+}
+
+macro_rules! probe_miss_while_row {
+  ($func:ident, $fragment:ident, $n:literal) => {
+    const $fragment: [u8; 41] = probe_miss_while_fragment($n);
+
+    #[inline(never)]
+    fn $func(input: &[u8]) -> usize {
+      let needles: &[u8] = &PROBE_MISS_WHILE_SET[..$n];
+      black_box(scan_all_while(black_box(input), black_box(needles)))
+    }
+  };
+}
+
+probe_miss_until_row!(row_probe_miss_until_n1, PROBE_MISS_UNTIL_N1_FRAGMENT, 1);
+probe_miss_until_row!(row_probe_miss_until_n2, PROBE_MISS_UNTIL_N2_FRAGMENT, 2);
+probe_miss_until_row!(row_probe_miss_until_n3, PROBE_MISS_UNTIL_N3_FRAGMENT, 3);
+probe_miss_until_row!(row_probe_miss_until_n4, PROBE_MISS_UNTIL_N4_FRAGMENT, 4);
+probe_miss_until_row!(row_probe_miss_until_n5, PROBE_MISS_UNTIL_N5_FRAGMENT, 5);
+probe_miss_until_row!(row_probe_miss_until_n6, PROBE_MISS_UNTIL_N6_FRAGMENT, 6);
+probe_miss_until_row!(row_probe_miss_until_n7, PROBE_MISS_UNTIL_N7_FRAGMENT, 7);
+probe_miss_until_row!(row_probe_miss_until_n8, PROBE_MISS_UNTIL_N8_FRAGMENT, 8);
+probe_miss_while_row!(row_probe_miss_while_n1, PROBE_MISS_WHILE_N1_FRAGMENT, 1);
+probe_miss_while_row!(row_probe_miss_while_n2, PROBE_MISS_WHILE_N2_FRAGMENT, 2);
+probe_miss_while_row!(row_probe_miss_while_n3, PROBE_MISS_WHILE_N3_FRAGMENT, 3);
+probe_miss_while_row!(row_probe_miss_while_n4, PROBE_MISS_WHILE_N4_FRAGMENT, 4);
+probe_miss_while_row!(row_probe_miss_while_n5, PROBE_MISS_WHILE_N5_FRAGMENT, 5);
+probe_miss_while_row!(row_probe_miss_while_n6, PROBE_MISS_WHILE_N6_FRAGMENT, 6);
+probe_miss_while_row!(row_probe_miss_while_n7, PROBE_MISS_WHILE_N7_FRAGMENT, 7);
+probe_miss_while_row!(row_probe_miss_while_n8, PROBE_MISS_WHILE_N8_FRAGMENT, 8);
+
 struct Row {
   name: &'static str,
   fragment: &'static [u8],
@@ -233,6 +302,86 @@ const ROWS: &[Row] = &[
     name: "spaces/dispatch_u8",
     fragment: SPACES_FRAGMENT,
     func: row_spaces_u8,
+  },
+  Row {
+    name: "probe_miss/until_n1",
+    fragment: &PROBE_MISS_UNTIL_N1_FRAGMENT,
+    func: row_probe_miss_until_n1,
+  },
+  Row {
+    name: "probe_miss/until_n2",
+    fragment: &PROBE_MISS_UNTIL_N2_FRAGMENT,
+    func: row_probe_miss_until_n2,
+  },
+  Row {
+    name: "probe_miss/until_n3",
+    fragment: &PROBE_MISS_UNTIL_N3_FRAGMENT,
+    func: row_probe_miss_until_n3,
+  },
+  Row {
+    name: "probe_miss/until_n4",
+    fragment: &PROBE_MISS_UNTIL_N4_FRAGMENT,
+    func: row_probe_miss_until_n4,
+  },
+  Row {
+    name: "probe_miss/until_n5",
+    fragment: &PROBE_MISS_UNTIL_N5_FRAGMENT,
+    func: row_probe_miss_until_n5,
+  },
+  Row {
+    name: "probe_miss/until_n6",
+    fragment: &PROBE_MISS_UNTIL_N6_FRAGMENT,
+    func: row_probe_miss_until_n6,
+  },
+  Row {
+    name: "probe_miss/until_n7",
+    fragment: &PROBE_MISS_UNTIL_N7_FRAGMENT,
+    func: row_probe_miss_until_n7,
+  },
+  Row {
+    name: "probe_miss/until_n8",
+    fragment: &PROBE_MISS_UNTIL_N8_FRAGMENT,
+    func: row_probe_miss_until_n8,
+  },
+  Row {
+    name: "probe_miss/while_n1",
+    fragment: &PROBE_MISS_WHILE_N1_FRAGMENT,
+    func: row_probe_miss_while_n1,
+  },
+  Row {
+    name: "probe_miss/while_n2",
+    fragment: &PROBE_MISS_WHILE_N2_FRAGMENT,
+    func: row_probe_miss_while_n2,
+  },
+  Row {
+    name: "probe_miss/while_n3",
+    fragment: &PROBE_MISS_WHILE_N3_FRAGMENT,
+    func: row_probe_miss_while_n3,
+  },
+  Row {
+    name: "probe_miss/while_n4",
+    fragment: &PROBE_MISS_WHILE_N4_FRAGMENT,
+    func: row_probe_miss_while_n4,
+  },
+  Row {
+    name: "probe_miss/while_n5",
+    fragment: &PROBE_MISS_WHILE_N5_FRAGMENT,
+    func: row_probe_miss_while_n5,
+  },
+  Row {
+    name: "probe_miss/while_n6",
+    fragment: &PROBE_MISS_WHILE_N6_FRAGMENT,
+    func: row_probe_miss_while_n6,
+  },
+  Row {
+    name: "probe_miss/while_n7",
+    fragment: &PROBE_MISS_WHILE_N7_FRAGMENT,
+    func: row_probe_miss_while_n7,
+  },
+  Row {
+    name: "probe_miss/while_n8",
+    fragment: &PROBE_MISS_WHILE_N8_FRAGMENT,
+    func: row_probe_miss_while_n8,
   },
 ];
 
