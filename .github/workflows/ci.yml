@@ -958,9 +958,10 @@ jobs:
   # One x86_64 miri leg per SIMD tier. Under miri `is_x86_feature_detected!`
   # reports only the features the build enables, so the `miri-*` legs above
   # run the SSE2 tier on x86_64, which is the hosted baseline, and here
-  # `-C target-feature` picks the tier: the SSE2 baseline, `+avx2`, and the
-  # Ice Lake set `+avx2,+avx512f,+avx512bw,+avx512vbmi2`, without any one of
-  # which neither `Tier::baseline` nor `Tier::detect` is AVX-512. Each tier
+  # `-C target-feature` picks the tier: the SSE2 baseline, the x86-64-v3 set
+  # (18 features) and the Ice Lake set (34), each spelled out on its leg as
+  # `src/tier.rs` lists it. Without any one feature of a set, neither
+  # `Tier::baseline` nor `Tier::detect` takes that set's tier. Each tier
   # needs a leg of its own, because a build with AVX2 hands only 16- to
   # 31-byte inputs to its SSE2 kernels. No kernel is compiled with SSE4.2, so
   # a `+sse4.2` leg would run the baseline's SSE2 tier a second time. The
@@ -992,9 +993,9 @@ jobs:
           - tier: sse2
             features: ''
           - tier: avx2
-            features: -C target-feature=+avx2
+            features: -C target-feature=+avx,+avx2,+bmi1,+bmi2,+cmpxchg16b,+f16c,+fma,+fxsr,+lzcnt,+movbe,+popcnt,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+xsave
           - tier: avx512
-            features: -C target-feature=+avx2,+avx512f,+avx512bw,+avx512vbmi2
+            features: -C target-feature=+aes,+avx,+avx2,+avx512bitalg,+avx512bw,+avx512cd,+avx512dq,+avx512f,+avx512ifma,+avx512vbmi,+avx512vbmi2,+avx512vl,+avx512vnni,+avx512vpopcntdq,+bmi1,+bmi2,+cmpxchg16b,+f16c,+fma,+fxsr,+gfni,+lzcnt,+movbe,+pclmulqdq,+popcnt,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+vaes,+vpclmulqdq,+xsave
           - borrows: stacked
             borrows_flag: ''
           - borrows: tree
