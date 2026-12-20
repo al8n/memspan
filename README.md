@@ -154,6 +154,46 @@ the full Ice Lake feature set; see `Tier::assume_x86_64_v3` and
 `x86-64-v3` feature run the SSE2 tier, and earlier AVX-512 CPUs (Skylake-SP,
 Cascade Lake) run the AVX2 tier.
 
+### Enter-once SIMD dispatch
+
+Multi-call parser loops (such as scanning every header line in an HTTP request)
+can enter the active tier's `#[target_feature]` region **once** through
+`Tier::dispatch` (or `memspan::dispatch`) and `WithTier`, without any `unsafe`
+in caller code. Mark `WithTier::call` (and hot inner scan helpers)
+`#[inline(always)]` so LLVM compiles the entire loop inside one SIMD region,
+eliminating per-call tier checks, cross-feature calls, `vzeroupper`
+transitions, and constant table reloads:
+
+```rust
+use memspan::{Scanner, Tier, WithTier};
+
+struct HeaderCounter<'a>(&'a [u8]);
+
+impl WithTier for HeaderCounter<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn call<S: Scanner>(self, scan: S) -> usize {
+        let mut rest = self.0;
+        let mut lines = 0;
+        while !rest.is_empty() {
+            let name = scan.skip_tchar(rest);
+            let Some(after_name) = rest.get(name..) else { break };
+            let Some(after_colon) = after_name.strip_prefix(b":") else { break };
+            let val = scan.skip_field_content(after_colon);
+            lines += 1;
+            let Some(tail) = after_colon.get(val..) else { break };
+            let nl = scan.skip_until_newline(tail);
+            rest = tail.get(nl.saturating_add(1)..).unwrap_or(&[]);
+        }
+        lines
+    }
+}
+
+let head = b"Host: example.com\r\nAccept: */*\r\n";
+assert_eq!(Tier::current().dispatch(HeaderCounter(head)), 2);
+```
+
 ## Byte classes
 
 A class is a type that implements `ClassSpec`. Its `CLASS` is a `Class`: some

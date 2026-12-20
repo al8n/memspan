@@ -91,10 +91,15 @@ pub enum WorkloadId {
   Boundary2Ranges,
   Boundary1Byte1Range,
   BoundaryUniversal9,
+  DispatchDelim(usize),
+  DispatchTchar,
+  DispatchFieldContent,
+  DispatchAscii,
+  DispatchUntilOrNonAscii,
 }
 
 impl WorkloadId {
-  pub const ALL: [WorkloadId; 22] = [
+  pub const ALL: [WorkloadId; 31] = [
     WorkloadId::Delim(1),
     WorkloadId::Delim(2),
     WorkloadId::Delim(3),
@@ -117,6 +122,15 @@ impl WorkloadId {
     WorkloadId::Boundary2Ranges,
     WorkloadId::Boundary1Byte1Range,
     WorkloadId::BoundaryUniversal9,
+    WorkloadId::DispatchDelim(4),
+    WorkloadId::DispatchDelim(5),
+    WorkloadId::DispatchDelim(6),
+    WorkloadId::DispatchDelim(7),
+    WorkloadId::DispatchDelim(8),
+    WorkloadId::DispatchTchar,
+    WorkloadId::DispatchFieldContent,
+    WorkloadId::DispatchAscii,
+    WorkloadId::DispatchUntilOrNonAscii,
   ];
 
   pub const fn name(self) -> &'static str {
@@ -144,6 +158,16 @@ impl WorkloadId {
       WorkloadId::Boundary2Ranges => "boundary_2r",
       WorkloadId::Boundary1Byte1Range => "boundary_1b1r",
       WorkloadId::BoundaryUniversal9 => "boundary_univ9",
+      WorkloadId::DispatchDelim(4) => "dispatch_delim_4",
+      WorkloadId::DispatchDelim(5) => "dispatch_delim_5",
+      WorkloadId::DispatchDelim(6) => "dispatch_delim_6",
+      WorkloadId::DispatchDelim(7) => "dispatch_delim_7",
+      WorkloadId::DispatchDelim(8) => "dispatch_delim_8",
+      WorkloadId::DispatchDelim(_) => unreachable!(),
+      WorkloadId::DispatchTchar => "dispatch_tchar",
+      WorkloadId::DispatchFieldContent => "dispatch_field_content",
+      WorkloadId::DispatchAscii => "dispatch_ascii",
+      WorkloadId::DispatchUntilOrNonAscii => "dispatch_until_or_non_ascii",
     }
   }
 
@@ -170,6 +194,11 @@ impl WorkloadId {
       | WorkloadId::Boundary2Ranges
       | WorkloadId::Boundary1Byte1Range
       | WorkloadId::BoundaryUniversal9 => &[Shape::Single],
+      WorkloadId::DispatchDelim(_)
+      | WorkloadId::DispatchTchar
+      | WorkloadId::DispatchFieldContent
+      | WorkloadId::DispatchAscii
+      | WorkloadId::DispatchUntilOrNonAscii => &[Shape::HeaderBlock],
     }
   }
 }

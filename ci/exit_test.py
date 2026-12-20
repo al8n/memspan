@@ -51,6 +51,15 @@ EXPECTED_CONTENDERS: dict[str, tuple[str, ...]] = {
     "boundary_2r": ("memspan", "memspan#2"),
     "boundary_1b1r": ("memspan", "memspan#2"),
     "boundary_univ9": ("memspan", "memspan#2"),
+    "dispatch_delim_4": ("memspan", "memspan#2", "fulmar", "fearless_simd"),
+    "dispatch_delim_5": ("memspan", "memspan#2", "fulmar", "fearless_simd"),
+    "dispatch_delim_6": ("memspan", "memspan#2", "fulmar", "fearless_simd"),
+    "dispatch_delim_7": ("memspan", "memspan#2", "fulmar", "fearless_simd"),
+    "dispatch_delim_8": ("memspan", "memspan#2", "fulmar", "fearless_simd"),
+    "dispatch_tchar": ("memspan", "memspan#2", "fulmar", "fearless_simd"),
+    "dispatch_field_content": ("memspan", "memspan#2", "fulmar", "fearless_simd"),
+    "dispatch_ascii": ("memspan", "memspan#2", "from_utf8", "is_ascii"),
+    "dispatch_until_or_non_ascii": ("memspan", "memspan#2", "from_utf8", "is_ascii"),
 }
 
 ALL_SIZES = (16, 32, 64, 256, 4096, 65536)
@@ -77,6 +86,15 @@ EXPECTED_SHAPES: dict[str, tuple[str, ...]] = {
     "boundary_2r": ("single",),
     "boundary_1b1r": ("single",),
     "boundary_univ9": ("single",),
+    "dispatch_delim_4": ("header_block",),
+    "dispatch_delim_5": ("header_block",),
+    "dispatch_delim_6": ("header_block",),
+    "dispatch_delim_7": ("header_block",),
+    "dispatch_delim_8": ("header_block",),
+    "dispatch_tchar": ("header_block",),
+    "dispatch_field_content": ("header_block",),
+    "dispatch_ascii": ("header_block",),
+    "dispatch_until_or_non_ascii": ("header_block",),
 }
 
 TRACKING_WORKLOADS = {
@@ -100,6 +118,13 @@ REQUIRES_FEARLESS_SIMD = {
     "delim_8",
     "tchar",
     "field_content",
+    "dispatch_delim_4",
+    "dispatch_delim_5",
+    "dispatch_delim_6",
+    "dispatch_delim_7",
+    "dispatch_delim_8",
+    "dispatch_tchar",
+    "dispatch_field_content",
 }
 
 

@@ -4,14 +4,17 @@ use std::hint::black_box;
 
 use fearless_simd::{Level, Simd, SimdBase, SimdFrom, SimdMask, u8x16};
 use memspan::{
-  Class, ClassSpec, Tier, TierKind, skip_ascii_with, skip_field_content_with, skip_tchar_with,
-  skip_until_or_non_ascii_with, skip_until_with, skip_while_class_with, skip_while_with,
+  Class, ClassSpec, Scanner, Tier, TierKind, WithTier, skip_ascii_with, skip_field_content_with,
+  skip_tchar_with, skip_until_or_non_ascii_with, skip_until_with, skip_while_class_with,
+  skip_while_with,
 };
 
-use crate::fulmar_loops;
-use crate::workloads::{
-  COMMENT_NEWLINE_NEEDLES, DELIMS, GRAPHQL_NEEDLES, HeaderBlockData, HeaderField, InputData,
-  PRETTY_JSON_NEEDLES, QUOTE_OR_ESCAPE_NEEDLES, SPACES_NEEDLES, Shape, WorkloadId,
+use crate::{
+  fulmar_loops,
+  workloads::{
+    COMMENT_NEWLINE_NEEDLES, DELIMS, GRAPHQL_NEEDLES, HeaderBlockData, HeaderField, InputData,
+    PRETTY_JSON_NEEDLES, QUOTE_OR_ESCAPE_NEEDLES, SPACES_NEEDLES, Shape, WorkloadId,
+  },
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -124,13 +127,21 @@ pub fn contenders_for(workload: WorkloadId) -> &'static [ContenderId] {
       ContenderId::MemchrArch,
       ContenderId::MemchrDispatched,
     ],
-    WorkloadId::Delim(4..=8) | WorkloadId::Tchar | WorkloadId::FieldContent => &[
+    WorkloadId::Delim(4..=8)
+    | WorkloadId::Tchar
+    | WorkloadId::FieldContent
+    | WorkloadId::DispatchDelim(4..=8)
+    | WorkloadId::DispatchTchar
+    | WorkloadId::DispatchFieldContent => &[
       ContenderId::Memspan,
       ContenderId::Memspan2,
       ContenderId::Fulmar,
       ContenderId::FearlessSimd,
     ],
-    WorkloadId::Ascii | WorkloadId::UntilOrNonAscii => &[
+    WorkloadId::Ascii
+    | WorkloadId::UntilOrNonAscii
+    | WorkloadId::DispatchAscii
+    | WorkloadId::DispatchUntilOrNonAscii => &[
       ContenderId::Memspan,
       ContenderId::Memspan2,
       ContenderId::FromUtf8,
@@ -146,7 +157,7 @@ pub fn contenders_for(workload: WorkloadId) -> &'static [ContenderId] {
     | WorkloadId::Boundary2Ranges
     | WorkloadId::Boundary1Byte1Range
     | WorkloadId::BoundaryUniversal9 => &[ContenderId::Memspan, ContenderId::Memspan2],
-    WorkloadId::Delim(_) => unreachable!(),
+    WorkloadId::Delim(_) | WorkloadId::DispatchDelim(_) => unreachable!(),
   }
 }
 
@@ -1108,6 +1119,172 @@ fn run_boundary_class(tier: Tier, workload: WorkloadId, input: &InputData) -> us
   }
 }
 
+struct DispatchDelimBlock<'a, const N: usize> {
+  block: &'a [u8],
+  fields: &'a [HeaderField],
+  needles: [u8; N],
+}
+
+impl<const N: usize> WithTier for DispatchDelimBlock<'_, N> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let mut acc = 0usize;
+    for f in self.fields {
+      let s = &self.block[f.line_start..];
+      let hit = scan.skip_until(s, self.needles);
+      acc = acc.wrapping_add(hit.unwrap_or(s.len()));
+    }
+    acc
+  }
+}
+
+#[inline(never)]
+fn run_memspan_dispatch_delim(tier: Tier, n: usize, input: &InputData) -> usize {
+  let InputData::Header(hb) = input else {
+    unreachable!();
+  };
+  let mut sum = 0usize;
+  for (block, fields) in header_blocks_iter(black_box(hb)) {
+    let block_sum = match n {
+      4 => tier.dispatch(DispatchDelimBlock {
+        block,
+        fields,
+        needles: [DELIMS[0], DELIMS[1], DELIMS[2], DELIMS[3]],
+      }),
+      5 => tier.dispatch(DispatchDelimBlock {
+        block,
+        fields,
+        needles: [DELIMS[0], DELIMS[1], DELIMS[2], DELIMS[3], DELIMS[4]],
+      }),
+      6 => tier.dispatch(DispatchDelimBlock {
+        block,
+        fields,
+        needles: [
+          DELIMS[0], DELIMS[1], DELIMS[2], DELIMS[3], DELIMS[4], DELIMS[5],
+        ],
+      }),
+      7 => tier.dispatch(DispatchDelimBlock {
+        block,
+        fields,
+        needles: [
+          DELIMS[0], DELIMS[1], DELIMS[2], DELIMS[3], DELIMS[4], DELIMS[5], DELIMS[6],
+        ],
+      }),
+      8 => tier.dispatch(DispatchDelimBlock {
+        block,
+        fields,
+        needles: DELIMS,
+      }),
+      _ => unreachable!(),
+    };
+    sum = sum.wrapping_add(block_sum);
+  }
+  sum
+}
+
+struct DispatchTcharBlock<'a> {
+  block: &'a [u8],
+  fields: &'a [HeaderField],
+}
+
+impl WithTier for DispatchTcharBlock<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let mut acc = 0usize;
+    for f in self.fields {
+      acc = acc.wrapping_add(scan.skip_tchar(&self.block[f.name_start..]));
+    }
+    acc
+  }
+}
+
+#[inline(never)]
+fn run_memspan_dispatch_tchar(tier: Tier, input: &InputData) -> usize {
+  let InputData::Header(hb) = input else {
+    unreachable!();
+  };
+  let mut sum = 0usize;
+  for (block, fields) in header_blocks_iter(black_box(hb)) {
+    sum = sum.wrapping_add(tier.dispatch(DispatchTcharBlock { block, fields }));
+  }
+  sum
+}
+
+struct DispatchFieldContentBlock<'a> {
+  block: &'a [u8],
+  fields: &'a [HeaderField],
+}
+
+impl WithTier for DispatchFieldContentBlock<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let mut acc = 0usize;
+    for f in self.fields {
+      acc = acc.wrapping_add(scan.skip_field_content(&self.block[f.value_start..]));
+    }
+    acc
+  }
+}
+
+#[inline(never)]
+fn run_memspan_dispatch_field_content(tier: Tier, input: &InputData) -> usize {
+  let InputData::Header(hb) = input else {
+    unreachable!();
+  };
+  let mut sum = 0usize;
+  for (block, fields) in header_blocks_iter(black_box(hb)) {
+    sum = sum.wrapping_add(tier.dispatch(DispatchFieldContentBlock { block, fields }));
+  }
+  sum
+}
+
+struct DispatchAsciiBlock<'a, const OR_NON_ASCII: bool> {
+  block: &'a [u8],
+  fields: &'a [HeaderField],
+}
+
+impl<const OR_NON_ASCII: bool> WithTier for DispatchAsciiBlock<'_, OR_NON_ASCII> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let mut acc = 0usize;
+    for f in self.fields {
+      let s = &self.block[f.name_start..f.value_end];
+      let n = if OR_NON_ASCII {
+        scan.skip_until_or_non_ascii(s, []).unwrap_or(s.len())
+      } else {
+        scan.skip_ascii(s)
+      };
+      acc = acc.wrapping_add(n);
+    }
+    acc
+  }
+}
+
+#[inline(never)]
+fn run_memspan_dispatch_ascii(tier: Tier, or_non_ascii: bool, input: &InputData) -> usize {
+  let InputData::Header(hb) = input else {
+    unreachable!();
+  };
+  let mut sum = 0usize;
+  for (block, fields) in header_blocks_iter(black_box(hb)) {
+    let block_sum = if or_non_ascii {
+      tier.dispatch(DispatchAsciiBlock::<true> { block, fields })
+    } else {
+      tier.dispatch(DispatchAsciiBlock::<false> { block, fields })
+    };
+    sum = sum.wrapping_add(block_sum);
+  }
+  sum
+}
+
 pub fn make_runner(
   workload: WorkloadId,
   shape: Shape,
@@ -1149,6 +1326,21 @@ pub fn make_runner(
       | WorkloadId::BoundaryUniversal9 => {
         Runner::Available(Box::new(move || run_boundary_class(tier, workload, input)))
       }
+      WorkloadId::DispatchDelim(n) => {
+        Runner::Available(Box::new(move || run_memspan_dispatch_delim(tier, n, input)))
+      }
+      WorkloadId::DispatchTchar => {
+        Runner::Available(Box::new(move || run_memspan_dispatch_tchar(tier, input)))
+      }
+      WorkloadId::DispatchFieldContent => Runner::Available(Box::new(move || {
+        run_memspan_dispatch_field_content(tier, input)
+      })),
+      WorkloadId::DispatchAscii => Runner::Available(Box::new(move || {
+        run_memspan_dispatch_ascii(tier, false, input)
+      })),
+      WorkloadId::DispatchUntilOrNonAscii => Runner::Available(Box::new(move || {
+        run_memspan_dispatch_ascii(tier, true, input)
+      })),
     },
     (WorkloadId::Delim(n), ContenderId::MemchrArch) if n <= 3 => {
       let Some(searcher) = resolve_memchr_arch(actual_kind, n) else {
@@ -1159,39 +1351,51 @@ pub fn make_runner(
     (WorkloadId::Delim(n), ContenderId::MemchrDispatched) if n <= 3 => {
       Runner::Available(Box::new(move || run_memchr_dispatched(n, shape, input)))
     }
-    (WorkloadId::Delim(n), ContenderId::Fulmar) if (4..=8).contains(&n) => {
+    (WorkloadId::Delim(n) | WorkloadId::DispatchDelim(n), ContenderId::Fulmar)
+      if (4..=8).contains(&n) =>
+    {
       Runner::Available(Box::new(move || run_fulmar_delim(n, shape, input)))
     }
-    (WorkloadId::Delim(n), ContenderId::FearlessSimd) if (4..=8).contains(&n) => {
+    (WorkloadId::Delim(n) | WorkloadId::DispatchDelim(n), ContenderId::FearlessSimd)
+      if (4..=8).contains(&n) =>
+    {
       let Some(tok) = resolve_fs_token(actual_kind) else {
         return Runner::Unavailable;
       };
       Runner::Available(Box::new(move || run_fs_delim(tok, n, shape, input)))
     }
-    (WorkloadId::Tchar, ContenderId::Fulmar) => {
+    (WorkloadId::Tchar | WorkloadId::DispatchTchar, ContenderId::Fulmar) => {
       Runner::Available(Box::new(move || run_fulmar_tchar(shape, input)))
     }
-    (WorkloadId::Tchar, ContenderId::FearlessSimd) => {
+    (WorkloadId::Tchar | WorkloadId::DispatchTchar, ContenderId::FearlessSimd) => {
       let Some(tok) = resolve_fs_token(actual_kind) else {
         return Runner::Unavailable;
       };
       Runner::Available(Box::new(move || run_fs_tchar(tok, shape, input)))
     }
-    (WorkloadId::FieldContent, ContenderId::Fulmar) => {
+    (WorkloadId::FieldContent | WorkloadId::DispatchFieldContent, ContenderId::Fulmar) => {
       Runner::Available(Box::new(move || run_fulmar_field_content(shape, input)))
     }
-    (WorkloadId::FieldContent, ContenderId::FearlessSimd) => {
+    (WorkloadId::FieldContent | WorkloadId::DispatchFieldContent, ContenderId::FearlessSimd) => {
       let Some(tok) = resolve_fs_token(actual_kind) else {
         return Runner::Unavailable;
       };
       Runner::Available(Box::new(move || run_fs_field_content(tok, shape, input)))
     }
-    (WorkloadId::Ascii | WorkloadId::UntilOrNonAscii, ContenderId::FromUtf8) => {
-      Runner::Available(Box::new(move || run_from_utf8(input)))
-    }
-    (WorkloadId::Ascii | WorkloadId::UntilOrNonAscii, ContenderId::IsAscii) => {
-      Runner::Available(Box::new(move || run_is_ascii(input)))
-    }
+    (
+      WorkloadId::Ascii
+      | WorkloadId::UntilOrNonAscii
+      | WorkloadId::DispatchAscii
+      | WorkloadId::DispatchUntilOrNonAscii,
+      ContenderId::FromUtf8,
+    ) => Runner::Available(Box::new(move || run_from_utf8(input))),
+    (
+      WorkloadId::Ascii
+      | WorkloadId::UntilOrNonAscii
+      | WorkloadId::DispatchAscii
+      | WorkloadId::DispatchUntilOrNonAscii,
+      ContenderId::IsAscii,
+    ) => Runner::Available(Box::new(move || run_is_ascii(input))),
     _ => unreachable!("invalid workload/contender pair"),
   }
 }
