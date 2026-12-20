@@ -6,7 +6,8 @@
 //! `movemask` conversion. Position extraction is therefore simply
 //! `bits.trailing_zeros()`.
 //!
-//! Chunk size is 64 bytes; the 2× unrolled loop covers 128 bytes per iteration.
+//! Chunk size is 64 bytes; after a first-chunk fast path the 4× unrolled loop
+//! covers 256 bytes per iteration.
 
 #[cfg(target_arch = "x86_64")]
 use core::arch::x86_64::*;
@@ -17,6 +18,15 @@ use crate::needles::NeedleSet;
 use crate::needles::arch::x86::{Avx512, eq_any_mask_avx512};
 
 const CHUNK: usize = 64;
+
+/// Scalar probe width before the needle vector loop (`skip_until`, `skip_while`).
+const NEEDLE_PROBE: usize = super::needle_probe(CHUNK, CHUNK);
+
+const _: () = assert!(NEEDLE_PROBE <= CHUNK);
+const _: () = assert!(
+  super::NEEDLE_PROBE_OVERRIDE.is_some() || NEEDLE_PROBE == CHUNK,
+  "AVX-512 NEEDLE_PROBE starts at CHUNK until Run 2 measures it."
+);
 
 /// Minimum class cost (`bytes + 2 * ranges`) to select the nibble-table path
 /// for [`TableForm::Rectangles`].
@@ -221,33 +231,6 @@ fn load_chunk(bytes: &[u8; CHUNK]) -> __m512i {
   unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) }
 }
 
-/// The `CHUNK` bytes of `input` from `at`, or `None` when fewer remain.
-///
-/// Every vector load in this module goes through this, [`load_chunk`], or
-/// [`load_last`], so each read is bounds-checked by construction. The kernels'
-/// loop conditions already prove the bound: the check folds into them, and each
-/// kernel's `else` arm is unreachable. That arm still returns the scalar answer,
-/// so it would be correct if it were reached.
-#[inline]
-#[target_feature(
-  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
-)]
-fn load_at(input: &[u8], at: usize) -> Option<__m512i> {
-  let bytes: &[u8; CHUNK] = input.get(at..)?.first_chunk()?;
-  Some(load_chunk(bytes))
-}
-
-/// The last `CHUNK` bytes of `input`, or `None` when it is shorter: the load the
-/// overlap tails make, through the same check as [`load_at`].
-#[inline]
-#[target_feature(
-  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
-)]
-fn load_last(input: &[u8]) -> Option<__m512i> {
-  let bytes: &[u8; CHUNK] = input.last_chunk()?;
-  Some(load_chunk(bytes))
-}
-
 macro_rules! skip_ascii_class {
   ($name:ident, $prefix_len:ident, $mask:ident) => {
     #[inline]
@@ -435,44 +418,65 @@ macro_rules! skip_ascii_class {
     if len < CHUNK {
       return $prefix_len(input);
     }
-    let first = $prefix_len(&input[..CLASS_PROBE]);
-    if first != CLASS_PROBE {
-      return first;
+    if CLASS_PROBE > 0 {
+      let Some(head) = input.get(..CLASS_PROBE) else {
+        return super::cold_prefix_len_with(input, $prefix_len);
+      };
+      let first = $prefix_len(head);
+      if first != CLASS_PROBE {
+        return first;
+      }
     }
 
     // A probe narrower than a chunk cannot be credited against the vector
     // loop's grid, so the loop restarts at zero and re-reads the probed
     // bytes. With the shipped chunk-width probe this folds to `CHUNK` and
     // the generated code is unchanged.
-    let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
-
-    while cur + 2 * CHUNK <= len {
-      let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+    let (mut cur, rem) = if CLASS_PROBE == CHUNK {
+      let Some(r) = input.get(CHUNK..) else {
         return super::cold_prefix_len_with(input, $prefix_len);
       };
-      let m0 = $mask(c0);
-      let m1 = $mask(c1);
-      // All-ones means all match; any zero means a non-match in m0|m1 position.
-      // For skip_while: miss iff NOT all-ones. Use AND: zero bit = non-match.
-      let combined = m0 & m1;
-      if combined != !0u64 {
-        if m0 != !0u64 {
-          return cur + (!m0).trailing_zeros() as usize;
-        }
-        return cur + CHUNK + (!m1).trailing_zeros() as usize;
-      }
-      cur += 2 * CHUNK;
-    }
+      (CHUNK, r)
+    } else {
+      (0usize, input)
+    };
 
-    while cur + CHUNK <= len {
-      let Some(chunk) = load_at(input, cur) else {
-        return super::cold_prefix_len_with(input, $prefix_len);
-      };
-      let bits = $mask(chunk);
+    let (chunks, _) = rem.as_chunks::<CHUNK>();
+    if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+      let bits = $mask(load_chunk(first_chunk));
       if bits != !0u64 {
         return cur + (!bits).trailing_zeros() as usize;
       }
       cur += CHUNK;
+
+      let (quads, rest) = tail_chunks.as_chunks::<4>();
+      for [b0, b1, b2, b3] in quads {
+        let m0 = $mask(load_chunk(b0));
+        let m1 = $mask(load_chunk(b1));
+        let m2 = $mask(load_chunk(b2));
+        let m3 = $mask(load_chunk(b3));
+        if (m0 & m1) & (m2 & m3) != !0u64 {
+          if m0 != !0u64 {
+            return cur + (!m0).trailing_zeros() as usize;
+          }
+          if m1 != !0u64 {
+            return cur + CHUNK + (!m1).trailing_zeros() as usize;
+          }
+          if m2 != !0u64 {
+            return cur + 2 * CHUNK + (!m2).trailing_zeros() as usize;
+          }
+          return cur + 3 * CHUNK + (!m3).trailing_zeros() as usize;
+        }
+        cur += 4 * CHUNK;
+      }
+
+      for b in rest {
+        let bits = $mask(load_chunk(b));
+        if bits != !0u64 {
+          return cur + (!bits).trailing_zeros() as usize;
+        }
+        cur += CHUNK;
+      }
     }
 
     if cur == len {
@@ -480,10 +484,10 @@ macro_rules! skip_ascii_class {
     }
 
     let overlap_start = len - CHUNK;
-    let Some(chunk) = load_last(input) else {
+    let Some(last) = input.last_chunk::<CHUNK>() else {
       return super::cold_prefix_len_with(input, $prefix_len);
     };
-    let bits = $mask(chunk);
+    let bits = $mask(load_chunk(last));
     let already = cur - overlap_start;
     let scan_mask = (!0u64) << already;
     let non_match = (!bits) & scan_mask;
@@ -499,36 +503,60 @@ macro_rules! skip_ascii_class {
     if len < CHUNK {
       return $find(input);
     }
-    if let Some(hit) = $find(&input[..CLASS_PROBE]) {
-      return Some(hit);
-    }
-
-    let mut cur = if CLASS_PROBE == CHUNK { CHUNK } else { 0 };
-
-    while cur + 2 * CHUNK <= len {
-      let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
+    if CLASS_PROBE > 0 {
+      let Some(head) = input.get(..CLASS_PROBE) else {
         return super::cold_find_with(input, $find);
       };
-      let m0 = $mask(c0);
-      let m1 = $mask(c1);
-      if (m0 | m1) != 0 {
-        if m0 != 0 {
-          return Some(cur + m0.trailing_zeros() as usize);
-        }
-        return Some(cur + CHUNK + m1.trailing_zeros() as usize);
+      if let Some(hit) = $find(head) {
+        return Some(hit);
       }
-      cur += 2 * CHUNK;
     }
 
-    while cur + CHUNK <= len {
-      let Some(chunk) = load_at(input, cur) else {
+    let (mut cur, rem) = if CLASS_PROBE == CHUNK {
+      let Some(r) = input.get(CHUNK..) else {
         return super::cold_find_with(input, $find);
       };
-      let bits = $mask(chunk);
+      (CHUNK, r)
+    } else {
+      (0usize, input)
+    };
+
+    let (chunks, _) = rem.as_chunks::<CHUNK>();
+    if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+      let bits = $mask(load_chunk(first_chunk));
       if bits != 0 {
         return Some(cur + bits.trailing_zeros() as usize);
       }
       cur += CHUNK;
+
+      let (quads, rest) = tail_chunks.as_chunks::<4>();
+      for [b0, b1, b2, b3] in quads {
+        let m0 = $mask(load_chunk(b0));
+        let m1 = $mask(load_chunk(b1));
+        let m2 = $mask(load_chunk(b2));
+        let m3 = $mask(load_chunk(b3));
+        if (m0 | m1) | (m2 | m3) != 0 {
+          if m0 != 0 {
+            return Some(cur + m0.trailing_zeros() as usize);
+          }
+          if m1 != 0 {
+            return Some(cur + CHUNK + m1.trailing_zeros() as usize);
+          }
+          if m2 != 0 {
+            return Some(cur + 2 * CHUNK + m2.trailing_zeros() as usize);
+          }
+          return Some(cur + 3 * CHUNK + m3.trailing_zeros() as usize);
+        }
+        cur += 4 * CHUNK;
+      }
+
+      for b in rest {
+        let bits = $mask(load_chunk(b));
+        if bits != 0 {
+          return Some(cur + bits.trailing_zeros() as usize);
+        }
+        cur += CHUNK;
+      }
     }
 
     if cur == len {
@@ -536,10 +564,10 @@ macro_rules! skip_ascii_class {
     }
 
     let overlap_start = len - CHUNK;
-    let Some(chunk) = load_last(input) else {
+    let Some(last) = input.last_chunk::<CHUNK>() else {
       return super::cold_find_with(input, $find);
     };
-    let bits = $mask(chunk);
+    let bits = $mask(load_chunk(last));
     let already = cur - overlap_start;
     let hit = bits & ((!0u64) << already);
     if hit != 0 {
@@ -661,36 +689,33 @@ where
       .count();
   }
   let mut count = 0usize;
-  let mut cur = 0;
+  let mut cur = 0usize;
 
   // The needle set, read once for every chunk this call scans.
   let set = NeedleSet::of(&needles);
-  while cur + 2 * CHUNK <= len {
-    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
-      return super::cold_count_matches(input, &needles);
-    };
-    let m0 = eq_any_mask_avx512(avx512, set, c0);
-    let m1 = eq_any_mask_avx512(avx512, set, c1);
-    count += m0.count_ones() as usize;
-    count += m1.count_ones() as usize;
-    cur += 2 * CHUNK;
+  let (chunks, _) = input.as_chunks::<CHUNK>();
+  let (quads, rest) = chunks.as_chunks::<4>();
+  for [b0, b1, b2, b3] in quads {
+    let m0 = eq_any_mask_avx512(avx512, set, load_chunk(b0));
+    let m1 = eq_any_mask_avx512(avx512, set, load_chunk(b1));
+    let m2 = eq_any_mask_avx512(avx512, set, load_chunk(b2));
+    let m3 = eq_any_mask_avx512(avx512, set, load_chunk(b3));
+    count += (m0.count_ones() + m1.count_ones() + m2.count_ones() + m3.count_ones()) as usize;
+    cur += 4 * CHUNK;
   }
 
-  while cur + CHUNK <= len {
-    let Some(chunk) = load_at(input, cur) else {
-      return super::cold_count_matches(input, &needles);
-    };
-    let bits = eq_any_mask_avx512(avx512, set, chunk);
+  for b in rest {
+    let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
     count += bits.count_ones() as usize;
     cur += CHUNK;
   }
 
   if cur < len {
     let overlap_start = len - CHUNK;
-    let Some(chunk) = load_last(input) else {
+    let Some(last) = input.last_chunk::<CHUNK>() else {
       return super::cold_count_matches(input, &needles);
     };
-    let bits = eq_any_mask_avx512(avx512, set, chunk);
+    let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
     let already = cur - overlap_start;
     let scan_mask = (!0u64) << already;
     count += (bits & scan_mask).count_ones() as usize;
@@ -720,30 +745,33 @@ where
     return last;
   }
   let mut last: Option<usize> = None;
-  let mut cur = 0;
+  let mut cur = 0usize;
 
   // The needle set, read once for every chunk this call scans.
   let set = NeedleSet::of(&needles);
-  while cur + 2 * CHUNK <= len {
-    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
-      return super::cold_find_last(input, &needles);
-    };
-    let b0 = eq_any_mask_avx512(avx512, set, c0);
-    let b1 = eq_any_mask_avx512(avx512, set, c1);
-    if b0 != 0 {
-      last = Some(cur + (63 - b0.leading_zeros()) as usize);
+  let (chunks, _) = input.as_chunks::<CHUNK>();
+  let (quads, rest) = chunks.as_chunks::<4>();
+  for [b0, b1, b2, b3] in quads {
+    let m0 = eq_any_mask_avx512(avx512, set, load_chunk(b0));
+    let m1 = eq_any_mask_avx512(avx512, set, load_chunk(b1));
+    let m2 = eq_any_mask_avx512(avx512, set, load_chunk(b2));
+    let m3 = eq_any_mask_avx512(avx512, set, load_chunk(b3));
+    if (m0 | m1) | (m2 | m3) != 0 {
+      if m3 != 0 {
+        last = Some(cur + 3 * CHUNK + (63 - m3.leading_zeros()) as usize);
+      } else if m2 != 0 {
+        last = Some(cur + 2 * CHUNK + (63 - m2.leading_zeros()) as usize);
+      } else if m1 != 0 {
+        last = Some(cur + CHUNK + (63 - m1.leading_zeros()) as usize);
+      } else if m0 != 0 {
+        last = Some(cur + (63 - m0.leading_zeros()) as usize);
+      }
     }
-    if b1 != 0 {
-      last = Some(cur + CHUNK + (63 - b1.leading_zeros()) as usize);
-    }
-    cur += 2 * CHUNK;
+    cur += 4 * CHUNK;
   }
 
-  while cur + CHUNK <= len {
-    let Some(chunk) = load_at(input, cur) else {
-      return super::cold_find_last(input, &needles);
-    };
-    let bits = eq_any_mask_avx512(avx512, set, chunk);
+  for b in rest {
+    let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
     if bits != 0 {
       last = Some(cur + (63 - bits.leading_zeros()) as usize);
     }
@@ -752,10 +780,10 @@ where
 
   if cur < len {
     let overlap_start = len - CHUNK;
-    let Some(chunk) = load_last(input) else {
+    let Some(last_chunk) = input.last_chunk::<CHUNK>() else {
       return super::cold_find_last(input, &needles);
     };
-    let bits = eq_any_mask_avx512(avx512, set, chunk);
+    let bits = eq_any_mask_avx512(avx512, set, load_chunk(last_chunk));
     let already = cur - overlap_start;
     let scan_mask = (!0u64) << already;
     let hit_bits = bits & scan_mask;
@@ -783,39 +811,62 @@ where
   if len < CHUNK {
     return needles.tail_find(input);
   }
-  if let Some(hit) = crate::needles::probe_find(&needles, &input[..CHUNK]) {
-    return Some(hit);
+  if NEEDLE_PROBE > 0 {
+    let Some(head) = input.get(..NEEDLE_PROBE) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    if let Some(hit) = crate::needles::probe_find(&needles, head) {
+      return Some(hit);
+    }
   }
 
-  let mut cur = CHUNK;
+  let (mut cur, rem) = if NEEDLE_PROBE == CHUNK {
+    let Some(r) = input.get(CHUNK..) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    (CHUNK, r)
+  } else {
+    (0usize, input)
+  };
 
   // The needle set, read once for every chunk this call scans.
   let set = NeedleSet::of(&needles);
-  while cur + 2 * CHUNK <= len {
-    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
-      return super::cold_tail_find(input, &needles);
-    };
-    let m0 = eq_any_mask_avx512(avx512, set, c0);
-    let m1 = eq_any_mask_avx512(avx512, set, c1);
-    let combined = m0 | m1;
-    if combined != 0 {
-      if m0 != 0 {
-        return Some(cur + m0.trailing_zeros() as usize);
-      }
-      return Some(cur + CHUNK + m1.trailing_zeros() as usize);
-    }
-    cur += 2 * CHUNK;
-  }
-
-  while cur + CHUNK <= len {
-    let Some(chunk) = load_at(input, cur) else {
-      return super::cold_tail_find(input, &needles);
-    };
-    let bits = eq_any_mask_avx512(avx512, set, chunk);
+  let (chunks, _) = rem.as_chunks::<CHUNK>();
+  if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+    let bits = eq_any_mask_avx512(avx512, set, load_chunk(first_chunk));
     if bits != 0 {
       return Some(cur + bits.trailing_zeros() as usize);
     }
     cur += CHUNK;
+
+    let (quads, rest) = tail_chunks.as_chunks::<4>();
+    for [b0, b1, b2, b3] in quads {
+      let m0 = eq_any_mask_avx512(avx512, set, load_chunk(b0));
+      let m1 = eq_any_mask_avx512(avx512, set, load_chunk(b1));
+      let m2 = eq_any_mask_avx512(avx512, set, load_chunk(b2));
+      let m3 = eq_any_mask_avx512(avx512, set, load_chunk(b3));
+      if (m0 | m1) | (m2 | m3) != 0 {
+        if m0 != 0 {
+          return Some(cur + m0.trailing_zeros() as usize);
+        }
+        if m1 != 0 {
+          return Some(cur + CHUNK + m1.trailing_zeros() as usize);
+        }
+        if m2 != 0 {
+          return Some(cur + 2 * CHUNK + m2.trailing_zeros() as usize);
+        }
+        return Some(cur + 3 * CHUNK + m3.trailing_zeros() as usize);
+      }
+      cur += 4 * CHUNK;
+    }
+
+    for b in rest {
+      let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
+      if bits != 0 {
+        return Some(cur + bits.trailing_zeros() as usize);
+      }
+      cur += CHUNK;
+    }
   }
 
   if cur == len {
@@ -823,10 +874,10 @@ where
   }
 
   let overlap_start = len - CHUNK;
-  let Some(chunk) = load_last(input) else {
+  let Some(last) = input.last_chunk::<CHUNK>() else {
     return super::cold_tail_find(input, &needles);
   };
-  let bits = eq_any_mask_avx512(avx512, set, chunk);
+  let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
   let already = cur - overlap_start;
   let scan_mask = (!0u64) << already;
   let hit_bits = bits & scan_mask;
@@ -851,40 +902,63 @@ where
   if len < CHUNK {
     return needles.prefix_len(input);
   }
-  let first = needles.prefix_len(&input[..CHUNK]);
-  if first != CHUNK {
-    return first;
+  if NEEDLE_PROBE > 0 {
+    let Some(head) = input.get(..NEEDLE_PROBE) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let first = needles.prefix_len(head);
+    if first != NEEDLE_PROBE {
+      return first;
+    }
   }
 
-  let mut cur = CHUNK;
+  let (mut cur, rem) = if NEEDLE_PROBE == CHUNK {
+    let Some(r) = input.get(CHUNK..) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    (CHUNK, r)
+  } else {
+    (0usize, input)
+  };
 
   // The needle set, read once for every chunk this call scans.
   let set = NeedleSet::of(&needles);
-  while cur + 2 * CHUNK <= len {
-    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + CHUNK)) else {
-      return super::cold_prefix_len(input, &needles);
-    };
-    let m0 = eq_any_mask_avx512(avx512, set, c0);
-    let m1 = eq_any_mask_avx512(avx512, set, c1);
-    let combined = m0 & m1;
-    if combined != !0u64 {
-      if m0 != !0u64 {
-        return cur + (!m0).trailing_zeros() as usize;
-      }
-      return cur + CHUNK + (!m1).trailing_zeros() as usize;
-    }
-    cur += 2 * CHUNK;
-  }
-
-  while cur + CHUNK <= len {
-    let Some(chunk) = load_at(input, cur) else {
-      return super::cold_prefix_len(input, &needles);
-    };
-    let bits = eq_any_mask_avx512(avx512, set, chunk);
+  let (chunks, _) = rem.as_chunks::<CHUNK>();
+  if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+    let bits = eq_any_mask_avx512(avx512, set, load_chunk(first_chunk));
     if bits != !0u64 {
       return cur + (!bits).trailing_zeros() as usize;
     }
     cur += CHUNK;
+
+    let (quads, rest) = tail_chunks.as_chunks::<4>();
+    for [b0, b1, b2, b3] in quads {
+      let m0 = eq_any_mask_avx512(avx512, set, load_chunk(b0));
+      let m1 = eq_any_mask_avx512(avx512, set, load_chunk(b1));
+      let m2 = eq_any_mask_avx512(avx512, set, load_chunk(b2));
+      let m3 = eq_any_mask_avx512(avx512, set, load_chunk(b3));
+      if (m0 & m1) & (m2 & m3) != !0u64 {
+        if m0 != !0u64 {
+          return cur + (!m0).trailing_zeros() as usize;
+        }
+        if m1 != !0u64 {
+          return cur + CHUNK + (!m1).trailing_zeros() as usize;
+        }
+        if m2 != !0u64 {
+          return cur + 2 * CHUNK + (!m2).trailing_zeros() as usize;
+        }
+        return cur + 3 * CHUNK + (!m3).trailing_zeros() as usize;
+      }
+      cur += 4 * CHUNK;
+    }
+
+    for b in rest {
+      let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
+      if bits != !0u64 {
+        return cur + (!bits).trailing_zeros() as usize;
+      }
+      cur += CHUNK;
+    }
   }
 
   if cur == len {
@@ -892,10 +966,10 @@ where
   }
 
   let overlap_start = len - CHUNK;
-  let Some(chunk) = load_last(input) else {
+  let Some(last) = input.last_chunk::<CHUNK>() else {
     return super::cold_prefix_len(input, &needles);
   };
-  let bits = eq_any_mask_avx512(avx512, set, chunk);
+  let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
   let already = cur - overlap_start;
   let scan_mask = (!0u64) << already;
   let non_match = (!bits) & scan_mask;

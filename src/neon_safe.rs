@@ -1,5 +1,5 @@
-//! The NEON intrinsics the NEON kernels use, as safe functions, and the two
-//! bounds-checked loads.
+//! The NEON intrinsics the NEON kernels use, as safe functions, and the
+//! bounds-proved chunk load.
 //!
 //! This module compiles only under `target_feature = "neon"`, so the whole
 //! build assumes a NEON CPU and every call here is sound. Each wrapper holds the
@@ -24,27 +24,6 @@ pub(crate) fn load_chunk(bytes: &[u8; 16]) -> uint8x16_t {
 #[inline(always)]
 pub(crate) fn load_table(table: &[u8; 16]) -> uint8x16_t {
   load_chunk(table)
-}
-
-/// The 16 bytes of `input` from `at`, or `None` when fewer remain.
-///
-/// Every vector load in the NEON kernels goes through this, [`load_chunk`], or
-/// [`load_last`], so each read is bounds-checked by construction. The kernels'
-/// loop conditions already prove the bound: the check folds into them, and each
-/// kernel's `else` arm is unreachable. That arm still returns the scalar answer,
-/// so it would be correct if it were reached.
-#[inline(always)]
-pub(crate) fn load_at(input: &[u8], at: usize) -> Option<uint8x16_t> {
-  let bytes: &[u8; 16] = input.get(at..)?.first_chunk()?;
-  Some(load_chunk(bytes))
-}
-
-/// The last 16 bytes of `input`, or `None` when it is shorter: the load the
-/// overlap tails make, through the same check as [`load_at`].
-#[inline(always)]
-pub(crate) fn load_last(input: &[u8]) -> Option<uint8x16_t> {
-  let bytes: &[u8; 16] = input.last_chunk()?;
-  Some(load_chunk(bytes))
 }
 
 /// `vandq_u8`: lane-wise AND.

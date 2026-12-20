@@ -829,11 +829,20 @@ fn dispatch_find_last_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd) -> 
   target_feature = "sse2"
 ))]
 macro_rules! x86_class_dispatch {
-  ($tier:expr, $input:expr, $scalar:expr, $sse2_fn:expr, $avx2_fn:expr, $avx512_fn:expr) => {{
+  ($plain:expr, $tier:expr, $input:expr, $scalar:expr, $sse2_fn:expr, $avx2_fn:expr, $avx512_fn:expr) => {{
     if $input.len() < 16 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       return $scalar($input);
+    }
+    #[cfg(target_arch = "x86_64")]
+    if $plain && $input.len() < 32 && !cfg!(memspan_force_scalar) && !cfg!(memspan_disable_sse2) {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+      // SAFETY: `target_feature = "sse2"` is compile-time enabled on this
+      // target (`x86_64` baseline), and `Tier::current()` is always at least
+      // SSE2 when neither `memspan_force_scalar` nor `memspan_disable_sse2` is set.
+      return unsafe { $sse2_fn($input) };
     }
     let p = $tier();
     #[cfg(target_arch = "x86_64")]
@@ -885,7 +894,7 @@ pub fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  skip_until_from(Proven::current, input, needles)
+  skip_until_from::<true, _, _>(Proven::current, input, needles)
 }
 
 /// [`skip_until`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -896,14 +905,14 @@ pub fn skip_until_with<Nd>(tier: Tier, input: &[u8], needles: Nd) -> Option<usiz
 where
   Nd: Needles,
 {
-  skip_until_from(move || tier.proven(), input, needles)
+  skip_until_from::<false, _, _>(move || tier.proven(), input, needles)
 }
 
 /// [`skip_until_with`]'s body. It asks for the tier only where a kernel needs it,
 /// after the early exits, so the original `skip_until` never consults
 /// [`Tier::current`] for an input those exits answer.
 #[inline(always)]
-fn skip_until_from<Nd, T>(tier: T, input: &[u8], needles: Nd) -> Option<usize>
+fn skip_until_from<const PLAIN: bool, Nd, T>(tier: T, input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
   T: FnOnce() -> Proven,
@@ -942,6 +951,26 @@ where
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.tail_find(input);
+      }
+      #[cfg(target_arch = "x86_64")]
+      if PLAIN
+        && input.len() < 32
+        && !cfg!(memspan_force_scalar)
+        && !cfg!(memspan_disable_sse2)
+      {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+        if !crate::needles::fixed_count(&needles) {
+          return cold_run(|| {
+            // SAFETY: `target_feature = "sse2"` is compile-time enabled on this
+            // target (`x86_64` baseline), and `cold_run` runs this closure once
+            // on this thread.
+            unsafe { sse2::skip_until(input, crate::needles::ColdNeedles(needles)) }
+          });
+        }
+        // SAFETY: `target_feature = "sse2"` is compile-time enabled on this
+        // target (`x86_64` baseline).
+        return unsafe { sse2::skip_until(input, needles) };
       }
       dispatch_skip_until_x86(tier(), input, needles)
     }
@@ -1034,7 +1063,7 @@ pub fn skip_until_or_non_ascii<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
-  skip_until_from(Proven::current, input, OrNonAscii(needles))
+  skip_until_from::<true, _, _>(Proven::current, input, OrNonAscii(needles))
 }
 
 /// [`skip_until_or_non_ascii`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1056,7 +1085,7 @@ pub fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  skip_while_from(Proven::current, input, needles)
+  skip_while_from::<true, _, _>(Proven::current, input, needles)
 }
 
 /// [`skip_while`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1067,14 +1096,14 @@ pub fn skip_while_with<Nd>(tier: Tier, input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
-  skip_while_from(move || tier.proven(), input, needles)
+  skip_while_from::<false, _, _>(move || tier.proven(), input, needles)
 }
 
 /// [`skip_while_with`]'s body. It asks for the tier only where a kernel needs it,
 /// after the early exits, so the original `skip_while` never consults
 /// [`Tier::current`] for an input those exits answer.
 #[inline(always)]
-fn skip_while_from<Nd, T>(tier: T, input: &[u8], needles: Nd) -> usize
+fn skip_while_from<const PLAIN: bool, Nd, T>(tier: T, input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
   T: FnOnce() -> Proven,
@@ -1102,6 +1131,26 @@ where
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.prefix_len(input);
+      }
+      #[cfg(target_arch = "x86_64")]
+      if PLAIN
+        && input.len() < 32
+        && !cfg!(memspan_force_scalar)
+        && !cfg!(memspan_disable_sse2)
+      {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+        if !crate::needles::fixed_count(&needles) {
+          return cold_run(|| {
+            // SAFETY: `target_feature = "sse2"` is compile-time enabled on this
+            // target (`x86_64` baseline), and `cold_run` runs this closure once
+            // on this thread.
+            unsafe { sse2::skip_while(input, crate::needles::ColdNeedles(needles)) }
+          });
+        }
+        // SAFETY: `target_feature = "sse2"` is compile-time enabled on this
+        // target (`x86_64` baseline).
+        return unsafe { sse2::skip_while(input, needles) };
       }
       dispatch_skip_while_x86(tier(), input, needles)
     }
@@ -1138,7 +1187,7 @@ where
 /// Runs at [`Tier::current`]; [`skip_binary_with`] takes the tier.
 #[inline(always)]
 pub fn skip_binary(input: &[u8]) -> usize {
-  skip_binary_from(Proven::current, input)
+  skip_binary_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_binary`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1146,14 +1195,14 @@ pub fn skip_binary(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_binary_with(tier: Tier, input: &[u8]) -> usize {
-  skip_binary_from(move || tier.proven(), input)
+  skip_binary_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_binary_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_binary`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_binary_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_binary_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1171,7 +1220,7 @@ fn skip_binary_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
       prefix_len_binary(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_binary, sse2::skip_binary, avx2::skip_binary, avx512::skip_binary)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_binary, sse2::skip_binary, avx2::skip_binary, avx512::skip_binary)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -1205,7 +1254,7 @@ fn skip_binary_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`skip_digits_with`] takes the tier.
 #[inline(always)]
 pub fn skip_digits(input: &[u8]) -> usize {
-  skip_digits_from(Proven::current, input)
+  skip_digits_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_digits`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1213,14 +1262,14 @@ pub fn skip_digits(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_digits_with(tier: Tier, input: &[u8]) -> usize {
-  skip_digits_from(move || tier.proven(), input)
+  skip_digits_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_digits_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_digits`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_digits_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_digits_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1238,7 +1287,7 @@ fn skip_digits_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
       prefix_len_digits(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_digits, sse2::skip_digits, avx2::skip_digits, avx512::skip_digits)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_digits, sse2::skip_digits, avx2::skip_digits, avx512::skip_digits)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -1272,7 +1321,7 @@ fn skip_digits_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`skip_hex_digits_with`] takes the tier.
 #[inline(always)]
 pub fn skip_hex_digits(input: &[u8]) -> usize {
-  skip_hex_digits_from(Proven::current, input)
+  skip_hex_digits_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_hex_digits`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1280,14 +1329,14 @@ pub fn skip_hex_digits(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_hex_digits_with(tier: Tier, input: &[u8]) -> usize {
-  skip_hex_digits_from(move || tier.proven(), input)
+  skip_hex_digits_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_hex_digits_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_hex_digits`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_hex_digits_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_hex_digits_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1305,7 +1354,7 @@ fn skip_hex_digits_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
       prefix_len_hex_digits(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_hex_digits, sse2::skip_hex_digits, avx2::skip_hex_digits, avx512::skip_hex_digits)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_hex_digits, sse2::skip_hex_digits, avx2::skip_hex_digits, avx512::skip_hex_digits)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -1339,7 +1388,7 @@ fn skip_hex_digits_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`skip_octal_digits_with`] takes the tier.
 #[inline(always)]
 pub fn skip_octal_digits(input: &[u8]) -> usize {
-  skip_octal_digits_from(Proven::current, input)
+  skip_octal_digits_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_octal_digits`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1347,14 +1396,17 @@ pub fn skip_octal_digits(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_octal_digits_with(tier: Tier, input: &[u8]) -> usize {
-  skip_octal_digits_from(move || tier.proven(), input)
+  skip_octal_digits_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_octal_digits_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_octal_digits`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_octal_digits_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_octal_digits_from<const PLAIN: bool, T: FnOnce() -> Proven>(
+  tier: T,
+  input: &[u8],
+) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1372,7 +1424,7 @@ fn skip_octal_digits_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize 
       prefix_len_octal_digits(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_octal_digits, sse2::skip_octal_digits, avx2::skip_octal_digits, avx512::skip_octal_digits)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_octal_digits, sse2::skip_octal_digits, avx2::skip_octal_digits, avx512::skip_octal_digits)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -1406,7 +1458,7 @@ fn skip_octal_digits_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize 
 /// Runs at [`Tier::current`]; [`skip_whitespace_with`] takes the tier.
 #[inline(always)]
 pub fn skip_whitespace(input: &[u8]) -> usize {
-  skip_whitespace_from(Proven::current, input)
+  skip_whitespace_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_whitespace`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1414,14 +1466,14 @@ pub fn skip_whitespace(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_whitespace_with(tier: Tier, input: &[u8]) -> usize {
-  skip_whitespace_from(move || tier.proven(), input)
+  skip_whitespace_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_whitespace_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_whitespace`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_whitespace_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_whitespace_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1439,7 +1491,7 @@ fn skip_whitespace_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
       prefix_len_whitespace(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_whitespace, sse2::skip_whitespace, avx2::skip_whitespace, avx512::skip_whitespace)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_whitespace, sse2::skip_whitespace, avx2::skip_whitespace, avx512::skip_whitespace)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -1473,7 +1525,7 @@ fn skip_whitespace_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`skip_alpha_with`] takes the tier.
 #[inline(always)]
 pub fn skip_alpha(input: &[u8]) -> usize {
-  skip_alpha_from(Proven::current, input)
+  skip_alpha_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_alpha`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1481,14 +1533,14 @@ pub fn skip_alpha(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_alpha_with(tier: Tier, input: &[u8]) -> usize {
-  skip_alpha_from(move || tier.proven(), input)
+  skip_alpha_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_alpha_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_alpha`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_alpha_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_alpha_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1506,7 +1558,7 @@ fn skip_alpha_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
       prefix_len_alpha(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_alpha, sse2::skip_alpha, avx2::skip_alpha, avx512::skip_alpha)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_alpha, sse2::skip_alpha, avx2::skip_alpha, avx512::skip_alpha)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -1540,7 +1592,7 @@ fn skip_alpha_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`skip_alphanumeric_with`] takes the tier.
 #[inline(always)]
 pub fn skip_alphanumeric(input: &[u8]) -> usize {
-  skip_alphanumeric_from(Proven::current, input)
+  skip_alphanumeric_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_alphanumeric`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1548,14 +1600,17 @@ pub fn skip_alphanumeric(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_alphanumeric_with(tier: Tier, input: &[u8]) -> usize {
-  skip_alphanumeric_from(move || tier.proven(), input)
+  skip_alphanumeric_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_alphanumeric_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_alphanumeric`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_alphanumeric_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_alphanumeric_from<const PLAIN: bool, T: FnOnce() -> Proven>(
+  tier: T,
+  input: &[u8],
+) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1573,7 +1628,7 @@ fn skip_alphanumeric_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize 
       prefix_len_alphanumeric(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_alphanumeric, sse2::skip_alphanumeric, avx2::skip_alphanumeric, avx512::skip_alphanumeric)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_alphanumeric, sse2::skip_alphanumeric, avx2::skip_alphanumeric, avx512::skip_alphanumeric)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -1607,7 +1662,7 @@ fn skip_alphanumeric_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize 
 /// Runs at [`Tier::current`]; [`skip_ident_start_with`] takes the tier.
 #[inline(always)]
 pub fn skip_ident_start(input: &[u8]) -> usize {
-  skip_ident_start_from(Proven::current, input)
+  skip_ident_start_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_ident_start`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1615,14 +1670,14 @@ pub fn skip_ident_start(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_ident_start_with(tier: Tier, input: &[u8]) -> usize {
-  skip_ident_start_from(move || tier.proven(), input)
+  skip_ident_start_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_ident_start_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_ident_start`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_ident_start_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_ident_start_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1640,7 +1695,7 @@ fn skip_ident_start_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
       prefix_len_ident_start(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_ident_start, sse2::skip_ident_start, avx2::skip_ident_start, avx512::skip_ident_start)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_ident_start, sse2::skip_ident_start, avx2::skip_ident_start, avx512::skip_ident_start)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -1674,7 +1729,7 @@ fn skip_ident_start_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`skip_ident_with`] takes the tier.
 #[inline(always)]
 pub fn skip_ident(input: &[u8]) -> usize {
-  skip_ident_from(Proven::current, input)
+  skip_ident_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_ident`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1682,14 +1737,14 @@ pub fn skip_ident(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_ident_with(tier: Tier, input: &[u8]) -> usize {
-  skip_ident_from(move || tier.proven(), input)
+  skip_ident_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_ident_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_ident`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_ident_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_ident_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1707,7 +1762,7 @@ fn skip_ident_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
       prefix_len_ident(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_ident, sse2::skip_ident, avx2::skip_ident, avx512::skip_ident)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_ident, sse2::skip_ident, avx2::skip_ident, avx512::skip_ident)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -1741,7 +1796,7 @@ fn skip_ident_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`skip_lower_with`] takes the tier.
 #[inline(always)]
 pub fn skip_lower(input: &[u8]) -> usize {
-  skip_lower_from(Proven::current, input)
+  skip_lower_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_lower`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1749,14 +1804,14 @@ pub fn skip_lower(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_lower_with(tier: Tier, input: &[u8]) -> usize {
-  skip_lower_from(move || tier.proven(), input)
+  skip_lower_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_lower_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_lower`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_lower_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_lower_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1774,7 +1829,7 @@ fn skip_lower_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
       prefix_len_lower(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_lower, sse2::skip_lower, avx2::skip_lower, avx512::skip_lower)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_lower, sse2::skip_lower, avx2::skip_lower, avx512::skip_lower)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -1808,7 +1863,7 @@ fn skip_lower_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`skip_upper_with`] takes the tier.
 #[inline(always)]
 pub fn skip_upper(input: &[u8]) -> usize {
-  skip_upper_from(Proven::current, input)
+  skip_upper_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_upper`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1816,14 +1871,14 @@ pub fn skip_upper(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_upper_with(tier: Tier, input: &[u8]) -> usize {
-  skip_upper_from(move || tier.proven(), input)
+  skip_upper_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_upper_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_upper`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_upper_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_upper_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1841,7 +1896,7 @@ fn skip_upper_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
       prefix_len_upper(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_upper, sse2::skip_upper, avx2::skip_upper, avx512::skip_upper)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_upper, sse2::skip_upper, avx2::skip_upper, avx512::skip_upper)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -1875,7 +1930,7 @@ fn skip_upper_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`skip_ascii_with`] takes the tier.
 #[inline(always)]
 pub fn skip_ascii(input: &[u8]) -> usize {
-  skip_ascii_from(Proven::current, input)
+  skip_ascii_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_ascii`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1883,14 +1938,14 @@ pub fn skip_ascii(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_ascii_with(tier: Tier, input: &[u8]) -> usize {
-  skip_ascii_from(move || tier.proven(), input)
+  skip_ascii_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_ascii_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_ascii`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_ascii_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_ascii_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1908,7 +1963,7 @@ fn skip_ascii_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
       prefix_len_ascii(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_ascii, sse2::skip_ascii, avx2::skip_ascii, avx512::skip_ascii)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_ascii, sse2::skip_ascii, avx2::skip_ascii, avx512::skip_ascii)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -1942,7 +1997,7 @@ fn skip_ascii_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`skip_non_ascii_with`] takes the tier.
 #[inline(always)]
 pub fn skip_non_ascii(input: &[u8]) -> usize {
-  skip_non_ascii_from(Proven::current, input)
+  skip_non_ascii_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_non_ascii`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -1950,14 +2005,14 @@ pub fn skip_non_ascii(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_non_ascii_with(tier: Tier, input: &[u8]) -> usize {
-  skip_non_ascii_from(move || tier.proven(), input)
+  skip_non_ascii_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_non_ascii_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_non_ascii`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_non_ascii_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_non_ascii_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -1975,7 +2030,7 @@ fn skip_non_ascii_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
       prefix_len_non_ascii(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_non_ascii, sse2::skip_non_ascii, avx2::skip_non_ascii, avx512::skip_non_ascii)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_non_ascii, sse2::skip_non_ascii, avx2::skip_non_ascii, avx512::skip_non_ascii)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -2010,7 +2065,7 @@ fn skip_non_ascii_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`skip_ascii_graphic_with`] takes the tier.
 #[inline(always)]
 pub fn skip_ascii_graphic(input: &[u8]) -> usize {
-  skip_ascii_graphic_from(Proven::current, input)
+  skip_ascii_graphic_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_ascii_graphic`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -2018,14 +2073,17 @@ pub fn skip_ascii_graphic(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_ascii_graphic_with(tier: Tier, input: &[u8]) -> usize {
-  skip_ascii_graphic_from(move || tier.proven(), input)
+  skip_ascii_graphic_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_ascii_graphic_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_ascii_graphic`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_ascii_graphic_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_ascii_graphic_from<const PLAIN: bool, T: FnOnce() -> Proven>(
+  tier: T,
+  input: &[u8],
+) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -2043,7 +2101,7 @@ fn skip_ascii_graphic_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize
       prefix_len_ascii_graphic(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_ascii_graphic, sse2::skip_ascii_graphic, avx2::skip_ascii_graphic, avx512::skip_ascii_graphic)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_ascii_graphic, sse2::skip_ascii_graphic, avx2::skip_ascii_graphic, avx512::skip_ascii_graphic)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -2078,7 +2136,7 @@ fn skip_ascii_graphic_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize
 /// Runs at [`Tier::current`]; [`skip_ascii_control_with`] takes the tier.
 #[inline(always)]
 pub fn skip_ascii_control(input: &[u8]) -> usize {
-  skip_ascii_control_from(Proven::current, input)
+  skip_ascii_control_from::<true, _>(Proven::current, input)
 }
 
 /// [`skip_ascii_control`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -2086,14 +2144,17 @@ pub fn skip_ascii_control(input: &[u8]) -> usize {
 /// detection out of a hot loop.
 #[inline(always)]
 pub fn skip_ascii_control_with(tier: Tier, input: &[u8]) -> usize {
-  skip_ascii_control_from(move || tier.proven(), input)
+  skip_ascii_control_from::<false, _>(move || tier.proven(), input)
 }
 
 /// [`skip_ascii_control_with`]'s body. It asks for the tier only where a kernel needs
 /// it, past the short-input exit, so [`skip_ascii_control`] never consults
 /// [`Tier::current`] for an input that exit answers.
 #[inline(always)]
-fn skip_ascii_control_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+fn skip_ascii_control_from<const PLAIN: bool, T: FnOnce() -> Proven>(
+  tier: T,
+  input: &[u8],
+) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
       if input.len() < 32 {
@@ -2111,7 +2172,7 @@ fn skip_ascii_control_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize
       prefix_len_ascii_control(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_ascii_control, sse2::skip_ascii_control, avx2::skip_ascii_control, avx512::skip_ascii_control)
+      x86_class_dispatch!(PLAIN, tier, input, prefix_len_ascii_control, sse2::skip_ascii_control, avx2::skip_ascii_control, avx512::skip_ascii_control)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -2565,7 +2626,7 @@ where
 /// Runs at [`Tier::current`]; [`skip_until_newline_with`] takes the tier.
 #[inline(always)]
 pub fn skip_until_newline(input: &[u8]) -> usize {
-  skip_until_from(Proven::current, input, b'\n').unwrap_or(input.len())
+  skip_until_from::<true, _, _>(Proven::current, input, b'\n').unwrap_or(input.len())
 }
 
 /// [`skip_until_newline`] at an explicit [`Tier`]: the same answer, from only the kernels
@@ -2583,7 +2644,7 @@ pub fn skip_until_newline_with(tier: Tier, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`contains_any_with`] takes the tier.
 #[inline(always)]
 pub fn contains_any<Nd: Needles>(input: &[u8], needles: Nd) -> bool {
-  skip_until_from(Proven::current, input, needles).is_some()
+  skip_until_from::<true, _, _>(Proven::current, input, needles).is_some()
 }
 
 /// [`contains_any`] at an explicit [`Tier`]: the same answer, from only the kernels
