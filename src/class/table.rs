@@ -244,7 +244,8 @@ impl ByteTable {
   }
 
   /// Whether a backend with bars `(min_rect, min_univ)` selects the nibble-table
-  /// path over direct compares for a class of cost `cost`.
+  /// path over direct compares for a class of cost `cost`. A bar of
+  /// `usize::MAX` explicitly disables tables for every class regardless of cost.
   #[cfg(any(
     test,
     all(target_arch = "aarch64", target_feature = "neon"),
@@ -253,10 +254,11 @@ impl ByteTable {
   ))]
   #[inline(always)]
   pub(crate) const fn use_table(&self, cost: usize, min_rect: usize, min_univ: usize) -> bool {
-    match self.form {
-      TableForm::Rectangles => cost >= min_rect,
-      TableForm::Universal => cost >= min_univ,
-    }
+    let min = match self.form {
+      TableForm::Rectangles => min_rect,
+      TableForm::Universal => min_univ,
+    };
+    min != usize::MAX && cost >= min
   }
 }
 
@@ -264,7 +266,10 @@ impl ByteTable {
 /// each single byte costs 1, each range costs 2.
 #[inline(always)]
 pub(crate) const fn class_cost(class: &Class) -> usize {
-  class.bytes().len() + 2 * class.ranges().len()
+  class
+    .bytes()
+    .len()
+    .saturating_add(class.ranges().len().saturating_mul(2))
 }
 
 /// Compile-time table and cost associated constants for every [`ClassSpec`].
@@ -298,7 +303,7 @@ const _: () = assert!(
 /// probes, cold arms, scalar tier, and SSE2 tier).
 #[inline(always)]
 pub(crate) fn class_contains<C: ClassSpec>(byte: u8) -> bool {
-  if C::COST >= SCALAR_TABLE_MIN {
+  if SCALAR_TABLE_MIN != usize::MAX && C::COST >= SCALAR_TABLE_MIN {
     let bits = C::BITS;
     (bits[(byte >> 3) as usize] & (1u8 << (byte & 7))) != 0
   } else {
@@ -507,5 +512,7 @@ mod tests {
     assert!(!OneByteOneRange::TABLE.use_table(OneByteOneRange::COST, 5, 7));
     assert!(UniversalCost7::TABLE.use_table(UniversalCost7::COST, 5, 7));
     assert!(!UniversalCost7::TABLE.use_table(6, 5, 7));
+    assert!(!Tchar::TABLE.use_table(usize::MAX, usize::MAX, usize::MAX));
+    assert!(!UniversalCost7::TABLE.use_table(usize::MAX, usize::MAX, usize::MAX));
   }
 }

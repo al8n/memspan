@@ -430,8 +430,9 @@ pub(crate) const fn table_probe(default: usize, chunk: usize) -> usize {
 
 /// Measurement hook override for table-vs-compare cost bars (`TABLE_MIN`,
 /// `TABLE_MIN_UNIVERSAL`, `SCALAR_TABLE_MIN`), or `None` when
-/// `--cfg memspan_table_min` is unset. `Some(0)` forces tables everywhere;
-/// `Some(255)` disables tables everywhere.
+/// `--cfg memspan_table_min` is unset. `"0"` maps to `Some(0)` (tables
+/// everywhere); `"255"` maps to `Some(usize::MAX)` (explicitly disables tables
+/// for every class regardless of cost).
 pub(crate) const TABLE_MIN_OVERRIDE: Option<usize> = cfg_select! {
   memspan_table_min = "0" => Some(0usize),
   memspan_table_min = "3" => Some(3usize),
@@ -440,7 +441,7 @@ pub(crate) const TABLE_MIN_OVERRIDE: Option<usize> = cfg_select! {
   memspan_table_min = "6" => Some(6usize),
   memspan_table_min = "7" => Some(7usize),
   memspan_table_min = "8" => Some(8usize),
-  memspan_table_min = "255" => Some(255usize),
+  memspan_table_min = "255" => Some(usize::MAX),
   _ => None,
 };
 

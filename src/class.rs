@@ -25,7 +25,34 @@ impl Class {
   /// Such a range would be empty as written, and the kernels' range test
   /// (subtract the low end, then compare against the width) would match the
   /// wrong bytes for it, so it is refused rather than kept.
+  ///
+  /// When evaluated in a `const` context (such as [`ClassSpec::CLASS`]), both
+  /// `bytes` and `ranges` must be readable at compile time: slices borrowed
+  /// from an interior-mutable or `extern` `static` are rejected here so that
+  /// table-backed scans cannot fail later at monomorphization.
+  ///
+  /// ```compile_fail
+  /// use core::sync::atomic::AtomicUsize;
+  /// use memspan::Class;
+  ///
+  /// static RULES: ([u8; 5], AtomicUsize) = (*b"abcde", AtomicUsize::new(0));
+  /// const _: Class = match Class::new(&RULES.0, &[]) {
+  ///   Some(class) => class,
+  ///   None => panic!("invalid range"),
+  /// };
+  /// ```
   pub const fn new(bytes: &'static [u8], ranges: &'static [(u8, u8)]) -> Option<Class> {
+    let mut j = 0;
+    while j < bytes.len() {
+      // Read each byte during const evaluation (not `let _ = bytes[j]`, which
+      // is a place mention without a load) so `bytes` enforces the same
+      // compile-time readability contract as `ranges`.
+      let byte = bytes[j];
+      if byte == 0 && bytes.len() == usize::MAX {
+        return None;
+      }
+      j += 1;
+    }
     let mut i = 0;
     while i < ranges.len() {
       let (lo, hi) = ranges[i];
@@ -81,7 +108,9 @@ impl Class {
 /// kernel, so a class passed as a value would be reloaded on every call, while
 /// a class type is a constant inside the kernel and its compares fold.
 ///
-/// Safe and unsealed: every [`Class`] is valid by construction.
+/// Safe and unsealed: every [`Class`] is valid by construction, and
+/// [`Class::new`] reads both `bytes` and `ranges` at compile time so every
+/// `const CLASS` can be compiled into nibble tables and a 256-bit bitmap.
 ///
 /// ```
 /// use memspan::{Class, ClassSpec, skip_until_class, skip_while_class};
