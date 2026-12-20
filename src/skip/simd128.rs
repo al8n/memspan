@@ -153,9 +153,11 @@ fn upper_mask(c: v128) -> v128 {
   range_mask(c, b'A', b'Z')
 }
 
+/// Every non-ASCII byte already has bit 7 set (`0x80..=0xFF`), and `bitmask`
+/// (`i8x16_bitmask`) reads only bit 7 of each lane.
 #[inline(always)]
 fn non_ascii_mask(c: v128) -> v128 {
-  i8x16_lt(c, i8x16_splat(0))
+  c
 }
 
 #[inline(always)]
@@ -184,6 +186,78 @@ fn load_chunk(bytes: &[u8; CHUNK]) -> v128 {
   unsafe { v128_load(bytes.as_ptr().cast()) }
 }
 
+/// Aligned 4×-unrolled SIMD128 tail for [`skip_ascii`] on inputs longer than
+/// `4 * CHUNK` bytes (or `2 * CHUNK` when a full-chunk probe already verified
+/// the first chunk).
+#[inline]
+fn skip_ascii_long<const SWAR_HEAD: bool, const CHECK_FIRST: bool>(input: &[u8]) -> usize {
+  if SWAR_HEAD && let Some(first8) = input.first_chunk::<8>() {
+    let hi = u64::from_le_bytes(*first8) & 0x8080_8080_8080_8080;
+    if hi != 0 {
+      return (hi.trailing_zeros() / 8) as usize;
+    }
+  }
+  if CHECK_FIRST {
+    let Some(first) = input.first_chunk::<CHUNK>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let bits = bitmask(load_chunk(first));
+    if bits != 0 {
+      return bits.trailing_zeros() as usize;
+    }
+  }
+
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let align_off = CHUNK - (base_addr & (CHUNK - 1));
+  let Some(aligned) = input.get(align_off..) else {
+    return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+  };
+  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+  let (quads, rest) = chunks.as_chunks::<4>();
+  for [b0, b1, b2, b3] in quads {
+    let c0 = load_chunk(b0);
+    let c1 = load_chunk(b1);
+    let c2 = load_chunk(b2);
+    let c3 = load_chunk(b3);
+    if bitmask(v128_or(v128_or(c0, c1), v128_or(c2, c3))) != 0 {
+      let base = b0.as_ptr().addr().wrapping_sub(base_addr);
+      let k0 = bitmask(c0);
+      if k0 != 0 {
+        return base + k0.trailing_zeros() as usize;
+      }
+      let k1 = bitmask(c1);
+      if k1 != 0 {
+        return base + CHUNK + k1.trailing_zeros() as usize;
+      }
+      let k2 = bitmask(c2);
+      if k2 != 0 {
+        return base + 2 * CHUNK + k2.trailing_zeros() as usize;
+      }
+      let k3 = bitmask(c3);
+      return base + 3 * CHUNK + k3.trailing_zeros() as usize;
+    }
+  }
+
+  for b in rest {
+    let bits = bitmask(load_chunk(b));
+    if bits != 0 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+    }
+  }
+
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<CHUNK>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let bits = bitmask(load_chunk(last));
+    if bits != 0 {
+      return (len - CHUNK) + bits.trailing_zeros() as usize;
+    }
+  }
+  len
+}
+
 // ── skip_ascii_class macro ───────────────────────────────────────────────────
 
 macro_rules! skip_ascii_class {
@@ -208,73 +282,81 @@ macro_rules! skip_ascii_class {
           return first;
         }
       }
-
-      let (mut cur, rem) = if PROBE == CHUNK {
-        let Some(r) = input.get(CHUNK..) else {
+      if PROBE == CHUNK {
+        if len == CHUNK {
+          return len;
+        }
+        if len <= 2 * CHUNK {
+          let Some(last) = input.last_chunk::<CHUNK>() else {
+            return super::cold_prefix_len_with(input, super::$prefix_len);
+          };
+          let bits = bitmask(load_chunk(last));
+          return if bits != 0 {
+            (len - CHUNK) + bits.trailing_zeros() as usize
+          } else {
+            len
+          };
+        }
+        return skip_ascii_long::<false, false>(input);
+      }
+      if len <= 2 * CHUNK {
+        let (Some(b0), Some(b1)) = (input.first_chunk::<CHUNK>(), input.last_chunk::<CHUNK>())
+        else {
           return super::cold_prefix_len_with(input, super::$prefix_len);
         };
-        (CHUNK, r)
-      } else {
-        (0usize, input)
-      };
-
-      let (chunks, _) = rem.as_chunks::<CHUNK>();
-      if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
-        let bits = bitmask(load_chunk(first_chunk));
-        if bits != 0 {
-          return cur + bits.trailing_zeros() as usize;
+        let c0 = load_chunk(b0);
+        let c1 = load_chunk(b1);
+        if bitmask(v128_or(c0, c1)) == 0 {
+          return len;
         }
-        cur += CHUNK;
-
-        let (quads, rest) = tail_chunks.as_chunks::<4>();
-        for [b0, b1, b2, b3] in quads {
-          let c0 = load_chunk(b0);
-          let c1 = load_chunk(b1);
-          let c2 = load_chunk(b2);
-          let c3 = load_chunk(b3);
-          if bitmask(v128_or(v128_or(c0, c1), v128_or(c2, c3))) != 0 {
-            let k0 = bitmask(c0);
-            if k0 != 0 {
-              return cur + k0.trailing_zeros() as usize;
-            }
-            let k1 = bitmask(c1);
-            if k1 != 0 {
-              return cur + CHUNK + k1.trailing_zeros() as usize;
-            }
-            let k2 = bitmask(c2);
-            if k2 != 0 {
-              return cur + 2 * CHUNK + k2.trailing_zeros() as usize;
-            }
-            let k3 = bitmask(c3);
-            return cur + 3 * CHUNK + k3.trailing_zeros() as usize;
-          }
-          cur += 4 * CHUNK;
+        let k0 = bitmask(c0);
+        if k0 != 0 {
+          return k0.trailing_zeros() as usize;
         }
-
-        for b in rest {
-          let bits = bitmask(load_chunk(b));
-          if bits != 0 {
-            return cur + bits.trailing_zeros() as usize;
-          }
-          cur += CHUNK;
-        }
+        let k1 = bitmask(c1);
+        return (len - CHUNK) + k1.trailing_zeros() as usize;
       }
-
-      if cur == len {
-        return len;
+      if len <= 4 * CHUNK {
+        let (Some(front), Some(back)) = (
+          input.first_chunk::<{ 2 * CHUNK }>(),
+          input.last_chunk::<{ 2 * CHUNK }>(),
+        ) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        let (Some(b0), Some(b1), Some(b2), Some(b3)) = (
+          front.first_chunk::<CHUNK>(),
+          front.last_chunk::<CHUNK>(),
+          back.first_chunk::<CHUNK>(),
+          back.last_chunk::<CHUNK>(),
+        ) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        let c0 = load_chunk(b0);
+        let c1 = load_chunk(b1);
+        let c2 = load_chunk(b2);
+        let c3 = load_chunk(b3);
+        if bitmask(v128_or(v128_or(c0, c1), v128_or(c2, c3))) == 0 {
+          return len;
+        }
+        let k0 = bitmask(c0);
+        if k0 != 0 {
+          return k0.trailing_zeros() as usize;
+        }
+        let k1 = bitmask(c1);
+        if k1 != 0 {
+          return CHUNK + k1.trailing_zeros() as usize;
+        }
+        let k2 = bitmask(c2);
+        if k2 != 0 {
+          return (len - 2 * CHUNK) + k2.trailing_zeros() as usize;
+        }
+        let k3 = bitmask(c3);
+        return (len - CHUNK) + k3.trailing_zeros() as usize;
       }
-
-      let overlap_start = len - CHUNK;
-      let Some(last) = input.last_chunk::<CHUNK>() else {
-        return super::cold_prefix_len_with(input, super::$prefix_len);
-      };
-      let bits = bitmask(load_chunk(last));
-      let already = cur - overlap_start;
-      let non_ascii = bits & ((!0u32) << already);
-      if non_ascii != 0 {
-        overlap_start + non_ascii.trailing_zeros() as usize
+      if PROBE == 0 {
+        skip_ascii_long::<true, true>(input)
       } else {
-        len
+        skip_ascii_long::<false, true>(input)
       }
     }
   };

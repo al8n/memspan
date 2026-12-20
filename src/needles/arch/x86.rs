@@ -78,17 +78,6 @@ pub(in crate::needles) fn eq_any_mask_const_sse2<const N: usize>(
   }
 }
 
-/// Returns an `__m128i` where each byte lane is `0xFF` if the corresponding
-/// byte in `chunk` is not ASCII (`0x80..=0xFF`), or `0x00` otherwise.
-///
-/// The non-ASCII bytes are exactly the lanes that are negative as `i8`, so one
-/// signed compare against zero (`pcmpgtb`) is the whole test.
-#[inline]
-#[target_feature(enable = "sse2")]
-pub(in crate::needles) fn high_bit_mask_sse2(chunk: __m128i) -> __m128i {
-  _mm_cmplt_epi8(chunk, _mm_setzero_si128())
-}
-
 // ── AVX2  (256-bit, __m256i) ─────────────────────────────────────────────────
 
 /// Returns a `__m256i` where each byte lane is `0xFF` if the byte in `chunk`
@@ -161,15 +150,6 @@ pub(in crate::needles) fn eq_any_mask_const_avx2<const N: usize>(
   }
 }
 
-/// Returns a `__m256i` where each byte lane is `0xFF` if the byte in `chunk` is
-/// not ASCII (`0x80..=0xFF`): the AVX2 form of [`high_bit_mask_sse2`].
-#[cfg(target_arch = "x86_64")]
-#[inline]
-#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-pub(in crate::needles) fn high_bit_mask_avx2(chunk: __m256i) -> __m256i {
-  _mm256_cmpgt_epi8(_mm256_setzero_si256(), chunk)
-}
-
 // ── AVX-512BW  (512-bit, __m512i → u64 mask) ─────────────────────────────────
 
 /// Returns a `u64` bitmask where bit `i` is set if byte lane `i` of `chunk`
@@ -238,8 +218,13 @@ pub(in crate::needles) fn high_bit_mask_avx512(chunk: __m512i) -> u64 {
 // loop. A `#[target_feature]` function cannot be `#[inline(always)]`, and left
 // to the inliner, the slice form, with its ten arms, would stay a call.
 
-/// The SSE2 mask of `needles` over `chunk`: `0xFF` in each lane whose byte is a
-/// needle, and in each non-ASCII lane when the set says so; `0x00` elsewhere.
+/// The SSE2 mask of `needles` over `chunk`: bit 7 of each byte lane is `1` if
+/// that byte is a needle (or is non-ASCII when `set.non_ascii()` holds), and
+/// `0` otherwise.
+///
+/// Callers combine masks only with bitwise operations and extract them via
+/// `_mm_movemask_epi8`, which reads bit 7 of each byte lane; ORing `chunk`
+/// directly avoids a signed compare against zero when `set.non_ascii()` holds.
 #[inline(always)]
 pub(crate) fn eq_any_mask_sse2(set: NeedleSet<'_>, chunk: __m128i) -> __m128i {
   // SAFETY: this module compiles only where `target_feature = "sse2"` holds for
@@ -259,7 +244,7 @@ pub(crate) fn eq_any_mask_sse2(set: NeedleSet<'_>, chunk: __m128i) -> __m128i {
       many => eq_any_mask_dynamic_sse2(chunk, many),
     };
     if set.non_ascii() {
-      _mm_or_si128(mask, high_bit_mask_sse2(chunk))
+      _mm_or_si128(mask, chunk)
     } else {
       mask
     }
@@ -344,7 +329,7 @@ pub(crate) fn eq_any_mask_avx2(_avx2: Avx2, set: NeedleSet<'_>, chunk: __m256i) 
       many => eq_any_mask_dynamic_avx2(chunk, many),
     };
     if set.non_ascii() {
-      _mm256_or_si256(mask, high_bit_mask_avx2(chunk))
+      _mm256_or_si256(mask, chunk)
     } else {
       mask
     }
@@ -387,7 +372,7 @@ pub(crate) fn eq_any_mask_avx512(_avx512: Avx512, set: NeedleSet<'_>, chunk: __m
 // ── Token coverage, checked by the compiler ─────────────────────────────────
 //
 // Each function below is compiled with exactly its token's `new` attribute and
-// calls that token's three helpers, with zeroed arguments, without `unsafe`.
+// calls that token's helpers, with zeroed arguments, without `unsafe`.
 // A `#[target_feature]` function is safe to call only from code compiled with
 // every feature it is, so if a helper ever named a feature outside `new`'s
 // list, its call here would need `unsafe` and the crate would not build. They
@@ -402,7 +387,6 @@ fn avx2_token_covers_its_helpers() {
   let chunk = _mm256_setzero_si256();
   let _ = eq_any_mask_dynamic_avx2(chunk, &[]);
   let _ = eq_any_mask_const_avx2(chunk, [0u8; 1]);
-  let _ = high_bit_mask_avx2(chunk);
 }
 
 /// The [`Avx512`] token's helpers, called from code with exactly

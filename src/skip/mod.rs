@@ -1982,7 +1982,69 @@ fn skip_ascii_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u
       prefix_len_ascii(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(PLAIN, tier, input, prefix_len_ascii, sse2::skip_ascii, avx2::skip_ascii, avx512::skip_ascii)
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_ascii(input);
+      }
+      #[cfg(target_arch = "x86_64")]
+      if PLAIN
+        && input.len() <= 64
+        && !cfg!(memspan_force_scalar)
+        && !cfg!(memspan_disable_sse2)
+      {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+        // SAFETY: `target_feature = "sse2"` is compile-time enabled on this
+        // target (`x86_64` baseline), and `Tier::current()` is always at least
+        // SSE2 when neither `memspan_force_scalar` nor `memspan_disable_sse2` is set.
+        return unsafe { sse2::skip_ascii(input) };
+      }
+      let p = tier();
+      #[cfg(target_arch = "x86_64")]
+      {
+        // Up to 64 bytes (4 SSE2 lanes), inline SSE2 runs in 2 or 4 overlapping
+        // loads with no cross-feature call and no `vzeroupper` transition.
+        if input.len() <= 64 && !cfg!(memspan_disable_sse2) {
+          if p.sse2() {
+            #[cfg(memspan_tier_probe)]
+            crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+            // SAFETY: `p.sse2()` holds here, and every tier with SSE2's bit
+            // proves SSE2, the feature `sse2::skip_ascii` is compiled with.
+            return unsafe { sse2::skip_ascii(input) };
+          }
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+          return cold_run(|| prefix_len_ascii(input));
+        }
+        if p.avx512() && input.len() >= 64 {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+          // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof
+          // (`Proven`), and that tier proves the Ice Lake set, the features
+          // this kernel is compiled with (`Tier`'s invariant).
+          return unsafe { avx512::skip_ascii(input) };
+        }
+        if p.avx2() && input.len() >= 32 {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+          // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's
+          // proof, and both prove the x86-64-v3 set, the features this kernel
+          // is compiled with (`Tier`'s invariant).
+          return unsafe { avx2::skip_ascii(input) };
+        }
+      }
+      if !p.sse2() || cfg!(memspan_disable_sse2) {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return cold_run(|| prefix_len_ascii(input));
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+      // SAFETY: `p.sse2()` holds here, since the scalar arm returned otherwise,
+      // and every tier with SSE2's bit proves SSE2, the feature this kernel is
+      // compiled with (`Tier`'s invariant).
+      unsafe { sse2::skip_ascii(input) }
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]

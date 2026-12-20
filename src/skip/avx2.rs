@@ -219,10 +219,12 @@ fn upper_mask(c: __m256i) -> __m256i {
   range_mask(c, b'A', b'Z')
 }
 
+/// Every non-ASCII byte already has bit 7 set (`0x80..=0xFF`), and `movemask`
+/// reads only bit 7 of each lane.
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn non_ascii_mask(c: __m256i) -> __m256i {
-  _mm256_cmpgt_epi8(_mm256_setzero_si256(), c)
+  c
 }
 
 #[inline]
@@ -254,6 +256,263 @@ fn load_chunk(bytes: &[u8; CHUNK]) -> __m256i {
   unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) }
 }
 
+/// Aligned 4×-unrolled AVX2 tail for [`skip_ascii`] on inputs longer than
+/// `4 * CHUNK` bytes (or `2 * CHUNK` when a full-chunk probe already verified
+/// the first chunk).
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn skip_ascii_long<const SWAR_HEAD: bool, const CHECK_FIRST: bool>(input: &[u8]) -> usize {
+  if SWAR_HEAD && let Some(first8) = input.first_chunk::<8>() {
+    let hi = u64::from_le_bytes(*first8) & 0x8080_8080_8080_8080;
+    if hi != 0 {
+      return (hi.trailing_zeros() / 8) as usize;
+    }
+  }
+  if CHECK_FIRST {
+    let Some(first) = input.first_chunk::<CHUNK>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let bits = movemask(load_chunk(first));
+    if bits != 0 {
+      return bits.trailing_zeros() as usize;
+    }
+  }
+
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let align_off = CHUNK - (base_addr & (CHUNK - 1));
+  let Some(aligned) = input.get(align_off..) else {
+    return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+  };
+  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+  let (quads, rest) = chunks.as_chunks::<4>();
+  for [b0, b1, b2, b3] in quads {
+    let c0 = load_chunk(b0);
+    let c1 = load_chunk(b1);
+    let c2 = load_chunk(b2);
+    let c3 = load_chunk(b3);
+    if movemask(_mm256_or_si256(
+      _mm256_or_si256(c0, c1),
+      _mm256_or_si256(c2, c3),
+    )) != 0
+    {
+      let base = b0.as_ptr().addr().wrapping_sub(base_addr);
+      let k0 = movemask(c0);
+      if k0 != 0 {
+        return base + k0.trailing_zeros() as usize;
+      }
+      let k1 = movemask(c1);
+      if k1 != 0 {
+        return base + CHUNK + k1.trailing_zeros() as usize;
+      }
+      let k2 = movemask(c2);
+      if k2 != 0 {
+        return base + 2 * CHUNK + k2.trailing_zeros() as usize;
+      }
+      let k3 = movemask(c3);
+      return base + 3 * CHUNK + k3.trailing_zeros() as usize;
+    }
+  }
+
+  for b in rest {
+    let bits = movemask(load_chunk(b));
+    if bits != 0 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+    }
+  }
+
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<CHUNK>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let bits = movemask(load_chunk(last));
+    if bits != 0 {
+      return (len - CHUNK) + bits.trailing_zeros() as usize;
+    }
+  }
+  len
+}
+
+/// Aligned 4×-unrolled AVX2 nibble-table tail for [`skip_while_class`].
+/// Precondition: `input.len() > 2 * CHUNK` and every byte in `input[..CHUNK]`
+/// belongs to `C`.
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn skip_while_class_table_long<C: crate::ClassSpec>(input: &[u8]) -> usize {
+  let len = input.len();
+  if len <= 4 * CHUNK {
+    let (Some(front), Some(back)) = (
+      input.first_chunk::<{ 2 * CHUNK }>(),
+      input.last_chunk::<{ 2 * CHUNK }>(),
+    ) else {
+      return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+    };
+    let (Some(b1), Some(b2), Some(b3)) = (
+      front.last_chunk::<CHUNK>(),
+      back.first_chunk::<CHUNK>(),
+      back.last_chunk::<CHUNK>(),
+    ) else {
+      return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+    };
+    let nm1 = table_non_match_mask::<C>(load_chunk(b1));
+    let nm2 = table_non_match_mask::<C>(load_chunk(b2));
+    let nm3 = table_non_match_mask::<C>(load_chunk(b3));
+    if movemask(_mm256_or_si256(_mm256_or_si256(nm1, nm2), nm3)) == 0 {
+      return len;
+    }
+    let k1 = movemask(nm1);
+    if k1 != 0 {
+      return CHUNK + k1.trailing_zeros() as usize;
+    }
+    let k2 = movemask(nm2);
+    if k2 != 0 {
+      return (len - 2 * CHUNK) + k2.trailing_zeros() as usize;
+    }
+    let k3 = movemask(nm3);
+    return (len - CHUNK) + k3.trailing_zeros() as usize;
+  }
+
+  let base_addr = input.as_ptr().addr();
+  let align_off = CHUNK - (base_addr & (CHUNK - 1));
+  let Some(aligned) = input.get(align_off..) else {
+    return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+  };
+  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+  let (quads, rest) = chunks.as_chunks::<4>();
+  for [b0, b1, b2, b3] in quads {
+    let nm0 = table_non_match_mask::<C>(load_chunk(b0));
+    let nm1 = table_non_match_mask::<C>(load_chunk(b1));
+    let nm2 = table_non_match_mask::<C>(load_chunk(b2));
+    let nm3 = table_non_match_mask::<C>(load_chunk(b3));
+    let combined = _mm256_or_si256(_mm256_or_si256(nm0, nm1), _mm256_or_si256(nm2, nm3));
+    if movemask(combined) != 0 {
+      let base = b0.as_ptr().addr().wrapping_sub(base_addr);
+      let k0 = movemask(nm0);
+      if k0 != 0 {
+        return base + k0.trailing_zeros() as usize;
+      }
+      let k1 = movemask(nm1);
+      if k1 != 0 {
+        return base + CHUNK + k1.trailing_zeros() as usize;
+      }
+      let k2 = movemask(nm2);
+      if k2 != 0 {
+        return base + 2 * CHUNK + k2.trailing_zeros() as usize;
+      }
+      let k3 = movemask(nm3);
+      return base + 3 * CHUNK + k3.trailing_zeros() as usize;
+    }
+  }
+
+  for b in rest {
+    let bits = movemask(table_non_match_mask::<C>(load_chunk(b)));
+    if bits != 0 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+    }
+  }
+
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<CHUNK>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+    };
+    let bits = movemask(table_non_match_mask::<C>(load_chunk(last)));
+    if bits != 0 {
+      return (len - CHUNK) + bits.trailing_zeros() as usize;
+    }
+  }
+  len
+}
+
+/// Aligned 4×-unrolled AVX2 nibble-table tail for [`skip_until_class`].
+/// Precondition: `input.len() > 2 * CHUNK` and no byte in `input[..CHUNK]`
+/// belongs to `C`.
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn skip_until_class_table_long<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
+  let len = input.len();
+  if len <= 4 * CHUNK {
+    let (Some(front), Some(back)) = (
+      input.first_chunk::<{ 2 * CHUNK }>(),
+      input.last_chunk::<{ 2 * CHUNK }>(),
+    ) else {
+      return super::cold_find_with(input, super::find_class::<C>);
+    };
+    let (Some(b1), Some(b2), Some(b3)) = (
+      front.last_chunk::<CHUNK>(),
+      back.first_chunk::<CHUNK>(),
+      back.last_chunk::<CHUNK>(),
+    ) else {
+      return super::cold_find_with(input, super::find_class::<C>);
+    };
+    let nm1 = table_non_match_mask::<C>(load_chunk(b1));
+    let nm2 = table_non_match_mask::<C>(load_chunk(b2));
+    let nm3 = table_non_match_mask::<C>(load_chunk(b3));
+    if movemask(_mm256_and_si256(_mm256_and_si256(nm1, nm2), nm3)) == !0u32 {
+      return None;
+    }
+    let k1 = movemask(nm1);
+    if k1 != !0u32 {
+      return Some(CHUNK + (!k1).trailing_zeros() as usize);
+    }
+    let k2 = movemask(nm2);
+    if k2 != !0u32 {
+      return Some((len - 2 * CHUNK) + (!k2).trailing_zeros() as usize);
+    }
+    let k3 = movemask(nm3);
+    return Some((len - CHUNK) + (!k3).trailing_zeros() as usize);
+  }
+
+  let base_addr = input.as_ptr().addr();
+  let align_off = CHUNK - (base_addr & (CHUNK - 1));
+  let Some(aligned) = input.get(align_off..) else {
+    return super::cold_find_with(input, super::find_class::<C>);
+  };
+  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+  let (quads, rest) = chunks.as_chunks::<4>();
+  for [b0, b1, b2, b3] in quads {
+    let nm0 = table_non_match_mask::<C>(load_chunk(b0));
+    let nm1 = table_non_match_mask::<C>(load_chunk(b1));
+    let nm2 = table_non_match_mask::<C>(load_chunk(b2));
+    let nm3 = table_non_match_mask::<C>(load_chunk(b3));
+    let combined = _mm256_and_si256(_mm256_and_si256(nm0, nm1), _mm256_and_si256(nm2, nm3));
+    if movemask(combined) != !0u32 {
+      let base = b0.as_ptr().addr().wrapping_sub(base_addr);
+      let k0 = movemask(nm0);
+      if k0 != !0u32 {
+        return Some(base + (!k0).trailing_zeros() as usize);
+      }
+      let k1 = movemask(nm1);
+      if k1 != !0u32 {
+        return Some(base + CHUNK + (!k1).trailing_zeros() as usize);
+      }
+      let k2 = movemask(nm2);
+      if k2 != !0u32 {
+        return Some(base + 2 * CHUNK + (!k2).trailing_zeros() as usize);
+      }
+      let k3 = movemask(nm3);
+      return Some(base + 3 * CHUNK + (!k3).trailing_zeros() as usize);
+    }
+  }
+
+  for b in rest {
+    let bits = movemask(table_non_match_mask::<C>(load_chunk(b)));
+    if bits != !0u32 {
+      return Some(b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize);
+    }
+  }
+
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<CHUNK>() else {
+      return super::cold_find_with(input, super::find_class::<C>);
+    };
+    let bits = movemask(table_non_match_mask::<C>(load_chunk(last)));
+    if bits != !0u32 {
+      return Some((len - CHUNK) + (!bits).trailing_zeros() as usize);
+    }
+  }
+  None
+}
+
 // ── skip_ascii_class macro ───────────────────────────────────────────────────
 
 macro_rules! skip_ascii_class {
@@ -279,73 +538,85 @@ macro_rules! skip_ascii_class {
           return first;
         }
       }
-
-      let (mut cur, rem) = if PROBE == CHUNK {
-        let Some(r) = input.get(CHUNK..) else {
+      if PROBE == CHUNK {
+        if len == CHUNK {
+          return len;
+        }
+        if len <= 2 * CHUNK {
+          let Some(last) = input.last_chunk::<CHUNK>() else {
+            return super::cold_prefix_len_with(input, super::$prefix_len);
+          };
+          let bits = movemask(load_chunk(last));
+          return if bits != 0 {
+            (len - CHUNK) + bits.trailing_zeros() as usize
+          } else {
+            len
+          };
+        }
+        return skip_ascii_long::<false, false>(input);
+      }
+      if len <= 2 * CHUNK {
+        let (Some(b0), Some(b1)) = (input.first_chunk::<CHUNK>(), input.last_chunk::<CHUNK>())
+        else {
           return super::cold_prefix_len_with(input, super::$prefix_len);
         };
-        (CHUNK, r)
-      } else {
-        (0usize, input)
-      };
-
-      let (chunks, _) = rem.as_chunks::<CHUNK>();
-      if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
-        let bits = movemask(load_chunk(first_chunk));
-        if bits != 0 {
-          return cur + bits.trailing_zeros() as usize;
+        let c0 = load_chunk(b0);
+        let c1 = load_chunk(b1);
+        if movemask(_mm256_or_si256(c0, c1)) == 0 {
+          return len;
         }
-        cur += CHUNK;
-
-        let (quads, rest) = tail_chunks.as_chunks::<4>();
-        for [b0, b1, b2, b3] in quads {
-          let c0 = load_chunk(b0);
-          let c1 = load_chunk(b1);
-          let c2 = load_chunk(b2);
-          let c3 = load_chunk(b3);
-          if movemask(_mm256_or_si256(_mm256_or_si256(c0, c1), _mm256_or_si256(c2, c3))) != 0 {
-            let k0 = movemask(c0);
-            if k0 != 0 {
-              return cur + k0.trailing_zeros() as usize;
-            }
-            let k1 = movemask(c1);
-            if k1 != 0 {
-              return cur + CHUNK + k1.trailing_zeros() as usize;
-            }
-            let k2 = movemask(c2);
-            if k2 != 0 {
-              return cur + 2 * CHUNK + k2.trailing_zeros() as usize;
-            }
-            let k3 = movemask(c3);
-            return cur + 3 * CHUNK + k3.trailing_zeros() as usize;
-          }
-          cur += 4 * CHUNK;
+        let k0 = movemask(c0);
+        if k0 != 0 {
+          return k0.trailing_zeros() as usize;
         }
-
-        for b in rest {
-          let bits = movemask(load_chunk(b));
-          if bits != 0 {
-            return cur + bits.trailing_zeros() as usize;
-          }
-          cur += CHUNK;
-        }
+        let k1 = movemask(c1);
+        return (len - CHUNK) + k1.trailing_zeros() as usize;
       }
-
-      if cur == len {
-        return len;
+      if len <= 4 * CHUNK {
+        let (Some(front), Some(back)) = (
+          input.first_chunk::<{ 2 * CHUNK }>(),
+          input.last_chunk::<{ 2 * CHUNK }>(),
+        ) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        let (Some(b0), Some(b1), Some(b2), Some(b3)) = (
+          front.first_chunk::<CHUNK>(),
+          front.last_chunk::<CHUNK>(),
+          back.first_chunk::<CHUNK>(),
+          back.last_chunk::<CHUNK>(),
+        ) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        let c0 = load_chunk(b0);
+        let c1 = load_chunk(b1);
+        let c2 = load_chunk(b2);
+        let c3 = load_chunk(b3);
+        if movemask(_mm256_or_si256(
+          _mm256_or_si256(c0, c1),
+          _mm256_or_si256(c2, c3),
+        )) == 0
+        {
+          return len;
+        }
+        let k0 = movemask(c0);
+        if k0 != 0 {
+          return k0.trailing_zeros() as usize;
+        }
+        let k1 = movemask(c1);
+        if k1 != 0 {
+          return CHUNK + k1.trailing_zeros() as usize;
+        }
+        let k2 = movemask(c2);
+        if k2 != 0 {
+          return (len - 2 * CHUNK) + k2.trailing_zeros() as usize;
+        }
+        let k3 = movemask(c3);
+        return (len - CHUNK) + k3.trailing_zeros() as usize;
       }
-
-      let overlap_start = len - CHUNK;
-      let Some(last) = input.last_chunk::<CHUNK>() else {
-        return super::cold_prefix_len_with(input, super::$prefix_len);
-      };
-      let bits = movemask(load_chunk(last));
-      let already = cur - overlap_start;
-      let non_ascii = bits & ((!0u32) << already);
-      if non_ascii != 0 {
-        overlap_start + non_ascii.trailing_zeros() as usize
+      if PROBE == 0 {
+        skip_ascii_long::<true, true>(input)
       } else {
-        len
+        skip_ascii_long::<false, true>(input)
       }
     }
   };
@@ -374,75 +645,30 @@ macro_rules! skip_ascii_class {
             return first;
           }
         }
-
-        let (mut cur, rem) = if TABLE_PROBE == CHUNK {
-          let Some(r) = input.get(CHUNK..) else {
+        if TABLE_PROBE != CHUNK {
+          let Some(first) = input.first_chunk::<CHUNK>() else {
             return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
           };
-          (CHUNK, r)
-        } else {
-          (0usize, input)
-        };
-
-        let (chunks, _) = rem.as_chunks::<CHUNK>();
-        if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
-          let bits = movemask(table_non_match_mask::<C>(load_chunk(first_chunk)));
+          let bits = movemask(table_non_match_mask::<C>(load_chunk(first)));
           if bits != 0 {
-            return cur + bits.trailing_zeros() as usize;
-          }
-          cur += CHUNK;
-
-          let (quads, rest) = tail_chunks.as_chunks::<4>();
-          for [b0, b1, b2, b3] in quads {
-            let nm0 = table_non_match_mask::<C>(load_chunk(b0));
-            let nm1 = table_non_match_mask::<C>(load_chunk(b1));
-            let nm2 = table_non_match_mask::<C>(load_chunk(b2));
-            let nm3 = table_non_match_mask::<C>(load_chunk(b3));
-            let combined = _mm256_or_si256(_mm256_or_si256(nm0, nm1), _mm256_or_si256(nm2, nm3));
-            if movemask(combined) != 0 {
-              let k0 = movemask(nm0);
-              if k0 != 0 {
-                return cur + k0.trailing_zeros() as usize;
-              }
-              let k1 = movemask(nm1);
-              if k1 != 0 {
-                return cur + CHUNK + k1.trailing_zeros() as usize;
-              }
-              let k2 = movemask(nm2);
-              if k2 != 0 {
-                return cur + 2 * CHUNK + k2.trailing_zeros() as usize;
-              }
-              let k3 = movemask(nm3);
-              return cur + 3 * CHUNK + k3.trailing_zeros() as usize;
-            }
-            cur += 4 * CHUNK;
-          }
-
-          for b in rest {
-            let bits = movemask(table_non_match_mask::<C>(load_chunk(b)));
-            if bits != 0 {
-              return cur + bits.trailing_zeros() as usize;
-            }
-            cur += CHUNK;
+            return bits.trailing_zeros() as usize;
           }
         }
-
-        if cur == len {
+        if len == CHUNK {
           return len;
         }
-
-        let overlap_start = len - CHUNK;
-        let Some(last) = input.last_chunk::<CHUNK>() else {
-          return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
-        };
-        let bits = movemask(table_non_match_mask::<C>(load_chunk(last)));
-        let already = cur - overlap_start;
-        let non_match = bits & ((!0u32) << already);
-        if non_match != 0 {
-          overlap_start + non_match.trailing_zeros() as usize
-        } else {
-          len
+        if len <= 2 * CHUNK {
+          let Some(last) = input.last_chunk::<CHUNK>() else {
+            return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+          };
+          let bits = movemask(table_non_match_mask::<C>(load_chunk(last)));
+          return if bits != 0 {
+            (len - CHUNK) + bits.trailing_zeros() as usize
+          } else {
+            len
+          };
         }
+        skip_while_class_table_long::<C>(input)
       } else {
         skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
       }
@@ -465,75 +691,26 @@ macro_rules! skip_ascii_class {
             return Some(hit);
           }
         }
-
-        let (mut cur, rem) = if TABLE_PROBE == CHUNK {
-          let Some(r) = input.get(CHUNK..) else {
+        if TABLE_PROBE != CHUNK {
+          let Some(first) = input.first_chunk::<CHUNK>() else {
             return super::cold_find_with(input, super::find_class::<C>);
           };
-          (CHUNK, r)
-        } else {
-          (0usize, input)
-        };
-
-        let (chunks, _) = rem.as_chunks::<CHUNK>();
-        if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
-          let bits = movemask(table_non_match_mask::<C>(load_chunk(first_chunk)));
+          let bits = movemask(table_non_match_mask::<C>(load_chunk(first)));
           if bits != !0u32 {
-            return Some(cur + (!bits).trailing_zeros() as usize);
-          }
-          cur += CHUNK;
-
-          let (quads, rest) = tail_chunks.as_chunks::<4>();
-          for [b0, b1, b2, b3] in quads {
-            let nm0 = table_non_match_mask::<C>(load_chunk(b0));
-            let nm1 = table_non_match_mask::<C>(load_chunk(b1));
-            let nm2 = table_non_match_mask::<C>(load_chunk(b2));
-            let nm3 = table_non_match_mask::<C>(load_chunk(b3));
-            let combined = _mm256_and_si256(_mm256_and_si256(nm0, nm1), _mm256_and_si256(nm2, nm3));
-            if movemask(combined) != !0u32 {
-              let k0 = movemask(nm0);
-              if k0 != !0u32 {
-                return Some(cur + (!k0).trailing_zeros() as usize);
-              }
-              let k1 = movemask(nm1);
-              if k1 != !0u32 {
-                return Some(cur + CHUNK + (!k1).trailing_zeros() as usize);
-              }
-              let k2 = movemask(nm2);
-              if k2 != !0u32 {
-                return Some(cur + 2 * CHUNK + (!k2).trailing_zeros() as usize);
-              }
-              let k3 = movemask(nm3);
-              return Some(cur + 3 * CHUNK + (!k3).trailing_zeros() as usize);
-            }
-            cur += 4 * CHUNK;
-          }
-
-          for b in rest {
-            let bits = movemask(table_non_match_mask::<C>(load_chunk(b)));
-            if bits != !0u32 {
-              return Some(cur + (!bits).trailing_zeros() as usize);
-            }
-            cur += CHUNK;
+            return Some((!bits).trailing_zeros() as usize);
           }
         }
-
-        if cur == len {
+        if len == CHUNK {
           return None;
         }
-
-        let overlap_start = len - CHUNK;
-        let Some(last) = input.last_chunk::<CHUNK>() else {
-          return super::cold_find_with(input, super::find_class::<C>);
-        };
-        let bits = movemask(table_non_match_mask::<C>(load_chunk(last)));
-        let already = cur - overlap_start;
-        let hit = (!bits) & ((!0u32) << already);
-        if hit != 0 {
-          Some(overlap_start + hit.trailing_zeros() as usize)
-        } else {
-          None
+        if len <= 2 * CHUNK {
+          let Some(last) = input.last_chunk::<CHUNK>() else {
+            return super::cold_find_with(input, super::find_class::<C>);
+          };
+          let bits = movemask(table_non_match_mask::<C>(load_chunk(last)));
+          return (bits != !0u32).then(|| (len - CHUNK) + (!bits).trailing_zeros() as usize);
         }
+        skip_until_class_table_long::<C>(input)
       } else {
         skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
       }
@@ -945,6 +1122,101 @@ where
 
 // ── generic skip_until / skip_while ─────────────────────────────────────────
 
+/// Aligned 4×-unrolled AVX2 tail for [`skip_until`]. Precondition:
+/// `input.len() > 2 * CHUNK` and `input[..CHUNK]` contains no needle.
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn skip_until_long<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+  let avx2 = Avx2::new();
+  let len = input.len();
+  let set = NeedleSet::of(&needles);
+
+  if len <= 4 * CHUNK {
+    let (Some(front), Some(back)) = (
+      input.first_chunk::<{ 2 * CHUNK }>(),
+      input.last_chunk::<{ 2 * CHUNK }>(),
+    ) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let (Some(b1), Some(b2), Some(b3)) = (
+      front.last_chunk::<CHUNK>(),
+      back.first_chunk::<CHUNK>(),
+      back.last_chunk::<CHUNK>(),
+    ) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let m1 = eq_any_mask_avx2(avx2, set, load_chunk(b1));
+    let m2 = eq_any_mask_avx2(avx2, set, load_chunk(b2));
+    let m3 = eq_any_mask_avx2(avx2, set, load_chunk(b3));
+    if movemask(_mm256_or_si256(_mm256_or_si256(m1, m2), m3)) == 0 {
+      return None;
+    }
+    let k1 = movemask(m1);
+    if k1 != 0 {
+      return Some(CHUNK + k1.trailing_zeros() as usize);
+    }
+    let k2 = movemask(m2);
+    if k2 != 0 {
+      return Some((len - 2 * CHUNK) + k2.trailing_zeros() as usize);
+    }
+    let k3 = movemask(m3);
+    return Some((len - CHUNK) + k3.trailing_zeros() as usize);
+  }
+
+  let base_addr = input.as_ptr().addr();
+  let align_off = CHUNK - (base_addr & (CHUNK - 1));
+  let Some(aligned) = input.get(align_off..) else {
+    return super::cold_tail_find(input, &needles);
+  };
+  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+  let (quads, rest) = chunks.as_chunks::<4>();
+  for [b0, b1, b2, b3] in quads {
+    let m0 = eq_any_mask_avx2(avx2, set, load_chunk(b0));
+    let m1 = eq_any_mask_avx2(avx2, set, load_chunk(b1));
+    let m2 = eq_any_mask_avx2(avx2, set, load_chunk(b2));
+    let m3 = eq_any_mask_avx2(avx2, set, load_chunk(b3));
+    if movemask(_mm256_or_si256(
+      _mm256_or_si256(m0, m1),
+      _mm256_or_si256(m2, m3),
+    )) != 0
+    {
+      let base = b0.as_ptr().addr().wrapping_sub(base_addr);
+      let k0 = movemask(m0);
+      if k0 != 0 {
+        return Some(base + k0.trailing_zeros() as usize);
+      }
+      let k1 = movemask(m1);
+      if k1 != 0 {
+        return Some(base + CHUNK + k1.trailing_zeros() as usize);
+      }
+      let k2 = movemask(m2);
+      if k2 != 0 {
+        return Some(base + 2 * CHUNK + k2.trailing_zeros() as usize);
+      }
+      let k3 = movemask(m3);
+      return Some(base + 3 * CHUNK + k3.trailing_zeros() as usize);
+    }
+  }
+
+  for b in rest {
+    let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(b)));
+    if bits != 0 {
+      return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+    }
+  }
+
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<CHUNK>() else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(last)));
+    if bits != 0 {
+      return Some((len - CHUNK) + bits.trailing_zeros() as usize);
+    }
+  }
+  None
+}
+
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
@@ -971,80 +1243,123 @@ where
     }
   }
 
-  let (mut cur, rem) = if probe == CHUNK {
-    let Some(r) = input.get(CHUNK..) else {
+  let set = NeedleSet::of(&needles);
+  if probe != CHUNK {
+    let Some(first) = input.first_chunk::<CHUNK>() else {
       return super::cold_tail_find(input, &needles);
     };
-    (CHUNK, r)
-  } else {
-    (0usize, input)
-  };
-
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
-  let (chunks, _) = rem.as_chunks::<CHUNK>();
-  if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
-    let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(first_chunk)));
+    let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(first)));
     if bits != 0 {
-      return Some(cur + bits.trailing_zeros() as usize);
-    }
-    cur += CHUNK;
-
-    let (quads, rest) = tail_chunks.as_chunks::<4>();
-    for [b0, b1, b2, b3] in quads {
-      let m0 = eq_any_mask_avx2(avx2, set, load_chunk(b0));
-      let m1 = eq_any_mask_avx2(avx2, set, load_chunk(b1));
-      let m2 = eq_any_mask_avx2(avx2, set, load_chunk(b2));
-      let m3 = eq_any_mask_avx2(avx2, set, load_chunk(b3));
-      let combined = movemask(_mm256_or_si256(
-        _mm256_or_si256(m0, m1),
-        _mm256_or_si256(m2, m3),
-      ));
-      if combined != 0 {
-        let k0 = movemask(m0);
-        if k0 != 0 {
-          return Some(cur + k0.trailing_zeros() as usize);
-        }
-        let k1 = movemask(m1);
-        if k1 != 0 {
-          return Some(cur + CHUNK + k1.trailing_zeros() as usize);
-        }
-        let k2 = movemask(m2);
-        if k2 != 0 {
-          return Some(cur + 2 * CHUNK + k2.trailing_zeros() as usize);
-        }
-        let k3 = movemask(m3);
-        return Some(cur + 3 * CHUNK + k3.trailing_zeros() as usize);
-      }
-      cur += 4 * CHUNK;
-    }
-
-    for b in rest {
-      let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(b)));
-      if bits != 0 {
-        return Some(cur + bits.trailing_zeros() as usize);
-      }
-      cur += CHUNK;
+      return Some(bits.trailing_zeros() as usize);
     }
   }
-
-  if cur == len {
+  if len == CHUNK {
     return None;
   }
-
-  let overlap_start = len - CHUNK;
-  let Some(last) = input.last_chunk::<CHUNK>() else {
-    return super::cold_tail_find(input, &needles);
-  };
-  let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(last)));
-  let already = cur - overlap_start;
-  let scan_mask = (!0u32) << already;
-  let hit_bits = bits & scan_mask;
-  if hit_bits != 0 {
-    Some(overlap_start + hit_bits.trailing_zeros() as usize)
-  } else {
-    None
+  if len <= 2 * CHUNK {
+    let Some(last) = input.last_chunk::<CHUNK>() else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(last)));
+    return (bits != 0).then(|| (len - CHUNK) + bits.trailing_zeros() as usize);
   }
+  skip_until_long(input, needles)
+}
+
+/// Aligned 4×-unrolled AVX2 tail for [`skip_while`]. Precondition:
+/// `input.len() > 2 * CHUNK` and every byte in `input[..CHUNK]` matches
+/// `needles`.
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn skip_while_long<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
+  let avx2 = Avx2::new();
+  let len = input.len();
+  let set = NeedleSet::of(&needles);
+
+  if len <= 4 * CHUNK {
+    let (Some(front), Some(back)) = (
+      input.first_chunk::<{ 2 * CHUNK }>(),
+      input.last_chunk::<{ 2 * CHUNK }>(),
+    ) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let (Some(b1), Some(b2), Some(b3)) = (
+      front.last_chunk::<CHUNK>(),
+      back.first_chunk::<CHUNK>(),
+      back.last_chunk::<CHUNK>(),
+    ) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let m1 = eq_any_mask_avx2(avx2, set, load_chunk(b1));
+    let m2 = eq_any_mask_avx2(avx2, set, load_chunk(b2));
+    let m3 = eq_any_mask_avx2(avx2, set, load_chunk(b3));
+    if movemask(_mm256_and_si256(_mm256_and_si256(m1, m2), m3)) == !0u32 {
+      return len;
+    }
+    let k1 = movemask(m1);
+    if k1 != !0u32 {
+      return CHUNK + (!k1).trailing_zeros() as usize;
+    }
+    let k2 = movemask(m2);
+    if k2 != !0u32 {
+      return (len - 2 * CHUNK) + (!k2).trailing_zeros() as usize;
+    }
+    let k3 = movemask(m3);
+    return (len - CHUNK) + (!k3).trailing_zeros() as usize;
+  }
+
+  let base_addr = input.as_ptr().addr();
+  let align_off = CHUNK - (base_addr & (CHUNK - 1));
+  let Some(aligned) = input.get(align_off..) else {
+    return super::cold_prefix_len(input, &needles);
+  };
+  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+  let (quads, rest) = chunks.as_chunks::<4>();
+  for [b0, b1, b2, b3] in quads {
+    let m0 = eq_any_mask_avx2(avx2, set, load_chunk(b0));
+    let m1 = eq_any_mask_avx2(avx2, set, load_chunk(b1));
+    let m2 = eq_any_mask_avx2(avx2, set, load_chunk(b2));
+    let m3 = eq_any_mask_avx2(avx2, set, load_chunk(b3));
+    if movemask(_mm256_and_si256(
+      _mm256_and_si256(m0, m1),
+      _mm256_and_si256(m2, m3),
+    )) != !0u32
+    {
+      let base = b0.as_ptr().addr().wrapping_sub(base_addr);
+      let k0 = movemask(m0);
+      if k0 != !0u32 {
+        return base + (!k0).trailing_zeros() as usize;
+      }
+      let k1 = movemask(m1);
+      if k1 != !0u32 {
+        return base + CHUNK + (!k1).trailing_zeros() as usize;
+      }
+      let k2 = movemask(m2);
+      if k2 != !0u32 {
+        return base + 2 * CHUNK + (!k2).trailing_zeros() as usize;
+      }
+      let k3 = movemask(m3);
+      return base + 3 * CHUNK + (!k3).trailing_zeros() as usize;
+    }
+  }
+
+  for b in rest {
+    let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(b)));
+    if bits != !0u32 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
+    }
+  }
+
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<CHUNK>() else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(last)));
+    if bits != !0u32 {
+      return (len - CHUNK) + (!bits).trailing_zeros() as usize;
+    }
+  }
+  len
 }
 
 #[inline]
@@ -1069,78 +1384,29 @@ where
     }
   }
 
-  let (mut cur, rem) = if SHORT_NEEDLE_PROBE == CHUNK {
-    let Some(r) = input.get(CHUNK..) else {
+  let set = NeedleSet::of(&needles);
+  if SHORT_NEEDLE_PROBE != CHUNK {
+    let Some(first) = input.first_chunk::<CHUNK>() else {
       return super::cold_prefix_len(input, &needles);
     };
-    (CHUNK, r)
-  } else {
-    (0usize, input)
-  };
-
-  // The needle set, read once for every chunk this call scans.
-  let set = NeedleSet::of(&needles);
-  let (chunks, _) = rem.as_chunks::<CHUNK>();
-  if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
-    let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(first_chunk)));
+    let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(first)));
     if bits != !0u32 {
-      return cur + (!bits).trailing_zeros() as usize;
-    }
-    cur += CHUNK;
-
-    let (quads, rest) = tail_chunks.as_chunks::<4>();
-    for [b0, b1, b2, b3] in quads {
-      let m0 = eq_any_mask_avx2(avx2, set, load_chunk(b0));
-      let m1 = eq_any_mask_avx2(avx2, set, load_chunk(b1));
-      let m2 = eq_any_mask_avx2(avx2, set, load_chunk(b2));
-      let m3 = eq_any_mask_avx2(avx2, set, load_chunk(b3));
-      let combined = movemask(_mm256_and_si256(
-        _mm256_and_si256(m0, m1),
-        _mm256_and_si256(m2, m3),
-      ));
-      if combined != !0u32 {
-        let k0 = movemask(m0);
-        if k0 != !0u32 {
-          return cur + (!k0).trailing_zeros() as usize;
-        }
-        let k1 = movemask(m1);
-        if k1 != !0u32 {
-          return cur + CHUNK + (!k1).trailing_zeros() as usize;
-        }
-        let k2 = movemask(m2);
-        if k2 != !0u32 {
-          return cur + 2 * CHUNK + (!k2).trailing_zeros() as usize;
-        }
-        let k3 = movemask(m3);
-        return cur + 3 * CHUNK + (!k3).trailing_zeros() as usize;
-      }
-      cur += 4 * CHUNK;
-    }
-
-    for b in rest {
-      let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(b)));
-      if bits != !0u32 {
-        return cur + (!bits).trailing_zeros() as usize;
-      }
-      cur += CHUNK;
+      return (!bits).trailing_zeros() as usize;
     }
   }
-
-  if cur == len {
+  if len == CHUNK {
     return len;
   }
-
-  let overlap_start = len - CHUNK;
-  let Some(last) = input.last_chunk::<CHUNK>() else {
-    return super::cold_prefix_len(input, &needles);
-  };
-  let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(last)));
-  let already = cur - overlap_start;
-  let scan_mask = (!0u32) << already;
-  let non_match = (!bits) & scan_mask;
-  if non_match != 0 {
-    overlap_start + non_match.trailing_zeros() as usize
-  } else {
-    len
+  if len <= 2 * CHUNK {
+    let Some(last) = input.last_chunk::<CHUNK>() else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let bits = movemask(eq_any_mask_avx2(avx2, set, load_chunk(last)));
+    return if bits != !0u32 {
+      (len - CHUNK) + (!bits).trailing_zeros() as usize
+    } else {
+      len
+    };
   }
+  skip_while_long(input, needles)
 }

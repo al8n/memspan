@@ -135,6 +135,13 @@ pub(crate) fn vtstq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
   unsafe { arch::vtstq_u8(a, b) }
 }
 
+/// `vmaxvq_u8`: horizontal unsigned maximum across all 16 byte lanes.
+#[inline(always)]
+pub(crate) fn vmaxvq_u8(a: uint8x16_t) -> u8 {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vmaxvq_u8(a) }
+}
+
 /// `vsubq_u8`: lane-wise wrapping subtraction.
 #[inline(always)]
 pub(crate) fn vsubq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
