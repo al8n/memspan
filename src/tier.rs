@@ -374,10 +374,16 @@ impl Tier {
     Proven(self.0 as u8)
   }
 
-  /// This tier's kind, for the unit tests.
-  #[cfg(test)]
-  const fn select(self) -> Kind {
+  /// This tier's kind, for [`Tier::dispatch`] and unit tests.
+  #[inline(always)]
+  pub(crate) const fn select(self) -> Kind {
     self.0
+  }
+
+  /// Wraps a [`Kind`] whose target features have already been proved.
+  #[inline(always)]
+  pub(crate) const fn from_kind(kind: Kind) -> Tier {
+    Tier(kind)
   }
 }
 

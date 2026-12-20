@@ -476,7 +476,7 @@ pub(crate) const fn table_min(default: usize) -> usize {
 /// tier: the word search where it fits the needle set and the input is long
 /// enough, else the set's own byte loop.
 #[inline(always)]
-fn scalar_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+pub(crate) fn scalar_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   // The length first: a short input never reads the set's metadata (14bebe5).
   if input.len() >= swar::MIN_LEN {
     let set = NeedleSet::of(&needles);
@@ -602,7 +602,7 @@ fn dispatch_skip_while_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd) ->
 }
 
 #[inline]
-fn count_matches_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
+pub(crate) fn count_matches_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   input
     .iter()
     .filter(|&&b| needles.tail_find(core::slice::from_ref(&b)).is_some())
@@ -610,7 +610,7 @@ fn count_matches_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
 }
 
 #[inline]
-fn find_last_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+pub(crate) fn find_last_scalar<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   let mut last = None;
   for (i, &b) in input.iter().enumerate() {
     if needles.tail_find(core::slice::from_ref(&b)).is_some() {

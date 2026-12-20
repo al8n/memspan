@@ -36,7 +36,7 @@
 
 use std::process::ExitCode;
 
-use memspan::{Class, ClassSpec, Tier};
+use memspan::{Class, ClassSpec, Scanner, Tier, WithTier};
 
 /// One shim: `#[no_panic]` in a release build, never inlined, and its answer
 /// through `black_box`, so the call to it cannot be deleted.
@@ -102,6 +102,8 @@ macro_rules! shims {
       $($(stringify!($needle_shim),)*)*
       $(stringify!($prefix_shim),)*
       $(stringify!($class_shim),)*
+      "shim_dispatch_header_loop",
+      "shim_dispatch_all_classes",
     ];
 
     /// Calls every shim once, each argument through `black_box`, and returns
@@ -127,6 +129,16 @@ macro_rules! shims {
             ::std::hint::black_box(input),
           )),
         )*
+        Answer::code(shim_dispatch_header_loop(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+          ::std::hint::black_box(SLICE),
+        )),
+        Answer::code(shim_dispatch_all_classes(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+          ::std::hint::black_box(SLICE),
+        )),
       ]
     }
   };
@@ -243,6 +255,121 @@ shims! {
   }
 }
 
+struct DispatchHeaderLoop<'a> {
+  input: &'a [u8],
+  slice_needles: &'a [u8],
+}
+
+impl WithTier for DispatchHeaderLoop<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let mut acc = 0usize;
+    let mut rest = self.input;
+    let mut steps = 0usize;
+    while !rest.is_empty() && steps < 32 {
+      steps += 1;
+      let tchar = scan.skip_tchar(rest);
+      let fc = scan.skip_field_content(rest);
+      let u1 = scan.skip_until(rest, b':').unwrap_or(rest.len());
+      let u4 = scan.skip_until(rest, *b"\r\n:;").unwrap_or(rest.len());
+      let us = scan
+        .skip_until(rest, self.slice_needles)
+        .unwrap_or(rest.len());
+      let w2 = scan.skip_while(rest, *b" \t");
+      let ws = scan.skip_while(rest, self.slice_needles);
+      let non_ascii = scan
+        .skip_until_or_non_ascii(rest, *b"\"\\")
+        .unwrap_or(rest.len());
+      let ascii_only = scan.skip_until_or_non_ascii(rest, []).unwrap_or(rest.len());
+      let ascii = scan.skip_ascii(rest);
+      let wc = scan.skip_while_class::<ShimClass>(rest);
+      let uc = scan
+        .skip_until_class::<ShimClass>(rest)
+        .unwrap_or(rest.len());
+      let cnt = scan.count_matches(rest, *b"\"\\");
+      let last = scan.find_last(rest, self.slice_needles).unwrap_or(0);
+      acc = acc
+        .wrapping_add(tchar)
+        .wrapping_add(fc)
+        .wrapping_add(u1)
+        .wrapping_add(u4)
+        .wrapping_add(us)
+        .wrapping_add(w2)
+        .wrapping_add(ws)
+        .wrapping_add(non_ascii)
+        .wrapping_add(ascii_only)
+        .wrapping_add(ascii)
+        .wrapping_add(wc)
+        .wrapping_add(uc)
+        .wrapping_add(cnt)
+        .wrapping_add(last);
+      let adv = u4.saturating_add(1);
+      let Some(next) = rest.get(adv..) else {
+        break;
+      };
+      rest = next;
+    }
+    acc
+  }
+}
+
+struct DispatchAllClasses<'a> {
+  input: &'a [u8],
+  slice_needles: &'a [u8],
+}
+
+impl WithTier for DispatchAllClasses<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let i = self.input;
+    scan
+      .skip_binary(i)
+      .wrapping_add(scan.skip_digits(i))
+      .wrapping_add(scan.skip_hex_digits(i))
+      .wrapping_add(scan.skip_octal_digits(i))
+      .wrapping_add(scan.skip_whitespace(i))
+      .wrapping_add(scan.skip_alpha(i))
+      .wrapping_add(scan.skip_alphanumeric(i))
+      .wrapping_add(scan.skip_ident_start(i))
+      .wrapping_add(scan.skip_ident(i))
+      .wrapping_add(scan.skip_lower(i))
+      .wrapping_add(scan.skip_upper(i))
+      .wrapping_add(scan.skip_non_ascii(i))
+      .wrapping_add(scan.skip_ascii_graphic(i))
+      .wrapping_add(scan.skip_ascii_control(i))
+      .wrapping_add(scan.skip_until_newline(i))
+      .wrapping_add(usize::from(scan.contains_any(i, self.slice_needles)))
+      .wrapping_add(scan.skip_while_class::<UniversalClass>(i))
+      .wrapping_add(
+        scan
+          .skip_until_class::<UniversalClass>(i)
+          .unwrap_or(usize::MAX),
+      )
+  }
+}
+
+shim! {
+  fn shim_dispatch_header_loop(tier: Tier, input: &[u8], slice_needles: &[u8]) -> usize {
+    tier.dispatch(DispatchHeaderLoop {
+      input,
+      slice_needles,
+    })
+  }
+}
+
+shim! {
+  fn shim_dispatch_all_classes(tier: Tier, input: &[u8], slice_needles: &[u8]) -> usize {
+    tier.dispatch(DispatchAllClasses {
+      input,
+      slice_needles,
+    })
+  }
+}
+
 #[cfg(feature = "lie")]
 shim! {
   /// MUST NOT LINK in a release build: indexing a slice whose length the
@@ -295,6 +422,121 @@ fn main() -> ExitCode {
       println!("{name}");
     }
     return ExitCode::SUCCESS;
+  }
+
+  struct DispatchHeaderLoop<'a> {
+    input: &'a [u8],
+    slice_needles: &'a [u8],
+  }
+
+  impl WithTier for DispatchHeaderLoop<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn call<S: Scanner>(self, scan: S) -> usize {
+      let mut acc = 0usize;
+      let mut rest = self.input;
+      let mut steps = 0usize;
+      while !rest.is_empty() && steps < 32 {
+        steps += 1;
+        let tchar = scan.skip_tchar(rest);
+        let fc = scan.skip_field_content(rest);
+        let u1 = scan.skip_until(rest, b':').unwrap_or(rest.len());
+        let u4 = scan.skip_until(rest, *b"\r\n:;").unwrap_or(rest.len());
+        let us = scan
+          .skip_until(rest, self.slice_needles)
+          .unwrap_or(rest.len());
+        let w2 = scan.skip_while(rest, *b" \t");
+        let ws = scan.skip_while(rest, self.slice_needles);
+        let non_ascii = scan
+          .skip_until_or_non_ascii(rest, *b"\"\\")
+          .unwrap_or(rest.len());
+        let ascii_only = scan.skip_until_or_non_ascii(rest, []).unwrap_or(rest.len());
+        let ascii = scan.skip_ascii(rest);
+        let wc = scan.skip_while_class::<ShimClass>(rest);
+        let uc = scan
+          .skip_until_class::<ShimClass>(rest)
+          .unwrap_or(rest.len());
+        let cnt = scan.count_matches(rest, *b"\"\\");
+        let last = scan.find_last(rest, self.slice_needles).unwrap_or(0);
+        acc = acc
+          .wrapping_add(tchar)
+          .wrapping_add(fc)
+          .wrapping_add(u1)
+          .wrapping_add(u4)
+          .wrapping_add(us)
+          .wrapping_add(w2)
+          .wrapping_add(ws)
+          .wrapping_add(non_ascii)
+          .wrapping_add(ascii_only)
+          .wrapping_add(ascii)
+          .wrapping_add(wc)
+          .wrapping_add(uc)
+          .wrapping_add(cnt)
+          .wrapping_add(last);
+        let adv = u4.saturating_add(1);
+        let Some(next) = rest.get(adv..) else {
+          break;
+        };
+        rest = next;
+      }
+      acc
+    }
+  }
+
+  struct DispatchAllClasses<'a> {
+    input: &'a [u8],
+    slice_needles: &'a [u8],
+  }
+
+  impl WithTier for DispatchAllClasses<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn call<S: Scanner>(self, scan: S) -> usize {
+      let i = self.input;
+      scan
+        .skip_binary(i)
+        .wrapping_add(scan.skip_digits(i))
+        .wrapping_add(scan.skip_hex_digits(i))
+        .wrapping_add(scan.skip_octal_digits(i))
+        .wrapping_add(scan.skip_whitespace(i))
+        .wrapping_add(scan.skip_alpha(i))
+        .wrapping_add(scan.skip_alphanumeric(i))
+        .wrapping_add(scan.skip_ident_start(i))
+        .wrapping_add(scan.skip_ident(i))
+        .wrapping_add(scan.skip_lower(i))
+        .wrapping_add(scan.skip_upper(i))
+        .wrapping_add(scan.skip_non_ascii(i))
+        .wrapping_add(scan.skip_ascii_graphic(i))
+        .wrapping_add(scan.skip_ascii_control(i))
+        .wrapping_add(scan.skip_until_newline(i))
+        .wrapping_add(usize::from(scan.contains_any(i, self.slice_needles)))
+        .wrapping_add(scan.skip_while_class::<UniversalClass>(i))
+        .wrapping_add(
+          scan
+            .skip_until_class::<UniversalClass>(i)
+            .unwrap_or(usize::MAX),
+        )
+    }
+  }
+
+  shim! {
+    fn shim_dispatch_header_loop(tier: Tier, input: &[u8], slice_needles: &[u8]) -> usize {
+      tier.dispatch(DispatchHeaderLoop {
+        input,
+        slice_needles,
+      })
+    }
+  }
+
+  shim! {
+    fn shim_dispatch_all_classes(tier: Tier, input: &[u8], slice_needles: &[u8]) -> usize {
+      tier.dispatch(DispatchAllClasses {
+        input,
+        slice_needles,
+      })
+    }
   }
 
   #[cfg(feature = "lie")]

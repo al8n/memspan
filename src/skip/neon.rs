@@ -436,7 +436,7 @@ macro_rules! skip_ascii_class {
   (skip_ascii, $prefix_len:ident) => {
     #[inline(always)]
     #[cfg(target_feature = "neon")]
-    pub(super) fn skip_ascii(input: &[u8]) -> usize {
+    pub(crate) fn skip_ascii(input: &[u8]) -> usize {
       const PROBE: usize = if super::CLASS_PROBE_OVERRIDE == 0 {
         0
       } else {
@@ -533,14 +533,14 @@ macro_rules! skip_ascii_class {
   ($name:ident, $prefix_len:ident, $mask:ident) => {
     #[inline(always)]
     #[cfg(target_feature = "neon")]
-    pub(super) fn $name(input: &[u8]) -> usize {
+    pub(crate) fn $name(input: &[u8]) -> usize {
       skip_ascii_class!(@while input, super::$prefix_len, $mask; true)
     }
   };
   (generic_while $name:ident) => {
     #[inline(always)]
     #[cfg(target_feature = "neon")]
-    pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> usize {
+    pub(crate) fn $name<C: crate::ClassSpec>(input: &[u8]) -> usize {
       if C::TABLE.use_table(C::COST, TABLE_MIN, TABLE_MIN_UNIVERSAL) {
         let len = input.len();
         if len < NEON_CHUNK_SIZE {
@@ -642,7 +642,7 @@ macro_rules! skip_ascii_class {
   (generic_until $name:ident) => {
     #[inline(always)]
     #[cfg(target_feature = "neon")]
-    pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
+    pub(crate) fn $name<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
       if C::TABLE.use_table(C::COST, TABLE_MIN, TABLE_MIN_UNIVERSAL) {
         let len = input.len();
         if len < NEON_CHUNK_SIZE {
@@ -1016,7 +1016,7 @@ skip_ascii_class!(
 
 #[inline(always)]
 #[cfg(target_feature = "neon")]
-pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
+pub(crate) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
@@ -1065,7 +1065,7 @@ where
 
 #[inline(always)]
 #[cfg(target_feature = "neon")]
-pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
+pub(crate) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
@@ -1141,7 +1141,7 @@ where
 
 #[inline(always)]
 #[cfg(target_feature = "neon")]
-pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
+pub(crate) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
@@ -1278,7 +1278,7 @@ where
 
 #[inline(always)]
 #[cfg(target_feature = "neon")]
-pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
+pub(crate) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {

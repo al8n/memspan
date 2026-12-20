@@ -99,6 +99,7 @@ EXPECTED_COUNTS: dict[str, tuple[dict[str, int], dict[str, int]]] = {
     "src/skip/avx2.rs": ({"v3": 28}, {}),
     "src/skip/avx512.rs": ({"il": 27}, {}),
     "src/needles/arch/x86.rs": ({"sse2": 1, "v3": 3, "il": 3}, {}),
+    "src/scope.rs": ({"sse2": 2, "v3": 2, "il": 2}, {}),
     "src/skip/sse2.rs": ({"sse2": 26, "v3": 3}, {"sse2": 14}),
 }
 
@@ -867,7 +868,7 @@ def selftest(repo_root: pathlib.Path, rustc: str) -> None:
         avx2_p = root / "src" / "skip" / "avx2.rs"
         v3_lit = parse_file_target_features(avx2_p)[0][0]
         v3_lit_aes = v3_lit + ",aes"
-        for rel in ("src/skip/avx2.rs", "src/skip/sse2.rs", "src/needles/arch/x86.rs"):
+        for rel in ("src/skip/avx2.rs", "src/skip/sse2.rs", "src/needles/arch/x86.rs", "src/scope.rs"):
             fp = root / rel
             ft = fp.read_text(encoding="utf-8")
             fp.write_text(ft.replace(f'"{v3_lit}"', f'"{v3_lit_aes}"'), encoding="utf-8")

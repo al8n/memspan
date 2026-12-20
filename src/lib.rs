@@ -20,6 +20,9 @@ mod needles;
 mod tier;
 pub use tier::{Tier, TierKind};
 
+mod scope;
+pub use scope::{Scanner, WithTier, dispatch};
+
 mod class;
 pub use class::{Class, ClassSpec};
 
