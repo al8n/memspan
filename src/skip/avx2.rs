@@ -272,6 +272,67 @@ fn load_chunk(bytes: &[u8; CHUNK]) -> __m256i {
 
 // ── skip_ascii_class macro ───────────────────────────────────────────────────
 
+/// Aligned 4×-unrolled AVX2 tail for [`skip_ascii`] on inputs longer than
+/// `4 * CHUNK` bytes.
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn skip_ascii_long<const CHECK_FIRST: bool>(input: &[u8]) -> usize {
+  if CHECK_FIRST {
+    let Some(first) = input.first_chunk::<CHUNK>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let bits = movemask(load_chunk(first));
+    if bits != 0 {
+      return bits.trailing_zeros() as usize;
+    }
+  }
+
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let align_off = CHUNK - (base_addr & (CHUNK - 1));
+  let Some(aligned) = input.get(align_off..) else {
+    return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+  };
+  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+  let (quads, rem) = chunks.as_chunks::<4>();
+  for quad @ [b0, b1, b2, b3] in quads {
+    if movemask(_mm256_or_si256(
+      _mm256_or_si256(load_chunk(b0), load_chunk(b1)),
+      _mm256_or_si256(load_chunk(b2), load_chunk(b3)),
+    )) != 0
+    {
+      for b in quad {
+        let bits = movemask(load_chunk(b));
+        if bits != 0 {
+          return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+        }
+      }
+    }
+  }
+  if !rem.is_empty() || !tail.is_empty() {
+    let Some(last) = input.last_chunk::<{ 4 * CHUNK }>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let (lc, _) = last.as_chunks::<CHUNK>();
+    let Some(quad @ [b0, b1, b2, b3]) = lc.first_chunk::<4>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    if movemask(_mm256_or_si256(
+      _mm256_or_si256(load_chunk(b0), load_chunk(b1)),
+      _mm256_or_si256(load_chunk(b2), load_chunk(b3)),
+    )) != 0
+    {
+      for b in quad {
+        let bits = movemask(load_chunk(b));
+        if bits != 0 {
+          return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+        }
+      }
+    }
+  }
+  len
+}
+
 macro_rules! skip_ascii_class {
   (skip_ascii, $prefix_len:ident) => {
     #[inline]
@@ -310,16 +371,6 @@ macro_rules! skip_ascii_class {
             len
           };
         }
-      } else if len == CHUNK {
-        let Some(first) = input.first_chunk::<CHUNK>() else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let bits = movemask(load_chunk(first));
-        return if bits != 0 {
-          bits.trailing_zeros() as usize
-        } else {
-          len
-        };
       }
       if len <= 2 * CHUNK {
         let (Some(b0), Some(b1)) = (input.first_chunk::<CHUNK>(), input.last_chunk::<CHUNK>())
@@ -371,46 +422,11 @@ macro_rules! skip_ascii_class {
         }
         return (len - CHUNK) + movemask(load_chunk(b3)).trailing_zeros() as usize;
       }
-
-      let base_addr = input.as_ptr().addr();
-      let (chunks, tail) = input.as_chunks::<CHUNK>();
-      let (quads, rem) = chunks.as_chunks::<4>();
-      for quad @ [b0, b1, b2, b3] in quads {
-        if movemask(_mm256_or_si256(
-          _mm256_or_si256(load_chunk(b0), load_chunk(b1)),
-          _mm256_or_si256(load_chunk(b2), load_chunk(b3)),
-        )) != 0
-        {
-          for b in quad {
-            let bits = movemask(load_chunk(b));
-            if bits != 0 {
-              return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
-            }
-          }
-        }
+      if PROBE == CHUNK {
+        skip_ascii_long::<false>(input)
+      } else {
+        skip_ascii_long::<true>(input)
       }
-      if !rem.is_empty() || !tail.is_empty() {
-        let Some(last) = input.last_chunk::<{ 4 * CHUNK }>() else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let (lc, _) = last.as_chunks::<CHUNK>();
-        let Some(quad @ [b0, b1, b2, b3]) = lc.first_chunk::<4>() else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        if movemask(_mm256_or_si256(
-          _mm256_or_si256(load_chunk(b0), load_chunk(b1)),
-          _mm256_or_si256(load_chunk(b2), load_chunk(b3)),
-        )) != 0
-        {
-          for b in quad {
-            let bits = movemask(load_chunk(b));
-            if bits != 0 {
-              return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
-            }
-          }
-        }
-      }
-      len
     }
   };
   ($name:ident, $prefix_len:ident, $mask:ident) => {

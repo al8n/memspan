@@ -96,10 +96,10 @@ RUST_TO_CPUINFO: dict[str, str] = {
 #
 # Each entry is (expected_direct_attr_counts, expected_macro_arg_counts).
 EXPECTED_COUNTS: dict[str, tuple[dict[str, int], dict[str, int]]] = {
-    "src/skip/avx2.rs": ({"v3": 27}, {}),
-    "src/skip/avx512.rs": ({"il": 26}, {}),
+    "src/skip/avx2.rs": ({"v3": 28}, {}),
+    "src/skip/avx512.rs": ({"il": 27}, {}),
     "src/needles/arch/x86.rs": ({"sse2": 2, "v3": 4, "il": 5}, {}),
-    "src/skip/sse2.rs": ({"sse2": 25, "v3": 3}, {"sse2": 14}),
+    "src/skip/sse2.rs": ({"sse2": 26, "v3": 3}, {"sse2": 14}),
 }
 
 V3_SUPERSET_CPUS = ("x86-64-v3",)

@@ -150,13 +150,6 @@ pub(crate) fn vpmaxq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
   unsafe { arch::vpmaxq_u8(a, b) }
 }
 
-/// `vpminq_u8`: pairwise unsigned minimum of adjacent bytes across two vectors.
-#[inline(always)]
-pub(crate) fn vpminq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
-  // SAFETY: NEON is on for the whole build (this module's cfg).
-  unsafe { arch::vpminq_u8(a, b) }
-}
-
 /// `vreinterpretq_u64_u8`: the same 128 bits, as two `u64` lanes.
 #[inline(always)]
 pub(crate) fn vreinterpretq_u64_u8(a: uint8x16_t) -> uint64x2_t {

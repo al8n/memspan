@@ -3,7 +3,7 @@ use core::arch::aarch64::{uint8x16_t, uint8x16x2_t};
 use crate::class::table::{ClassTable, TableForm, UNIVERSAL_BIT_MASK};
 use crate::neon_safe::{
   load_chunk, load_table, vandq_u8, vceqq_u8, vcltq_u8, vcltzq_s8, vdupq_n_u8, vget_lane_u64,
-  vgetq_lane_u64, vorrq_u8, vpmaxq_u8, vpminq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_u64_u8,
+  vgetq_lane_u64, vorrq_u8, vpmaxq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_u64_u8,
   vreinterpretq_s8_u8, vreinterpretq_u16_u8, vreinterpretq_u64_u8, vshrn_n_u16, vshrq_n_u8,
   vsubq_u8, vtstq_u8,
 };
@@ -321,8 +321,115 @@ fn any_nonzero(v: uint8x16_t) -> bool {
 /// Returns `true` iff any lane of a `0x00`/`0xFF` mask vector is `0x00`.
 #[inline(always)]
 fn any_zero(v: uint8x16_t) -> bool {
-  let min_pairs = vpminq_u8(v, v);
-  vgetq_lane_u64::<0>(vreinterpretq_u64_u8(min_pairs)) != u64::MAX
+  !nibble_mask(v) != 0
+}
+
+/// Aligned 8×-unrolled NEON tail for [`skip_ascii`] on inputs longer than
+/// `4 * NEON_CHUNK_SIZE` bytes.
+#[inline]
+#[cfg(target_feature = "neon")]
+fn skip_ascii_long<const CHECK_FIRST: bool>(input: &[u8]) -> usize {
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  if len < 8 * NEON_CHUNK_SIZE {
+    let (Some(front), Some(back)) = (
+      input.first_chunk::<{ 4 * NEON_CHUNK_SIZE }>(),
+      input.last_chunk::<{ 4 * NEON_CHUNK_SIZE }>(),
+    ) else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let (fc, _) = front.as_chunks::<NEON_CHUNK_SIZE>();
+    let (bc, _) = back.as_chunks::<NEON_CHUNK_SIZE>();
+    let (Some(q0 @ [a0, a1, a2, a3]), Some(q1 @ [b0, b1, b2, b3])) =
+      (fc.first_chunk::<4>(), bc.first_chunk::<4>())
+    else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    if any_non_ascii(vorrq_u8(
+      vorrq_u8(load_chunk(a0), load_chunk(a1)),
+      vorrq_u8(load_chunk(a2), load_chunk(a3)),
+    )) {
+      for b in q0 {
+        let c = load_chunk(b);
+        if any_non_ascii(c) {
+          return b.as_ptr().addr().wrapping_sub(base_addr) + first_non_ascii_lane(c);
+        }
+      }
+    }
+    if any_non_ascii(vorrq_u8(
+      vorrq_u8(load_chunk(b0), load_chunk(b1)),
+      vorrq_u8(load_chunk(b2), load_chunk(b3)),
+    )) {
+      for b in q1 {
+        let c = load_chunk(b);
+        if any_non_ascii(c) {
+          return b.as_ptr().addr().wrapping_sub(base_addr) + first_non_ascii_lane(c);
+        }
+      }
+    }
+    return len;
+  }
+
+  if CHECK_FIRST {
+    let Some(first) = input.first_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let c0 = load_chunk(first);
+    if any_non_ascii(c0) {
+      return first_non_ascii_lane(c0);
+    }
+  }
+
+  let align_off = NEON_CHUNK_SIZE - (base_addr & (NEON_CHUNK_SIZE - 1));
+  let Some(aligned) = input.get(align_off..) else {
+    return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+  };
+  let (chunks, tail) = aligned.as_chunks::<NEON_CHUNK_SIZE>();
+  let (octs, rem) = chunks.as_chunks::<8>();
+  for oct @ [b0, b1, b2, b3, b4, b5, b6, b7] in octs {
+    let lo = vorrq_u8(
+      vorrq_u8(load_chunk(b0), load_chunk(b1)),
+      vorrq_u8(load_chunk(b2), load_chunk(b3)),
+    );
+    let hi = vorrq_u8(
+      vorrq_u8(load_chunk(b4), load_chunk(b5)),
+      vorrq_u8(load_chunk(b6), load_chunk(b7)),
+    );
+    if any_non_ascii(vorrq_u8(lo, hi)) {
+      for b in oct {
+        let c = load_chunk(b);
+        if any_non_ascii(c) {
+          return b.as_ptr().addr().wrapping_sub(base_addr) + first_non_ascii_lane(c);
+        }
+      }
+    }
+  }
+  if !rem.is_empty() || !tail.is_empty() {
+    let Some(last) = input.last_chunk::<{ 8 * NEON_CHUNK_SIZE }>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let (lc, _) = last.as_chunks::<NEON_CHUNK_SIZE>();
+    let Some(oct @ [b0, b1, b2, b3, b4, b5, b6, b7]) = lc.first_chunk::<8>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let lo = vorrq_u8(
+      vorrq_u8(load_chunk(b0), load_chunk(b1)),
+      vorrq_u8(load_chunk(b2), load_chunk(b3)),
+    );
+    let hi = vorrq_u8(
+      vorrq_u8(load_chunk(b4), load_chunk(b5)),
+      vorrq_u8(load_chunk(b6), load_chunk(b7)),
+    );
+    if any_non_ascii(vorrq_u8(lo, hi)) {
+      for b in oct {
+        let c = load_chunk(b);
+        if any_non_ascii(c) {
+          return b.as_ptr().addr().wrapping_sub(base_addr) + first_non_ascii_lane(c);
+        }
+      }
+    }
+  }
+  len
 }
 
 macro_rules! skip_ascii_class {
@@ -363,16 +470,6 @@ macro_rules! skip_ascii_class {
             len
           };
         }
-      } else if len == NEON_CHUNK_SIZE {
-        let Some(first) = input.first_chunk::<NEON_CHUNK_SIZE>() else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let c = load_chunk(first);
-        return if any_non_ascii(c) {
-          first_non_ascii_lane(c)
-        } else {
-          len
-        };
       }
       if len <= 2 * NEON_CHUNK_SIZE {
         let (Some(b0), Some(b1)) = (
@@ -426,92 +523,11 @@ macro_rules! skip_ascii_class {
         }
         return (len - NEON_CHUNK_SIZE) + first_non_ascii_lane(load_chunk(b3));
       }
-      let base_addr = input.as_ptr().addr();
-      if len < 8 * NEON_CHUNK_SIZE {
-        let (Some(front), Some(back)) = (
-          input.first_chunk::<{ 4 * NEON_CHUNK_SIZE }>(),
-          input.last_chunk::<{ 4 * NEON_CHUNK_SIZE }>(),
-        ) else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let (fc, _) = front.as_chunks::<NEON_CHUNK_SIZE>();
-        let (bc, _) = back.as_chunks::<NEON_CHUNK_SIZE>();
-        let (Some(q0 @ [a0, a1, a2, a3]), Some(q1 @ [b0, b1, b2, b3])) =
-          (fc.first_chunk::<4>(), bc.first_chunk::<4>())
-        else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        if any_non_ascii(vorrq_u8(
-          vorrq_u8(load_chunk(a0), load_chunk(a1)),
-          vorrq_u8(load_chunk(a2), load_chunk(a3)),
-        )) {
-          for b in q0 {
-            let c = load_chunk(b);
-            if any_non_ascii(c) {
-              return b.as_ptr().addr().wrapping_sub(base_addr) + first_non_ascii_lane(c);
-            }
-          }
-        }
-        if any_non_ascii(vorrq_u8(
-          vorrq_u8(load_chunk(b0), load_chunk(b1)),
-          vorrq_u8(load_chunk(b2), load_chunk(b3)),
-        )) {
-          for b in q1 {
-            let c = load_chunk(b);
-            if any_non_ascii(c) {
-              return b.as_ptr().addr().wrapping_sub(base_addr) + first_non_ascii_lane(c);
-            }
-          }
-        }
-        return len;
+      if PROBE == NEON_CHUNK_SIZE {
+        skip_ascii_long::<false>(input)
+      } else {
+        skip_ascii_long::<true>(input)
       }
-
-      let (chunks, tail) = input.as_chunks::<NEON_CHUNK_SIZE>();
-      let (octs, rem) = chunks.as_chunks::<8>();
-      for oct @ [b0, b1, b2, b3, b4, b5, b6, b7] in octs {
-        let lo = vorrq_u8(
-          vorrq_u8(load_chunk(b0), load_chunk(b1)),
-          vorrq_u8(load_chunk(b2), load_chunk(b3)),
-        );
-        let hi = vorrq_u8(
-          vorrq_u8(load_chunk(b4), load_chunk(b5)),
-          vorrq_u8(load_chunk(b6), load_chunk(b7)),
-        );
-        if any_non_ascii(vorrq_u8(lo, hi)) {
-          for b in oct {
-            let c = load_chunk(b);
-            if any_non_ascii(c) {
-              return b.as_ptr().addr().wrapping_sub(base_addr) + first_non_ascii_lane(c);
-            }
-          }
-        }
-      }
-      if !rem.is_empty() || !tail.is_empty() {
-        let Some(last) = input.last_chunk::<{ 8 * NEON_CHUNK_SIZE }>() else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let (lc, _) = last.as_chunks::<NEON_CHUNK_SIZE>();
-        let Some(oct @ [b0, b1, b2, b3, b4, b5, b6, b7]) = lc.first_chunk::<8>() else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let lo = vorrq_u8(
-          vorrq_u8(load_chunk(b0), load_chunk(b1)),
-          vorrq_u8(load_chunk(b2), load_chunk(b3)),
-        );
-        let hi = vorrq_u8(
-          vorrq_u8(load_chunk(b4), load_chunk(b5)),
-          vorrq_u8(load_chunk(b6), load_chunk(b7)),
-        );
-        if any_non_ascii(vorrq_u8(lo, hi)) {
-          for b in oct {
-            let c = load_chunk(b);
-            if any_non_ascii(c) {
-              return b.as_ptr().addr().wrapping_sub(base_addr) + first_non_ascii_lane(c);
-            }
-          }
-        }
-      }
-      len
     }
   };
   ($name:ident, $prefix_len:ident, $mask:ident) => {

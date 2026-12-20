@@ -284,6 +284,69 @@ fn load_chunk(bytes: &[u8; CHUNK]) -> __m512i {
   unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) }
 }
 
+/// Cache-line-aligned 4×-unrolled AVX-512 tail for [`skip_ascii`] on inputs
+/// longer than `4 * CHUNK` bytes.
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn skip_ascii_long<const CHECK_FIRST: bool>(input: &[u8]) -> usize {
+  if CHECK_FIRST {
+    let Some(first) = input.first_chunk::<CHUNK>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let bits = _mm512_movepi8_mask(load_chunk(first));
+    if bits != 0 {
+      return bits.trailing_zeros() as usize;
+    }
+  }
+
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let align_off = CHUNK - (base_addr & (CHUNK - 1));
+  let Some(aligned) = input.get(align_off..) else {
+    return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+  };
+  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+  let (quads, rem) = chunks.as_chunks::<4>();
+  for quad @ [b0, b1, b2, b3] in quads {
+    if _mm512_movepi8_mask(_mm512_or_si512(
+      _mm512_or_si512(load_chunk(b0), load_chunk(b1)),
+      _mm512_or_si512(load_chunk(b2), load_chunk(b3)),
+    )) != 0
+    {
+      for b in quad {
+        let bits = _mm512_movepi8_mask(load_chunk(b));
+        if bits != 0 {
+          return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+        }
+      }
+    }
+  }
+  if !rem.is_empty() || !tail.is_empty() {
+    let Some(last) = input.last_chunk::<{ 4 * CHUNK }>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let (lc, _) = last.as_chunks::<CHUNK>();
+    let Some(quad @ [b0, b1, b2, b3]) = lc.first_chunk::<4>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    if _mm512_movepi8_mask(_mm512_or_si512(
+      _mm512_or_si512(load_chunk(b0), load_chunk(b1)),
+      _mm512_or_si512(load_chunk(b2), load_chunk(b3)),
+    )) != 0
+    {
+      for b in quad {
+        let bits = _mm512_movepi8_mask(load_chunk(b));
+        if bits != 0 {
+          return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+        }
+      }
+    }
+  }
+  len
+}
+
 macro_rules! skip_ascii_class {
   (skip_ascii, $prefix_len:ident) => {
     #[inline]
@@ -383,46 +446,11 @@ macro_rules! skip_ascii_class {
         }
         return (len - CHUNK) + _mm512_movepi8_mask(load_chunk(b3)).trailing_zeros() as usize;
       }
-
-      let base_addr = input.as_ptr().addr();
-      let (chunks, tail) = input.as_chunks::<CHUNK>();
-      let (quads, rem) = chunks.as_chunks::<4>();
-      for quad @ [b0, b1, b2, b3] in quads {
-        if _mm512_movepi8_mask(_mm512_or_si512(
-          _mm512_or_si512(load_chunk(b0), load_chunk(b1)),
-          _mm512_or_si512(load_chunk(b2), load_chunk(b3)),
-        )) != 0
-        {
-          for b in quad {
-            let bits = _mm512_movepi8_mask(load_chunk(b));
-            if bits != 0 {
-              return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
-            }
-          }
-        }
+      if PROBE == CHUNK {
+        skip_ascii_long::<false>(input)
+      } else {
+        skip_ascii_long::<true>(input)
       }
-      if !rem.is_empty() || !tail.is_empty() {
-        let Some(last) = input.last_chunk::<{ 4 * CHUNK }>() else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        let (lc, _) = last.as_chunks::<CHUNK>();
-        let Some(quad @ [b0, b1, b2, b3]) = lc.first_chunk::<4>() else {
-          return super::cold_prefix_len_with(input, super::$prefix_len);
-        };
-        if _mm512_movepi8_mask(_mm512_or_si512(
-          _mm512_or_si512(load_chunk(b0), load_chunk(b1)),
-          _mm512_or_si512(load_chunk(b2), load_chunk(b3)),
-        )) != 0
-        {
-          for b in quad {
-            let bits = _mm512_movepi8_mask(load_chunk(b));
-            if bits != 0 {
-              return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
-            }
-          }
-        }
-      }
-      len
     }
   };
   ($name:ident, $prefix_len:ident, $mask:ident) => {
