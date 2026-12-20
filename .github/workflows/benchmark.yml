@@ -79,19 +79,23 @@ jobs:
             label: macos-aarch64-scalar
 
           # x86_64 default — runtime dispatcher picks whichever x86 tier
-          # the runner supports. Standard ubuntu-latest is AMD EPYC 7763
-          # (Milan): AVX2 yes, AVX-512 no. This tier exercises the AVX2
-          # kernel in practice.
+          # the runner supports (`ci/cpu_tier.sh`). Hosted `ubuntu-latest`
+          # allocates a mix of CPUs: 28 of 40 jobs sampled across Benchmarks
+          # runs 48485165182..48789007114 held the full Ice Lake set (EPYC
+          # 9V45/9V74, Xeon 6975P-C/6973P-C/8573C) and ran AVX-512; 12 lacked
+          # AVX-512 (EPYC 7763 and one masked 9V74 VM) and ran AVX2.
           - os: ubuntu-latest
             arch: x86_64
             tier: default
             rustflags: ''
             label: ubuntu-x86_64-default
 
-          # Note: no AVX-512 bench tier. GitHub-hosted free runners are
-          # AMD Milan (no AVX-512), and emulated numbers from Intel SDE
-          # are ~5-10× off real hardware — not worth measuring. AVX-512
-          # correctness is covered by the `test-sde` job in ci.yml.
+          # Note: no dedicated AVX-512-pinned matrix leg here because the
+          # hosted runner pool cannot pin a CPU model; `default` exercises
+          # AVX-512 whenever an Ice Lake-class runner is allocated, and
+          # `exit-test.yml` samples 6 x86 jobs in parallel to cover Zen 4,
+          # Zen 5 and Intel models. AVX-512 correctness is covered by
+          # `test-sde` in `ci.yml`.
 
           # x86_64 with AVX-512 disabled: forces the AVX2 dispatch branch
           # on runners that would otherwise pick AVX-512. Gives explicit
@@ -241,13 +245,13 @@ jobs:
   # workflow's result, and the table holds no threshold. A dispatch on `main`
   # compares a commit with itself, which shows this runner's noise floor.
   #
-  # Both sides run at most AVX2. A base from before `Tier` takes the AVX-512
-  # kernels on AVX-512BW alone, and its `skip_class!` never takes them, while
-  # the head needs the Ice Lake set; so on a runner with AVX-512 a row could
-  # compare two tiers rather than two revisions. Pinned, each row runs one tier
-  # on both sides, and `skip_class_macro` compares `skip_class!` with the
-  # base's own macro at the AVX2 tier, which a change to the macro must not
-  # lose against.
+  # When the base has `src/tier.rs`, both sides run at most AVX2 (pinned via
+  # `--cfg memspan_disable_avx512`) so `skip_class_macro` compares the head
+  # against the base at the same AVX2 tier regardless of whether the runner
+  # holds the Ice Lake set (`ci/cpu_tier.sh`). When the base predates `Tier`,
+  # neither side is pinned and the job requires an AVX2-only runner so the
+  # pre-Tier dispatcher is not shortened at compile time; `ab-native` below
+  # measures unpinned native tiers when both sides have `Tier`.
   ab:
     name: ab-ubuntu-x86_64
     if: github.event_name != 'push'

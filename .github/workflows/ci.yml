@@ -55,6 +55,38 @@ jobs:
     - name: Check formatting
       run: cargo fmt --all -- --check
 
+  # Static proof that every x86_64 tier set member is required and consistent
+  # across `src/tier.rs`, `ci/cpu_tier.sh`, rustc's own feature implications
+  # and target-CPU sets, and every kernel `#[target_feature]` literal and
+  # `$feature:literal` macro argument. Runs `rustc --print cfg` only (no
+  # compilation). `1.95.0` and `stable` are blocking; `nightly` is a
+  # non-blocking canary for newly stabilized or renamed target features.
+  tier-sets:
+    name: tier-sets-${{ matrix.toolchain }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - toolchain: '1.95.0'
+            canary: false
+          - toolchain: stable
+            canary: false
+          - toolchain: nightly
+            canary: true
+    continue-on-error: ${{ matrix.canary }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust ${{ matrix.toolchain }}
+        run: >-
+          rustup toolchain install ${{ matrix.toolchain }} --profile minimal --no-self-update
+          && rustup default ${{ matrix.toolchain }}
+      - name: Prove the tier-sets check bites (6 mutations)
+        run: python3 ci/check_tier_sets.py --selftest
+      - name: Verify tier sets against rustc ${{ matrix.toolchain }}
+        shell: bash
+        run: python3 ci/check_tier_sets.py --toolchain-note "${{ matrix.toolchain }}" | tee -a "$GITHUB_STEP_SUMMARY"
+
   # The probe-sweep matrix restates the shipped `CLASS_PROBE` of each x86
   # backend, and `probe-timing` below restates that workflow's dispatcher
   # isolation flags. Neither restatement was enforced by anything, and one of
@@ -323,8 +355,8 @@ jobs:
             exit 1
           fi
       # The runner's best is AVX-512 only with the whole Ice Lake set, which
-      # `ci/cpu_tier.sh` checks: a runner with AVX-512BW but no AVX-512VBMI2
-      # runs the AVX2 tier, and its probe expects AVX2.
+      # `ci/cpu_tier.sh` checks: a runner lacking any member of it runs the
+      # AVX2 tier, and its probe expects AVX2.
       - name: The probe at each pinned tier, and at the runner's best
         shell: bash
         run: |
@@ -613,20 +645,22 @@ jobs:
     - name: Run test
       run: cargo hack test --feature-powerset
 
-  # Run the x86_64 test suite under Intel SDE, once per emulated CPU. The
-  # standard ubuntu-latest runner is AMD Milan (no native AVX-512), so without
-  # SDE `Tier::detect` never finds the AVX-512 tier's Ice Lake set (AVX2,
-  # AVX-512F, AVX-512BW and AVX-512VBMI2) and the AVX-512 dispatch branch never
-  # executes. SDE's CPUID intercept reports the emulated chip's features
-  # instead, so each leg runs the dispatcher as that chip would, and its tier
-  # probe asserts which tier that is:
+  # Run the x86_64 test suite under Intel SDE, once per emulated CPU. Hosted
+  # `ubuntu-latest` allocates a mix of CPUs (28 of 40 jobs sampled across
+  # Benchmarks runs 48485165182..48789007114 held the Ice Lake set; 12 did
+  # not), so SDE provides deterministic coverage across every boundary chip.
+  # Each tier's exact feature set lives in `ci/cpu_tier.sh` (x86-64-v3 for
+  # AVX2, 18 features; the Ice Lake set for AVX-512, 34 features). SDE's CPUID
+  # intercept reports the emulated chip's features, and its tier probe asserts
+  # which tier `Tier::detect` picks:
   #
   #   -p4p  Pentium 4 Prescott: SSE2 and SSE3, no SSSE3, so SSE2
   #   -nhm  Nehalem: SSE4.2, no AVX, so SSE2, the tier SSE4.2 CPUs now run
-  #   -hsw  Haswell: AVX2, no AVX-512, so AVX2
-  #   -skx  Skylake-SP: AVX-512F/BW/DQ/VL but no AVX-512VBMI2, so AVX2: the
-  #         leg that shows the Ice Lake predicate holding an AVX-512 chip back
-  #   -icl  Ice Lake: AVX-512F/BW/DQ/VL and AVX-512VBMI2, so AVX-512
+  #   -hsw  Haswell: x86-64-v3, no AVX-512, so AVX2
+  #   -skx  Skylake-SP: AVX-512F/BW/DQ/VL but lacks Ice Lake extensions, so
+  #         AVX2: shows the Ice Lake predicate holding an earlier AVX-512 chip
+  #         back
+  #   -icl  Ice Lake: the full Ice Lake set, so AVX-512
   #
   # The two chips without AVX build for x86_64-unknown-linux-musl; the other
   # three build for gnu. The runner's glibc dynamic loader executes AVX code
@@ -955,23 +989,26 @@ jobs:
         run: |
           bash ci/miri_sb.sh "${{ matrix.target }}"
 
-  # One x86_64 miri leg per SIMD tier. Under miri `is_x86_feature_detected!`
-  # reports only the features the build enables, so the `miri-*` legs above
-  # run the SSE2 tier on x86_64, which is the hosted baseline, and here
-  # `-C target-feature` picks the tier: the SSE2 baseline, the x86-64-v3 set
-  # (18 features) and the Ice Lake set (34), each spelled out on its leg as
-  # `src/tier.rs` lists it. Without any one feature of a set, neither
-  # `Tier::baseline` nor `Tier::detect` takes that set's tier. Each tier
-  # needs a leg of its own, because a build with AVX2 hands only 16- to
-  # 31-byte inputs to its SSE2 kernels. No kernel is compiled with SSE4.2, so
-  # a `+sse4.2` leg would run the baseline's SSE2 tier a second time. The
+  # One x86_64 miri leg per SIMD tier, plus two must-not-rise controls. Under
+  # miri `is_x86_feature_detected!` reports only the features the build
+  # enables, so the `miri-*` legs above run the SSE2 tier on x86_64, which is
+  # the hosted baseline, and here `ci/cpu_tier.sh rustflags <tier>` enables
+  # each tier's exact set (SSE2, x86-64-v3, or the Ice Lake set). Without any
+  # one feature of a set, neither `Tier::baseline` nor `Tier::detect` takes
+  # that set's tier. The two stacked-borrows control legs prove that the old
+  # narrow sets (`+avx2` alone, and x86-64-v3 plus `+avx512f,+avx512bw,
+  # +avx512vbmi2`) do not rise above SSE2 and AVX2 respectively.
+  #
+  # Each tier needs a leg of its own, because a build with AVX2 hands only 16-
+  # to 31-byte inputs to its SSE2 kernels. No kernel is compiled with SSE4.2,
+  # so a `+sse4.2` leg would run the baseline's SSE2 tier a second time. The
   # scalar loops are safe code, and the `miri-*` legs above run them: on the
   # targets without a SIMD tier, and on every target through `tests/tiers.rs`,
   # which scans at `Tier::scalar()`.
   #
-  # Each leg runs the tier probe first, then a bounded set of differential
-  # suites that between them enter every kernel family, under Stacked and under
-  # Tree Borrows with strict provenance:
+  # Each non-control leg runs the tier probe first, then a bounded set of
+  # differential suites that between them enter every kernel family, under
+  # Stacked and under Tree Borrows with strict provenance:
   #
   #   short_run_differential    the ASCII-class kernels
   #   skip_until_or_non_ascii   skip_until's kernels, over the non-ASCII masks
@@ -980,30 +1017,59 @@ jobs:
   #                             the 2x-unrolled loop of every width
   #   skip_class_macro          the kernels `skip_class!` generates
   #
-  # An intrinsic miri does not implement stops the leg with miri's error, which
-  # names it.
+  # An intrinsic miri does not implement, or a kernel whose `#[target_feature]`
+  # closure leaves its tier's set, stops the leg with miri's error.
   miri-tier:
-    name: miri-${{ matrix.borrows }}-${{ matrix.tier }}
+    name: miri-${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
-        tier: [sse2, avx2, avx512]
-        borrows: [stacked, tree]
         include:
-          - tier: sse2
-            features: ''
-          - tier: avx2
-            features: -C target-feature=+avx,+avx2,+bmi1,+bmi2,+cmpxchg16b,+f16c,+fma,+fxsr,+lzcnt,+movbe,+popcnt,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+xsave
-          - tier: avx512
-            features: -C target-feature=+aes,+avx,+avx2,+avx512bitalg,+avx512bw,+avx512cd,+avx512dq,+avx512f,+avx512ifma,+avx512vbmi,+avx512vbmi2,+avx512vl,+avx512vnni,+avx512vpopcntdq,+bmi1,+bmi2,+cmpxchg16b,+f16c,+fma,+fxsr,+gfni,+lzcnt,+movbe,+pclmulqdq,+popcnt,+sse,+sse2,+sse3,+sse4.1,+sse4.2,+ssse3,+vaes,+vpclmulqdq,+xsave
-          - borrows: stacked
+          - label: stacked-sse2
+            tier: sse2
+            expect: sse2
             borrows_flag: ''
-          - borrows: tree
+            control: ''
+          - label: stacked-avx2
+            tier: avx2
+            expect: avx2
+            borrows_flag: ''
+            control: ''
+          - label: stacked-avx512
+            tier: avx512
+            expect: avx512
+            borrows_flag: ''
+            control: ''
+          - label: tree-sse2
+            tier: sse2
+            expect: sse2
             borrows_flag: -Zmiri-tree-borrows
+            control: ''
+          - label: tree-avx2
+            tier: avx2
+            expect: avx2
+            borrows_flag: -Zmiri-tree-borrows
+            control: ''
+          - label: tree-avx512
+            tier: avx512
+            expect: avx512
+            borrows_flag: -Zmiri-tree-borrows
+            control: ''
+          # Must-not-rise controls: under miri, detection is the compile-time
+          # feature set, so an old narrow set must stay at the lower tier.
+          - label: control-avx2-alone
+            tier: avx2-alone
+            expect: sse2
+            borrows_flag: ''
+            control: avx2-alone
+          - label: control-old-ice-lake
+            tier: old-ice-lake
+            expect: avx2
+            borrows_flag: ''
+            control: old-ice-lake
     runs-on: ubuntu-latest
     timeout-minutes: 150
     env:
-      RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe ${{ matrix.features }}
       MIRIFLAGS: >-
         -Zmiri-strict-provenance -Zmiri-disable-isolation
         -Zmiri-symbolic-alignment-check ${{ matrix.borrows_flag }}
@@ -1024,9 +1090,32 @@ jobs:
           rustup toolchain install nightly --component miri
           rustup override set nightly
           cargo miri setup
-      - name: The tier probe at ${{ matrix.tier }}
-        run: bash ci/tier_probe.sh ${{ matrix.tier }} cargo miri test --target x86_64-unknown-linux-gnu
+      - name: Resolve tier target features from ci/cpu_tier.sh
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "${{ matrix.control }}" in
+            '')
+              feats="$(bash ci/cpu_tier.sh rustflags "${{ matrix.tier }}")"
+              ;;
+            avx2-alone)
+              feats="-C target-feature=+avx2"
+              ;;
+            old-ice-lake)
+              feats="$(bash ci/cpu_tier.sh rustflags avx2),+avx512f,+avx512bw,+avx512vbmi2"
+              ;;
+            *)
+              echo "::error::unknown miri-tier control: ${{ matrix.control }}"
+              exit 1
+              ;;
+          esac
+          echo "TIER_FEATURES=$feats" >> "$GITHUB_ENV"
+          echo "RUSTFLAGS=-Dwarnings --cfg memspan_tier_probe $feats" >> "$GITHUB_ENV"
+          echo "resolved tier features: $feats"
+      - name: The tier probe at ${{ matrix.expect }}
+        run: bash ci/tier_probe.sh ${{ matrix.expect }} cargo miri test --target x86_64-unknown-linux-gnu
       - name: The differential suites at ${{ matrix.tier }}
+        if: matrix.control == ''
         shell: bash
         run: |
           set -euo pipefail
@@ -1041,9 +1130,10 @@ jobs:
       # `compiler/rustc_middle/src/mir/interpret/error.rs`, 4d56d8a; miri's
       # `tests/fail/dangling_pointers/out_of_bounds_read.stderr`, 7f9e24d).
       - name: The over-read canary under miri (MUST FAIL)
+        if: matrix.control == ''
         env:
-          RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe --cfg memspan_canary_overread ${{ matrix.features }}
-          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
+          RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe --cfg memspan_canary_overread ${{ env.TIER_FEATURES }}
+          MEMSPAN_EXPECT_TIER: ${{ matrix.expect }}
         run: >-
           bash ci/must_fail.sh "the over-read canary under miri"
           'Undefined Behavior' 'at or beyond the end of the allocation'
@@ -1098,7 +1188,7 @@ jobs:
       # `best` is whatever this runner has; the pinned legs require theirs, so
       # a runner without it fails here instead of reporting a lower tier.
       # `ci/cpu_tier.sh` holds each tier's flags: `best` is AVX-512 only with
-      # the whole Ice Lake set, and AVX2 on a runner with AVX-512BW alone.
+      # the whole Ice Lake set, and AVX2 on a runner lacking any member of it.
       - name: Resolve the tier this leg expects
         shell: bash
         env:
