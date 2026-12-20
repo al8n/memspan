@@ -97,43 +97,20 @@ pub(crate) const fn broadcast_64(t: [u8; 16]) -> [u8; 64] {
   out
 }
 
-const fn parts_contain(bytes: &[u8], ranges: &[(u8, u8)], byte: u8) -> bool {
-  let mut i = 0;
-  while i < bytes.len() {
-    if bytes[i] == byte {
-      return true;
-    }
-    i += 1;
-  }
-  let mut j = 0;
-  while j < ranges.len() {
-    let (lo, hi) = ranges[j];
-    if lo <= hi && byte.wrapping_sub(lo) <= hi.wrapping_sub(lo) {
-      return true;
-    }
-    j += 1;
-  }
-  false
-}
-
 impl ByteTable {
-  /// Builds the total nibble table and 256-bit bitmap for `class` at const time.
+  /// Builds the total nibble table from `class`'s by-value 256-bit bitmap in
+  /// fixed O(1) const-evaluation time without rereading borrowed slices.
   pub(crate) const fn new(class: &Class) -> ByteTable {
-    Self::from_parts(class.bytes(), class.ranges())
+    Self::from_bits(*class.bits())
   }
 
-  /// Shared const builder from raw byte and range slices (also lets tests build
-  /// stack-backed tables without leaking `'static` buffers).
-  const fn from_parts(bytes: &[u8], ranges: &[(u8, u8)]) -> ByteTable {
-    let mut bits = [0u8; 32];
+  /// Derives the nibble tables from a 256-bit membership bitmap in O(1) steps.
+  const fn from_bits(bits: [u8; 32]) -> ByteTable {
     let mut rows = [0u16; 16];
-    let mut b = 0usize;
-    while b < 256 {
-      if parts_contain(bytes, ranges, b as u8) {
-        bits[b >> 3] |= 1u8 << (b & 7);
-        rows[b >> 4] |= 1u16 << (b & 0x0F);
-      }
-      b += 1;
+    let mut r = 0usize;
+    while r < 16 {
+      rows[r] = u16::from_le_bytes([bits[2 * r], bits[2 * r + 1]]);
+      r += 1;
     }
 
     let ascii_only =
@@ -316,6 +293,10 @@ mod tests {
   use super::*;
   use crate::class::{FieldContent, Tchar};
 
+  fn parts_contain(bytes: &[u8], ranges: &[(u8, u8)], byte: u8) -> bool {
+    bytes.contains(&byte) || ranges.iter().any(|&(lo, hi)| (lo..=hi).contains(&byte))
+  }
+
   fn eval_nibble_form(table: &ByteTable, byte: u8) -> bool {
     let lo_idx = (byte & 0x0F) as usize;
     let hi_idx = (byte >> 4) as usize;
@@ -457,7 +438,8 @@ mod tests {
         let b = next_u64() as u8;
         *slot = if a <= b { (a, b) } else { (b, a) };
       }
-      let table = ByteTable::from_parts(&bytes[..n_bytes], &ranges[..n_ranges]);
+      let bits = Class::bits_from_parts(&bytes[..n_bytes], &ranges[..n_ranges]).unwrap();
+      let table = ByteTable::from_bits(bits);
       let expected_ascii_only =
         (128u8..=255).all(|b| !parts_contain(&bytes[..n_bytes], &ranges[..n_ranges], b));
       assert_eq!(
@@ -514,5 +496,38 @@ mod tests {
     assert!(!UniversalCost7::TABLE.use_table(6, 5, 7));
     assert!(!Tchar::TABLE.use_table(usize::MAX, usize::MAX, usize::MAX));
     assert!(!UniversalCost7::TABLE.use_table(usize::MAX, usize::MAX, usize::MAX));
+  }
+
+  #[test]
+  fn repeated_entries_build_table_in_one_pass() {
+    struct Repeated65kBytes;
+    impl ClassSpec for Repeated65kBytes {
+      const CLASS: Class = match Class::new(&[b'a'; 65_536], &[]) {
+        Some(class) => class,
+        None => panic!("valid bytes"),
+      };
+    }
+
+    struct RepeatedRanges;
+    impl ClassSpec for RepeatedRanges {
+      const CLASS: Class = match Class::new(&[], &[(b'0', b'9'); 4096]) {
+        Some(class) => class,
+        None => panic!("valid ranges"),
+      };
+    }
+
+    assert_eq!(Repeated65kBytes::TABLE.form, TableForm::Rectangles);
+    assert!(Repeated65kBytes::TABLE.ascii_only);
+    for b in 0..=u8::MAX {
+      assert_eq!(Repeated65kBytes::TABLE.contains(b), b == b'a');
+      assert_eq!(class_contains::<Repeated65kBytes>(b), b == b'a');
+      assert_eq!(RepeatedRanges::TABLE.contains(b), b.is_ascii_digit());
+      assert_eq!(class_contains::<RepeatedRanges>(b), b.is_ascii_digit());
+    }
+    assert_eq!(crate::skip_while_class::<Repeated65kBytes>(b"aaaaab"), 5);
+    assert_eq!(
+      crate::skip_while_class::<RepeatedRanges>(b"0123456789x"),
+      10
+    );
   }
 }

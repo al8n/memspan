@@ -12,13 +12,95 @@ pub(crate) mod table;
 /// Built only by [`Class::new`], which refuses a range whose low end is above
 /// its high end: every `Class` value is valid, so [`ClassSpec`] needs no
 /// `unsafe` and no seal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct Class {
   bytes: &'static [u8],
   ranges: &'static [(u8, u8)],
+  /// 256-bit membership bitmap captured by value at construction time, so
+  /// compile-time table construction never rereads borrowed slices or rescans
+  /// repeated entries.
+  bits: [u8; 32],
+}
+
+impl PartialEq for Class {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.bytes == other.bytes && self.ranges == other.ranges
+  }
+}
+
+impl Eq for Class {}
+
+impl core::fmt::Debug for Class {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Class")
+      .field("bytes", &self.bytes)
+      .field("ranges", &self.ranges)
+      .finish()
+  }
 }
 
 impl Class {
+  /// Validates `ranges` (`lo <= hi`) and builds the 256-bit membership bitmap
+  /// in a single linear pass over `bytes` and `ranges`.
+  pub(crate) const fn bits_from_parts(bytes: &[u8], ranges: &[(u8, u8)]) -> Option<[u8; 32]> {
+    let mut bits_lo = 0u128;
+    let mut bits_hi = 0u128;
+
+    let mut j = 0;
+    while j < bytes.len() {
+      let b = bytes[j];
+      if b < 128 {
+        bits_lo |= 1u128 << b;
+      } else {
+        bits_hi |= 1u128 << (b - 128);
+      }
+      j += 1;
+    }
+
+    let mut i = 0;
+    while i < ranges.len() {
+      let (lo, hi) = ranges[i];
+      if lo > hi {
+        return None;
+      }
+      if lo < 128 {
+        let l = lo as u32;
+        let h = if hi < 128 { hi as u32 } else { 127 };
+        let width = h - l + 1;
+        let mask = if width == 128 {
+          u128::MAX
+        } else {
+          ((1u128 << width) - 1) << l
+        };
+        bits_lo |= mask;
+      }
+      if hi >= 128 {
+        let l = if lo >= 128 { (lo - 128) as u32 } else { 0 };
+        let h = (hi - 128) as u32;
+        let width = h - l + 1;
+        let mask = if width == 128 {
+          u128::MAX
+        } else {
+          ((1u128 << width) - 1) << l
+        };
+        bits_hi |= mask;
+      }
+      i += 1;
+    }
+
+    let lo_bytes = bits_lo.to_le_bytes();
+    let hi_bytes = bits_hi.to_le_bytes();
+    let mut bits = [0u8; 32];
+    let mut k = 0;
+    while k < 16 {
+      bits[k] = lo_bytes[k];
+      bits[k + 16] = hi_bytes[k];
+      k += 1;
+    }
+    Some(bits)
+  }
+
   /// The class of `bytes` and the inclusive `ranges`, or `None` when a range
   /// has `lo > hi`.
   ///
@@ -42,26 +124,20 @@ impl Class {
   /// };
   /// ```
   pub const fn new(bytes: &'static [u8], ranges: &'static [(u8, u8)]) -> Option<Class> {
-    let mut j = 0;
-    while j < bytes.len() {
-      // Read each byte during const evaluation (not `let _ = bytes[j]`, which
-      // is a place mention without a load) so `bytes` enforces the same
-      // compile-time readability contract as `ranges`.
-      let byte = bytes[j];
-      if byte == 0 && bytes.len() == usize::MAX {
-        return None;
-      }
-      j += 1;
-    }
-    let mut i = 0;
-    while i < ranges.len() {
-      let (lo, hi) = ranges[i];
-      if lo > hi {
-        return None;
-      }
-      i += 1;
-    }
-    Some(Class { bytes, ranges })
+    let Some(bits) = Self::bits_from_parts(bytes, ranges) else {
+      return None;
+    };
+    Some(Class {
+      bytes,
+      ranges,
+      bits,
+    })
+  }
+
+  /// The 256-bit membership bitmap captured by value at construction time.
+  #[inline]
+  pub(crate) const fn bits(&self) -> &[u8; 32] {
+    &self.bits
   }
 
   /// The single bytes of the class.
