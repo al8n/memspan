@@ -153,11 +153,6 @@ fn is_upper(byte: u8) -> bool {
 }
 
 #[inline(always)]
-fn is_ascii_byte(byte: u8) -> bool {
-  byte.is_ascii()
-}
-
-#[inline(always)]
 fn is_non_ascii(byte: u8) -> bool {
   !byte.is_ascii()
 }
@@ -184,7 +179,22 @@ pub(crate) fn prefix_len_upper(input: &[u8]) -> usize {
 
 #[inline(always)]
 pub(crate) fn prefix_len_ascii(input: &[u8]) -> usize {
-  prefix_len_by(input, is_ascii_byte)
+  const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+  let (words, rest) = input.as_chunks::<8>();
+  let mut offset = 0usize;
+  for word in words {
+    let hi = u64::from_le_bytes(*word) & HIGH_BITS;
+    if hi != 0 {
+      return offset + (hi.trailing_zeros() / 8) as usize;
+    }
+    offset += 8;
+  }
+  for (i, &byte) in rest.iter().enumerate() {
+    if !byte.is_ascii() {
+      return offset + i;
+    }
+  }
+  input.len()
 }
 
 #[inline(always)]
@@ -1063,6 +1073,10 @@ pub fn skip_until_or_non_ascii<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
+  if needles.needle_count() == 0 {
+    let n = skip_ascii_from::<true, _>(Proven::current, input);
+    return (n < input.len()).then_some(n);
+  }
   skip_until_from::<true, _, _>(Proven::current, input, OrNonAscii(needles))
 }
 
@@ -1074,6 +1088,10 @@ pub fn skip_until_or_non_ascii_with<Nd>(tier: Tier, input: &[u8], needles: Nd) -
 where
   Nd: Needles,
 {
+  if needles.needle_count() == 0 {
+    let n = skip_ascii_from::<false, _>(move || tier.proven(), input);
+    return (n < input.len()).then_some(n);
+  }
   skip_until_with(tier, input, OrNonAscii(needles))
 }
 
@@ -1948,7 +1966,7 @@ pub fn skip_ascii_with(tier: Tier, input: &[u8]) -> usize {
 fn skip_ascii_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
-      if input.len() < 32 {
+      if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ascii(input);

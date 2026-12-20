@@ -99,7 +99,7 @@ EXPECTED_COUNTS: dict[str, tuple[dict[str, int], dict[str, int]]] = {
     "src/skip/avx2.rs": ({"v3": 27}, {}),
     "src/skip/avx512.rs": ({"il": 26}, {}),
     "src/needles/arch/x86.rs": ({"sse2": 3, "v3": 5, "il": 5}, {}),
-    "src/skip/sse2.rs": ({"sse2": 25, "v3": 3}, {"sse2": 15}),
+    "src/skip/sse2.rs": ({"sse2": 25, "v3": 3}, {"sse2": 14}),
 }
 
 V3_SUPERSET_CPUS = ("x86-64-v3",)

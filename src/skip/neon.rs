@@ -2,9 +2,9 @@ use core::arch::aarch64::{uint8x16_t, uint8x16x2_t};
 
 use crate::class::table::{ClassTable, TableForm, UNIVERSAL_BIT_MASK};
 use crate::neon_safe::{
-  load_chunk, load_table, vandq_u8, vceqq_u8, vcltq_u8, vdupq_n_u8, vget_lane_u64, vorrq_u8,
-  vqtbl1q_u8, vqtbl2q_u8, vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16, vshrq_n_u8,
-  vsubq_u8, vtstq_u8,
+  load_chunk, load_table, vandq_u8, vceqq_u8, vcltq_u8, vcltzq_s8, vdupq_n_u8, vget_lane_u64,
+  vorrq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_u64_u8, vreinterpretq_s8_u8, vreinterpretq_u16_u8,
+  vshrn_n_u16, vshrq_n_u8, vsubq_u8, vtstq_u8,
 };
 
 use crate::Needles;
@@ -228,13 +228,8 @@ fn upper_mask(chunk: uint8x16_t) -> uint8x16_t {
 }
 
 #[inline(always)]
-fn ascii_mask(chunk: uint8x16_t) -> uint8x16_t {
-  range_mask(chunk, 0x00, 0x7F)
-}
-
-#[inline(always)]
 fn non_ascii_mask(chunk: uint8x16_t) -> uint8x16_t {
-  range_mask(chunk, 0x80, 0xFF)
+  vcltzq_s8(vreinterpretq_s8_u8(chunk))
 }
 
 #[inline(always)]
@@ -250,6 +245,98 @@ fn ascii_control_mask(chunk: uint8x16_t) -> uint8x16_t {
 }
 
 macro_rules! skip_ascii_class {
+  (skip_ascii, $prefix_len:ident) => {
+    #[inline(always)]
+    #[cfg(target_feature = "neon")]
+    pub(super) fn skip_ascii(input: &[u8]) -> usize {
+      const PROBE: usize = if super::CLASS_PROBE_OVERRIDE == 0 {
+        0
+      } else {
+        CLASS_PROBE
+      };
+      let len = input.len();
+      if len < NEON_CHUNK_SIZE {
+        return super::$prefix_len(input);
+      }
+      if PROBE > 0 {
+        let Some(head) = input.get(..PROBE) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        let probed = super::$prefix_len(head);
+        if probed != PROBE {
+          return probed;
+        }
+      }
+
+      let (mut cur, rem) = if PROBE == NEON_CHUNK_SIZE {
+        let Some(r) = input.get(NEON_CHUNK_SIZE..) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        (NEON_CHUNK_SIZE, r)
+      } else {
+        (0usize, input)
+      };
+
+      let (chunks, _) = rem.as_chunks::<NEON_CHUNK_SIZE>();
+      if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+        let hit = nibble_mask(non_ascii_mask(load_chunk(first_chunk)));
+        if hit != 0 {
+          return cur + (hit.trailing_zeros() / 4) as usize;
+        }
+        cur += NEON_CHUNK_SIZE;
+
+        let (quads, rest) = tail_chunks.as_chunks::<4>();
+        for [b0, b1, b2, b3] in quads {
+          let c0 = load_chunk(b0);
+          let c1 = load_chunk(b1);
+          let c2 = load_chunk(b2);
+          let c3 = load_chunk(b3);
+          let combined = vorrq_u8(vorrq_u8(c0, c1), vorrq_u8(c2, c3));
+          if nibble_mask(non_ascii_mask(combined)) != 0 {
+            let h0 = nibble_mask(non_ascii_mask(c0));
+            if h0 != 0 {
+              return cur + (h0.trailing_zeros() / 4) as usize;
+            }
+            let h1 = nibble_mask(non_ascii_mask(c1));
+            if h1 != 0 {
+              return cur + NEON_CHUNK_SIZE + (h1.trailing_zeros() / 4) as usize;
+            }
+            let h2 = nibble_mask(non_ascii_mask(c2));
+            if h2 != 0 {
+              return cur + 2 * NEON_CHUNK_SIZE + (h2.trailing_zeros() / 4) as usize;
+            }
+            let h3 = nibble_mask(non_ascii_mask(c3));
+            return cur + 3 * NEON_CHUNK_SIZE + (h3.trailing_zeros() / 4) as usize;
+          }
+          cur += 4 * NEON_CHUNK_SIZE;
+        }
+
+        for b in rest {
+          let hit = nibble_mask(non_ascii_mask(load_chunk(b)));
+          if hit != 0 {
+            return cur + (hit.trailing_zeros() / 4) as usize;
+          }
+          cur += NEON_CHUNK_SIZE;
+        }
+      }
+
+      if cur == len {
+        return len;
+      }
+
+      let overlap_start = len - NEON_CHUNK_SIZE;
+      let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+        return super::cold_prefix_len_with(input, super::$prefix_len);
+      };
+      let already = cur - overlap_start;
+      let hit = nibble_mask(non_ascii_mask(load_chunk(last))) & ((!0u64) << (already * 4));
+      if hit != 0 {
+        overlap_start + (hit.trailing_zeros() / 4) as usize
+      } else {
+        len
+      }
+    }
+  };
   ($name:ident, $prefix_len:ident, $mask:ident) => {
     #[inline(always)]
     #[cfg(target_feature = "neon")]
@@ -683,7 +770,7 @@ skip_ascii_class!(skip_ident_start, prefix_len_ident_start, ident_start_mask);
 skip_ascii_class!(skip_ident, prefix_len_ident, ident_mask);
 skip_ascii_class!(skip_lower, prefix_len_lower, lower_mask);
 skip_ascii_class!(skip_upper, prefix_len_upper, upper_mask);
-skip_ascii_class!(skip_ascii, prefix_len_ascii, ascii_mask);
+skip_ascii_class!(skip_ascii, prefix_len_ascii);
 skip_ascii_class!(skip_non_ascii, prefix_len_non_ascii, non_ascii_mask);
 skip_ascii_class!(
   skip_ascii_graphic,

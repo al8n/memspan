@@ -184,14 +184,8 @@ fn upper_mask(c: __m256i) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-fn ascii_mask(c: __m256i) -> __m256i {
-  range_mask(c, 0x00, 0x7F)
-}
-
-#[inline]
-#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn non_ascii_mask(c: __m256i) -> __m256i {
-  range_mask(c, 0x80, 0xFF)
+  _mm256_cmpgt_epi8(_mm256_setzero_si256(), c)
 }
 
 #[inline]
@@ -226,6 +220,98 @@ fn load_chunk(bytes: &[u8; CHUNK]) -> __m256i {
 // ── skip_ascii_class macro ───────────────────────────────────────────────────
 
 macro_rules! skip_ascii_class {
+  (skip_ascii, $prefix_len:ident) => {
+    #[inline]
+    #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+    pub(super) fn skip_ascii(input: &[u8]) -> usize {
+      const PROBE: usize = if super::CLASS_PROBE_OVERRIDE == 0 {
+        0
+      } else {
+        CLASS_PROBE
+      };
+      let len = input.len();
+      if len < CHUNK {
+        return super::$prefix_len(input);
+      }
+      if PROBE > 0 {
+        let Some(head) = input.get(..PROBE) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        let first = super::$prefix_len(head);
+        if first != PROBE {
+          return first;
+        }
+      }
+
+      let (mut cur, rem) = if PROBE == CHUNK {
+        let Some(r) = input.get(CHUNK..) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        (CHUNK, r)
+      } else {
+        (0usize, input)
+      };
+
+      let (chunks, _) = rem.as_chunks::<CHUNK>();
+      if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+        let bits = movemask(load_chunk(first_chunk));
+        if bits != 0 {
+          return cur + bits.trailing_zeros() as usize;
+        }
+        cur += CHUNK;
+
+        let (quads, rest) = tail_chunks.as_chunks::<4>();
+        for [b0, b1, b2, b3] in quads {
+          let c0 = load_chunk(b0);
+          let c1 = load_chunk(b1);
+          let c2 = load_chunk(b2);
+          let c3 = load_chunk(b3);
+          if movemask(_mm256_or_si256(_mm256_or_si256(c0, c1), _mm256_or_si256(c2, c3))) != 0 {
+            let k0 = movemask(c0);
+            if k0 != 0 {
+              return cur + k0.trailing_zeros() as usize;
+            }
+            let k1 = movemask(c1);
+            if k1 != 0 {
+              return cur + CHUNK + k1.trailing_zeros() as usize;
+            }
+            let k2 = movemask(c2);
+            if k2 != 0 {
+              return cur + 2 * CHUNK + k2.trailing_zeros() as usize;
+            }
+            let k3 = movemask(c3);
+            return cur + 3 * CHUNK + k3.trailing_zeros() as usize;
+          }
+          cur += 4 * CHUNK;
+        }
+
+        for b in rest {
+          let bits = movemask(load_chunk(b));
+          if bits != 0 {
+            return cur + bits.trailing_zeros() as usize;
+          }
+          cur += CHUNK;
+        }
+      }
+
+      if cur == len {
+        return len;
+      }
+
+      let overlap_start = len - CHUNK;
+      let Some(last) = input.last_chunk::<CHUNK>() else {
+        return super::cold_prefix_len_with(input, super::$prefix_len);
+      };
+      let bits = movemask(load_chunk(last));
+      let already = cur - overlap_start;
+      let non_ascii = bits & ((!0u32) << already);
+      if non_ascii != 0 {
+        overlap_start + non_ascii.trailing_zeros() as usize
+      } else {
+        len
+      }
+    }
+  };
   ($name:ident, $prefix_len:ident, $mask:ident) => {
     #[inline]
     #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
@@ -671,7 +757,7 @@ skip_ascii_class!(skip_ident_start, prefix_len_ident_start, ident_start_mask);
 skip_ascii_class!(skip_ident, prefix_len_ident, ident_mask);
 skip_ascii_class!(skip_lower, prefix_len_lower, lower_mask);
 skip_ascii_class!(skip_upper, prefix_len_upper, upper_mask);
-skip_ascii_class!(skip_ascii, prefix_len_ascii, ascii_mask);
+skip_ascii_class!(skip_ascii, prefix_len_ascii);
 skip_ascii_class!(skip_non_ascii, prefix_len_non_ascii, non_ascii_mask);
 skip_ascii_class!(
   skip_ascii_graphic,
