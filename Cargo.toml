@@ -102,10 +102,12 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   # Test-only defect: a one-byte read past the end of `skip_until`'s input,
   # which CI's memory gates must each report. Unset in every shipped build.
   'cfg(memspan_canary_overread)',
-  # Measurement hook for `.github/workflows/probe-sweep.yml`: overrides each
-  # backend's scalar-probe width so the workflow can time a sweep. Unset in
-  # every shipped build.
+  # Measurement hooks for sweeps: override probe widths and table cost bars.
+  # Unset in every shipped build (`ci/check_probe_override.py` enforces this).
   'cfg(memspan_class_probe, values("4", "8", "16", "32", "64"))',
+  'cfg(memspan_needle_probe, values("0", "4", "8", "16", "32", "64"))',
+  'cfg(memspan_table_probe, values("0", "4", "8", "16", "32", "64"))',
+  'cfg(memspan_table_min, values("0", "3", "4", "5", "6", "7", "8", "255"))',
 ] }
 
 [lints.clippy]

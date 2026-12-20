@@ -85,14 +85,16 @@ fn prefix_len_by(input: &[u8], is_match: impl Fn(u8) -> bool) -> usize {
 /// [`skip_while_class`].
 #[inline(always)]
 pub(crate) fn prefix_len_class<C: ClassSpec>(input: &[u8]) -> usize {
-  prefix_len_by(input, |byte| C::CLASS.contains(byte))
+  prefix_len_by(input, crate::class::table::class_contains::<C>)
 }
 
 /// The index of the first byte of `input` in `C`'s class: the scalar loop of
 /// [`skip_until_class`].
 #[inline(always)]
 pub(crate) fn find_class<C: ClassSpec>(input: &[u8]) -> Option<usize> {
-  input.iter().position(|&byte| C::CLASS.contains(byte))
+  input
+    .iter()
+    .position(|&byte| crate::class::table::class_contains::<C>(byte))
 }
 
 #[inline(always)]
@@ -319,6 +321,142 @@ pub(crate) const fn class_probe(default: usize, chunk: usize) -> usize {
   // backend at once: `64` means "a whole chunk" on AVX-512 and stays 16 on
   // SSE2 instead of failing the build.
   if probe > chunk { chunk } else { probe }
+}
+
+/// Measurement hook override for needle kernels (`skip_until`, `skip_while`),
+/// or `None` when `--cfg memspan_needle_probe` is unset. `Some(0)` disables
+/// the scalar probe entirely.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(target_arch = "x86", target_feature = "sse2"),
+  all(target_arch = "x86_64", target_feature = "sse2"),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+pub(crate) const NEEDLE_PROBE_OVERRIDE: Option<usize> = cfg_select! {
+  memspan_needle_probe = "0" => Some(0usize),
+  memspan_needle_probe = "4" => Some(4usize),
+  memspan_needle_probe = "8" => Some(8usize),
+  memspan_needle_probe = "16" => Some(16usize),
+  memspan_needle_probe = "32" => Some(32usize),
+  memspan_needle_probe = "64" => Some(64usize),
+  _ => None,
+};
+
+/// Selects the scalar-probe width for a SIMD backend's needle kernels, clamped
+/// to `chunk`.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(target_arch = "x86", target_feature = "sse2"),
+  all(target_arch = "x86_64", target_feature = "sse2"),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+#[inline(always)]
+pub(crate) const fn needle_probe(default: usize, chunk: usize) -> usize {
+  #[cfg(not(any(
+    memspan_needle_probe = "0",
+    memspan_needle_probe = "4",
+    memspan_needle_probe = "8",
+    memspan_needle_probe = "16",
+    memspan_needle_probe = "32",
+    memspan_needle_probe = "64",
+  )))]
+  const _: () = assert!(
+    NEEDLE_PROBE_OVERRIDE.is_none(),
+    "with `memspan_needle_probe` unset the override must be None"
+  );
+
+  let probe = match NEEDLE_PROBE_OVERRIDE {
+    Some(w) => w,
+    None => default,
+  };
+  if probe > chunk { chunk } else { probe }
+}
+
+/// Measurement hook override for nibble-table class kernels, or `None` when
+/// `--cfg memspan_table_probe` is unset. `Some(0)` disables the scalar probe.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(target_arch = "x86_64", target_feature = "sse2"),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+pub(crate) const TABLE_PROBE_OVERRIDE: Option<usize> = cfg_select! {
+  memspan_table_probe = "0" => Some(0usize),
+  memspan_table_probe = "4" => Some(4usize),
+  memspan_table_probe = "8" => Some(8usize),
+  memspan_table_probe = "16" => Some(16usize),
+  memspan_table_probe = "32" => Some(32usize),
+  memspan_table_probe = "64" => Some(64usize),
+  _ => None,
+};
+
+/// Selects the scalar-probe width for a table backend's nibble-table class
+/// kernels, clamped to `chunk`.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(target_arch = "x86_64", target_feature = "sse2"),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+#[inline(always)]
+pub(crate) const fn table_probe(default: usize, chunk: usize) -> usize {
+  #[cfg(not(any(
+    memspan_table_probe = "0",
+    memspan_table_probe = "4",
+    memspan_table_probe = "8",
+    memspan_table_probe = "16",
+    memspan_table_probe = "32",
+    memspan_table_probe = "64",
+  )))]
+  const _: () = assert!(
+    TABLE_PROBE_OVERRIDE.is_none(),
+    "with `memspan_table_probe` unset the override must be None"
+  );
+
+  let probe = match TABLE_PROBE_OVERRIDE {
+    Some(w) => w,
+    None => default,
+  };
+  if probe > chunk { chunk } else { probe }
+}
+
+/// Measurement hook override for table-vs-compare cost bars (`TABLE_MIN`,
+/// `TABLE_MIN_UNIVERSAL`, `SCALAR_TABLE_MIN`), or `None` when
+/// `--cfg memspan_table_min` is unset. `Some(0)` forces tables everywhere;
+/// `Some(255)` disables tables everywhere.
+pub(crate) const TABLE_MIN_OVERRIDE: Option<usize> = cfg_select! {
+  memspan_table_min = "0" => Some(0usize),
+  memspan_table_min = "3" => Some(3usize),
+  memspan_table_min = "4" => Some(4usize),
+  memspan_table_min = "5" => Some(5usize),
+  memspan_table_min = "6" => Some(6usize),
+  memspan_table_min = "7" => Some(7usize),
+  memspan_table_min = "8" => Some(8usize),
+  memspan_table_min = "255" => Some(255usize),
+  _ => None,
+};
+
+/// Selects a table cost bar (`TABLE_MIN`, `TABLE_MIN_UNIVERSAL`, or
+/// `SCALAR_TABLE_MIN`).
+#[inline(always)]
+pub(crate) const fn table_min(default: usize) -> usize {
+  #[cfg(not(any(
+    memspan_table_min = "0",
+    memspan_table_min = "3",
+    memspan_table_min = "4",
+    memspan_table_min = "5",
+    memspan_table_min = "6",
+    memspan_table_min = "7",
+    memspan_table_min = "8",
+    memspan_table_min = "255",
+  )))]
+  const _: () = assert!(
+    TABLE_MIN_OVERRIDE.is_none(),
+    "with `memspan_table_min` unset the override must be None"
+  );
+
+  match TABLE_MIN_OVERRIDE {
+    Some(v) => v,
+    None => default,
+  }
 }
 
 // ── the scalar tier's skip_until ─────────────────────────────────────────────

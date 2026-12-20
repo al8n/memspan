@@ -1,5 +1,7 @@
 //! Byte classes as types: the sets the class scans test each byte against.
 
+pub(crate) mod table;
+
 /// A set of byte values: some single bytes and some inclusive ranges.
 ///
 /// A byte is in the class when it equals one of the bytes or falls in one of
