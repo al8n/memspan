@@ -12,6 +12,11 @@ use core::arch::x86::*;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use core::arch::x86_64::*;
 
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+use crate::class::table::ClassTable;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use crate::needles::arch::x86::{Avx2, Avx512, eq_any_mask_avx2, eq_any_mask_avx512};
 #[cfg(all(
