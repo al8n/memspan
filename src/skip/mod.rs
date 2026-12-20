@@ -2182,7 +2182,48 @@ fn skip_while_class_from<C: ClassSpec>(tier: impl FnOnce() -> Proven, input: &[u
       prefix_len_class::<C>(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, prefix_len_class::<C>, sse2::skip_while_class::<C>, avx2::skip_while_class::<C>, avx512::skip_while_class::<C>)
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return prefix_len_class::<C>(input);
+      }
+      let p = tier();
+      #[cfg(target_arch = "x86_64")]
+      {
+        if p.avx512() && input.len() >= 64 {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+          // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof
+          // (`Proven`), and that tier proves the Ice Lake set, the features
+          // this kernel is compiled with (`Tier`'s invariant).
+          return unsafe { avx512::skip_while_class::<C>(input) };
+        }
+        if p.avx2() {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+          if input.len() >= 32 {
+            // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's
+            // proof, and both prove the x86-64-v3 set, the features this
+            // kernel is compiled with (`Tier`'s invariant).
+            return unsafe { avx2::skip_while_class::<C>(input) };
+          }
+          // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's
+          // proof, and both prove the x86-64-v3 set, the features this
+          // 128-bit kernel is compiled with (`Tier`'s invariant).
+          return unsafe { sse2::skip_while_class_v3::<C>(input) };
+        }
+      }
+      if !p.sse2() || cfg!(memspan_disable_sse2) {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return cold_run(|| prefix_len_class::<C>(input));
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+      // SAFETY: `p.sse2()` holds here, since the scalar arm returned
+      // otherwise, and every tier with SSE2's bit proves SSE2, the feature
+      // this kernel is compiled with (`Tier`'s invariant).
+      unsafe { sse2::skip_while_class::<C>(input) }
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
@@ -2256,7 +2297,48 @@ fn skip_until_class_from<C: ClassSpec>(
       find_class::<C>(input)
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
-      x86_class_dispatch!(tier, input, find_class::<C>, sse2::skip_until_class::<C>, avx2::skip_until_class::<C>, avx512::skip_until_class::<C>)
+      if input.len() < 16 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return find_class::<C>(input);
+      }
+      let p = tier();
+      #[cfg(target_arch = "x86_64")]
+      {
+        if p.avx512() && input.len() >= 64 {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+          // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof
+          // (`Proven`), and that tier proves the Ice Lake set, the features
+          // this kernel is compiled with (`Tier`'s invariant).
+          return unsafe { avx512::skip_until_class::<C>(input) };
+        }
+        if p.avx2() {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+          if input.len() >= 32 {
+            // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's
+            // proof, and both prove the x86-64-v3 set, the features this
+            // kernel is compiled with (`Tier`'s invariant).
+            return unsafe { avx2::skip_until_class::<C>(input) };
+          }
+          // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's
+          // proof, and both prove the x86-64-v3 set, the features this
+          // 128-bit kernel is compiled with (`Tier`'s invariant).
+          return unsafe { sse2::skip_until_class_v3::<C>(input) };
+        }
+      }
+      if !p.sse2() || cfg!(memspan_disable_sse2) {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return cold_run(|| find_class::<C>(input));
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+      // SAFETY: `p.sse2()` holds here, since the scalar arm returned
+      // otherwise, and every tier with SSE2's bit proves SSE2, the feature
+      // this kernel is compiled with (`Tier`'s invariant).
+      unsafe { sse2::skip_until_class::<C>(input) }
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]

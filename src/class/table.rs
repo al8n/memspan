@@ -59,6 +59,14 @@ pub(crate) struct ByteTable {
 pub(crate) const UNIVERSAL_BIT_MASK: [u8; 16] =
   [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
 
+/// 256-bit replicated [`UNIVERSAL_BIT_MASK`] for AVX2 table loads.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) const UNIVERSAL_BIT_MASK_32: [u8; 32] = broadcast_32(UNIVERSAL_BIT_MASK);
+
+/// 512-bit replicated [`UNIVERSAL_BIT_MASK`] for AVX-512 table loads.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+pub(crate) const UNIVERSAL_BIT_MASK_64: [u8; 64] = broadcast_64(UNIVERSAL_BIT_MASK);
+
 /// Replicates a 16-byte nibble table across both 128-bit lanes of a 256-bit
 /// AVX2 vector at compile time.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -264,6 +272,14 @@ pub(crate) trait ClassTable: ClassSpec {
   const COST: usize = class_cost(&Self::CLASS);
   const TABLE: ByteTable = ByteTable::new(&Self::CLASS);
   const BITS: &'static [u8; 32] = &Self::TABLE.bits;
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  const LO_32: [u8; 32] = broadcast_32(Self::TABLE.lo);
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  const HI_32: [u8; 32] = broadcast_32(Self::TABLE.hi);
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  const LO_64: [u8; 64] = broadcast_64(Self::TABLE.lo);
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  const HI_64: [u8; 64] = broadcast_64(Self::TABLE.hi);
 }
 
 impl<C: ClassSpec> ClassTable for C {}

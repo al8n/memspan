@@ -18,10 +18,32 @@ use core::arch::x86::*;
 use core::arch::x86_64::*;
 
 use crate::Needles;
+#[cfg(target_arch = "x86_64")]
+use crate::class::table::{ClassTable, TableForm, UNIVERSAL_BIT_MASK};
 use crate::needles::NeedleSet;
 use crate::needles::arch::x86::eq_any_mask_sse2;
 
 const CHUNK: usize = 16;
+
+#[cfg(target_arch = "x86_64")]
+const TABLE_MIN_V3: usize = super::table_min(5);
+#[cfg(target_arch = "x86_64")]
+const TABLE_MIN_UNIVERSAL_V3: usize = super::table_min(7);
+#[cfg(target_arch = "x86_64")]
+const TABLE_PROBE_V3: usize = super::table_probe(8, CHUNK);
+
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(TABLE_PROBE_V3 <= CHUNK);
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(
+  super::TABLE_MIN_OVERRIDE.is_some() || (TABLE_MIN_V3 == 5 && TABLE_MIN_UNIVERSAL_V3 == 7),
+  "128-bit v3 table cost bars start at (5, 7) until Run 3 measures them."
+);
+#[cfg(target_arch = "x86_64")]
+const _: () = assert!(
+  super::TABLE_PROBE_OVERRIDE.is_some() || TABLE_PROBE_V3 == 8,
+  "128-bit v3 TABLE_PROBE starts at 8 until Run 3 measures it."
+);
 
 /// Bytes classified scalar before the vector loop, narrower than one chunk.
 ///
@@ -200,20 +222,27 @@ fn movemask(m: __m128i) -> u32 {
   _mm_movemask_epi8(m) as u32
 }
 
+/// Loads a bounds-proved `CHUNK`-byte array with an unaligned SSE2 load.
+#[inline]
+#[target_feature(enable = "sse2")]
+fn load_chunk(bytes: &[u8; CHUNK]) -> __m128i {
+  // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `_mm_loadu_si128`
+  // reads, and the load needs no alignment.
+  unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
+}
+
 /// The `CHUNK` bytes of `input` from `at`, or `None` when fewer remain.
 ///
-/// Every vector load in this module goes through this or [`load_last`], so each
-/// read is bounds-checked by construction. The kernels' loop conditions already
-/// prove the bound: the check folds into them, and each kernel's `else` arm is
-/// unreachable. That arm still returns the scalar answer, so it would be correct
-/// if it were reached.
+/// Every vector load in this module goes through this, [`load_chunk`], or
+/// [`load_last`], so each read is bounds-checked by construction. The kernels'
+/// loop conditions already prove the bound: the check folds into them, and each
+/// kernel's `else` arm is unreachable. That arm still returns the scalar answer,
+/// so it would be correct if it were reached.
 #[inline]
 #[target_feature(enable = "sse2")]
 fn load_at(input: &[u8], at: usize) -> Option<__m128i> {
   let bytes: &[u8; CHUNK] = input.get(at..)?.first_chunk()?;
-  // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `_mm_loadu_si128`
-  // reads, and the load needs no alignment.
-  Some(unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) })
+  Some(load_chunk(bytes))
 }
 
 /// The last `CHUNK` bytes of `input`, or `None` when it is shorter: the load the
@@ -222,8 +251,7 @@ fn load_at(input: &[u8], at: usize) -> Option<__m128i> {
 #[target_feature(enable = "sse2")]
 fn load_last(input: &[u8]) -> Option<__m128i> {
   let bytes: &[u8; CHUNK] = input.last_chunk()?;
-  // SAFETY: as in `load_at`: `CHUNK` readable bytes, and no alignment needed.
-  Some(unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) })
+  Some(load_chunk(bytes))
 }
 
 macro_rules! skip_ascii_class {
@@ -393,6 +421,163 @@ fn class_mask<C: crate::ClassSpec>(chunk: __m128i) -> __m128i {
 // The generic class kernels: `skip_while_class` and `skip_until_class`.
 skip_ascii_class!(generic_while skip_while_class);
 skip_ascii_class!(generic_until skip_until_class);
+
+/// 128-bit nibble-table non-match mask (`0xFF` where byte is NOT in `C`, `0x00`
+/// where it is), compiled under the x86-64-v3 set (`_mm_shuffle_epi8`).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn table_non_match_mask_v3<C: crate::ClassSpec>(chunk: __m128i) -> __m128i {
+  let mask_0f = _mm_set1_epi8(0x0F);
+  let zero = _mm_setzero_si128();
+  let hi_idx = _mm_and_si128(_mm_srli_epi16::<4>(chunk), mask_0f);
+  let prod = match C::TABLE.form {
+    TableForm::Rectangles => {
+      let lo_tbl = load_chunk(&C::TABLE.lo);
+      let hi_tbl = load_chunk(&C::TABLE.hi);
+      let lo_idx = if C::TABLE.ascii_only {
+        chunk
+      } else {
+        _mm_and_si128(chunk, mask_0f)
+      };
+      let lo_bits = _mm_shuffle_epi8(lo_tbl, lo_idx);
+      let hi_bits = _mm_shuffle_epi8(hi_tbl, hi_idx);
+      _mm_and_si128(lo_bits, hi_bits)
+    }
+    TableForm::Universal => {
+      let lo_tbl = load_chunk(&C::TABLE.lo);
+      let hi_tbl = load_chunk(&C::TABLE.hi);
+      let bit_tbl = load_chunk(&UNIVERSAL_BIT_MASK);
+      let sign_bit = _mm_set1_epi8(0x80u8 as i8);
+      let col_bits = _mm_or_si128(
+        _mm_shuffle_epi8(lo_tbl, chunk),
+        _mm_shuffle_epi8(hi_tbl, _mm_xor_si128(chunk, sign_bit)),
+      );
+      let bit_mask = _mm_shuffle_epi8(bit_tbl, hi_idx);
+      _mm_and_si128(col_bits, bit_mask)
+    }
+  };
+  _mm_cmpeq_epi8(prod, zero)
+}
+
+/// 128-bit AVX2-tier (`x86-64-v3`) generic `skip_while_class`, entered for
+/// 16..32-byte inputs at the AVX2 and AVX-512 tiers (HTTP token sizes).
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+pub(super) fn skip_while_class_v3<C: crate::ClassSpec>(input: &[u8]) -> usize {
+  if C::TABLE.use_table(C::COST, TABLE_MIN_V3, TABLE_MIN_UNIVERSAL_V3) {
+    let len = input.len();
+    if len < CHUNK {
+      return super::prefix_len_class::<C>(input);
+    }
+    if TABLE_PROBE_V3 > 0 {
+      let Some(head) = input.get(..TABLE_PROBE_V3) else {
+        return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+      };
+      let first = super::prefix_len_class::<C>(head);
+      if first != TABLE_PROBE_V3 {
+        return first;
+      }
+    }
+
+    let (mut cur, rem) = if TABLE_PROBE_V3 == CHUNK {
+      let Some(r) = input.get(CHUNK..) else {
+        return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+      };
+      (CHUNK, r)
+    } else {
+      (0usize, input)
+    };
+
+    let (chunks, _) = rem.as_chunks::<CHUNK>();
+    for b in chunks {
+      let bits = movemask(table_non_match_mask_v3::<C>(load_chunk(b)));
+      if bits != 0 {
+        return cur + bits.trailing_zeros() as usize;
+      }
+      cur += CHUNK;
+    }
+
+    if cur == len {
+      return len;
+    }
+
+    let overlap_start = len - CHUNK;
+    let Some(last) = input.last_chunk::<CHUNK>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+    };
+    let bits = movemask(table_non_match_mask_v3::<C>(load_chunk(last)));
+    let already = cur - overlap_start;
+    let non_match = bits & ((!0u32) << already);
+    if non_match != 0 {
+      overlap_start + non_match.trailing_zeros() as usize
+    } else {
+      len
+    }
+  } else {
+    skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
+  }
+}
+
+/// 128-bit AVX2-tier (`x86-64-v3`) generic `skip_until_class`, entered for
+/// 16..32-byte inputs at the AVX2 and AVX-512 tiers.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+pub(super) fn skip_until_class_v3<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
+  if C::TABLE.use_table(C::COST, TABLE_MIN_V3, TABLE_MIN_UNIVERSAL_V3) {
+    let len = input.len();
+    if len < CHUNK {
+      return super::find_class::<C>(input);
+    }
+    if TABLE_PROBE_V3 > 0 {
+      let Some(head) = input.get(..TABLE_PROBE_V3) else {
+        return super::cold_find_with(input, super::find_class::<C>);
+      };
+      if let Some(hit) = super::find_class::<C>(head) {
+        return Some(hit);
+      }
+    }
+
+    let (mut cur, rem) = if TABLE_PROBE_V3 == CHUNK {
+      let Some(r) = input.get(CHUNK..) else {
+        return super::cold_find_with(input, super::find_class::<C>);
+      };
+      (CHUNK, r)
+    } else {
+      (0usize, input)
+    };
+
+    let (chunks, _) = rem.as_chunks::<CHUNK>();
+    for b in chunks {
+      let bits = movemask(table_non_match_mask_v3::<C>(load_chunk(b)));
+      if bits != 0xFFFF {
+        return Some(cur + ((!bits) & 0xFFFF).trailing_zeros() as usize);
+      }
+      cur += CHUNK;
+    }
+
+    if cur == len {
+      return None;
+    }
+
+    let overlap_start = len - CHUNK;
+    let Some(last) = input.last_chunk::<CHUNK>() else {
+      return super::cold_find_with(input, super::find_class::<C>);
+    };
+    let bits = movemask(table_non_match_mask_v3::<C>(load_chunk(last)));
+    let already = cur - overlap_start;
+    let hit = (!bits) & ((!0u32) << already) & 0xFFFF;
+    if hit != 0 {
+      Some(overlap_start + hit.trailing_zeros() as usize)
+    } else {
+      None
+    }
+  } else {
+    skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
+  }
+}
 
 skip_ascii_class!(skip_binary, prefix_len_binary, binary_mask, "sse2");
 skip_ascii_class!(

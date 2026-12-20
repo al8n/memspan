@@ -12,10 +12,29 @@
 use core::arch::x86_64::*;
 
 use crate::Needles;
+use crate::class::table::{ClassTable, TableForm, UNIVERSAL_BIT_MASK_64};
 use crate::needles::NeedleSet;
 use crate::needles::arch::x86::{Avx512, eq_any_mask_avx512};
 
 const CHUNK: usize = 64;
+
+/// Minimum class cost (`bytes + 2 * ranges`) to select the nibble-table path
+/// for [`TableForm::Rectangles`].
+const TABLE_MIN: usize = super::table_min(5);
+/// Minimum class cost to select the nibble-table path for [`TableForm::Universal`].
+const TABLE_MIN_UNIVERSAL: usize = super::table_min(7);
+/// Scalar probe width before the nibble-table vector loop (starts at `CLASS_PROBE`).
+const TABLE_PROBE: usize = super::table_probe(CHUNK, CHUNK);
+
+const _: () = assert!(TABLE_PROBE <= CHUNK);
+const _: () = assert!(
+  super::TABLE_MIN_OVERRIDE.is_some() || (TABLE_MIN == 5 && TABLE_MIN_UNIVERSAL == 7),
+  "AVX-512 table cost bars start at (5, 7) until Run 3 measures them."
+);
+const _: () = assert!(
+  super::TABLE_PROBE_OVERRIDE.is_some() || TABLE_PROBE == CHUNK,
+  "AVX-512 TABLE_PROBE starts at CHUNK until Run 3 measures it."
+);
 
 /// Bytes classified scalar before the vector loop, defaulting to one chunk.
 ///
@@ -191,22 +210,31 @@ fn ascii_control_mask(c: __m512i) -> u64 {
 
 // ── skip_ascii_class macro ───────────────────────────────────────────────────
 
+/// Loads a bounds-proved `CHUNK`-byte array with an unaligned AVX-512 load.
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn load_chunk(bytes: &[u8; CHUNK]) -> __m512i {
+  // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `_mm512_loadu_si512`
+  // reads, and the load needs no alignment.
+  unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) }
+}
+
 /// The `CHUNK` bytes of `input` from `at`, or `None` when fewer remain.
 ///
-/// Every vector load in this module goes through this or [`load_last`], so each
-/// read is bounds-checked by construction. The kernels' loop conditions already
-/// prove the bound: the check folds into them, and each kernel's `else` arm is
-/// unreachable. That arm still returns the scalar answer, so it would be correct
-/// if it were reached.
+/// Every vector load in this module goes through this, [`load_chunk`], or
+/// [`load_last`], so each read is bounds-checked by construction. The kernels'
+/// loop conditions already prove the bound: the check folds into them, and each
+/// kernel's `else` arm is unreachable. That arm still returns the scalar answer,
+/// so it would be correct if it were reached.
 #[inline]
 #[target_feature(
   enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
 )]
 fn load_at(input: &[u8], at: usize) -> Option<__m512i> {
   let bytes: &[u8; CHUNK] = input.get(at..)?.first_chunk()?;
-  // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `_mm512_loadu_si512`
-  // reads, and the load needs no alignment.
-  Some(unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) })
+  Some(load_chunk(bytes))
 }
 
 /// The last `CHUNK` bytes of `input`, or `None` when it is shorter: the load the
@@ -217,8 +245,7 @@ fn load_at(input: &[u8], at: usize) -> Option<__m512i> {
 )]
 fn load_last(input: &[u8]) -> Option<__m512i> {
   let bytes: &[u8; CHUNK] = input.last_chunk()?;
-  // SAFETY: as in `load_at`: `CHUNK` readable bytes, and no alignment needed.
-  Some(unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) })
+  Some(load_chunk(bytes))
 }
 
 macro_rules! skip_ascii_class {
@@ -233,14 +260,173 @@ macro_rules! skip_ascii_class {
     #[inline]
     #[target_feature(enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr")]
     pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> usize {
-      skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
+      if C::TABLE.use_table(C::COST, TABLE_MIN, TABLE_MIN_UNIVERSAL) {
+        let len = input.len();
+        if len < CHUNK {
+          return super::prefix_len_class::<C>(input);
+        }
+        if TABLE_PROBE > 0 {
+          let Some(head) = input.get(..TABLE_PROBE) else {
+            return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+          };
+          let first = super::prefix_len_class::<C>(head);
+          if first != TABLE_PROBE {
+            return first;
+          }
+        }
+
+        let (mut cur, rem) = if TABLE_PROBE == CHUNK {
+          let Some(r) = input.get(CHUNK..) else {
+            return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+          };
+          (CHUNK, r)
+        } else {
+          (0usize, input)
+        };
+
+        let (chunks, _) = rem.as_chunks::<CHUNK>();
+        if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+          let bits = table_match_mask::<C>(load_chunk(first_chunk));
+          if bits != !0u64 {
+            return cur + (!bits).trailing_zeros() as usize;
+          }
+          cur += CHUNK;
+
+          let (quads, rest) = tail_chunks.as_chunks::<4>();
+          for [b0, b1, b2, b3] in quads {
+            let m0 = table_match_mask::<C>(load_chunk(b0));
+            let m1 = table_match_mask::<C>(load_chunk(b1));
+            let m2 = table_match_mask::<C>(load_chunk(b2));
+            let m3 = table_match_mask::<C>(load_chunk(b3));
+            if (m0 & m1) & (m2 & m3) != !0u64 {
+              if m0 != !0u64 {
+                return cur + (!m0).trailing_zeros() as usize;
+              }
+              if m1 != !0u64 {
+                return cur + CHUNK + (!m1).trailing_zeros() as usize;
+              }
+              if m2 != !0u64 {
+                return cur + 2 * CHUNK + (!m2).trailing_zeros() as usize;
+              }
+              return cur + 3 * CHUNK + (!m3).trailing_zeros() as usize;
+            }
+            cur += 4 * CHUNK;
+          }
+
+          for b in rest {
+            let bits = table_match_mask::<C>(load_chunk(b));
+            if bits != !0u64 {
+              return cur + (!bits).trailing_zeros() as usize;
+            }
+            cur += CHUNK;
+          }
+        }
+
+        if cur == len {
+          return len;
+        }
+
+        let overlap_start = len - CHUNK;
+        let Some(last) = input.last_chunk::<CHUNK>() else {
+          return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+        };
+        let bits = table_match_mask::<C>(load_chunk(last));
+        let already = cur - overlap_start;
+        let non_match = (!bits) & ((!0u64) << already);
+        if non_match != 0 {
+          overlap_start + non_match.trailing_zeros() as usize
+        } else {
+          len
+        }
+      } else {
+        skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
+      }
     }
   };
   (generic_until $name:ident) => {
     #[inline]
     #[target_feature(enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr")]
     pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
-      skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
+      if C::TABLE.use_table(C::COST, TABLE_MIN, TABLE_MIN_UNIVERSAL) {
+        let len = input.len();
+        if len < CHUNK {
+          return super::find_class::<C>(input);
+        }
+        if TABLE_PROBE > 0 {
+          let Some(head) = input.get(..TABLE_PROBE) else {
+            return super::cold_find_with(input, super::find_class::<C>);
+          };
+          if let Some(hit) = super::find_class::<C>(head) {
+            return Some(hit);
+          }
+        }
+
+        let (mut cur, rem) = if TABLE_PROBE == CHUNK {
+          let Some(r) = input.get(CHUNK..) else {
+            return super::cold_find_with(input, super::find_class::<C>);
+          };
+          (CHUNK, r)
+        } else {
+          (0usize, input)
+        };
+
+        let (chunks, _) = rem.as_chunks::<CHUNK>();
+        if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+          let bits = table_match_mask::<C>(load_chunk(first_chunk));
+          if bits != 0 {
+            return Some(cur + bits.trailing_zeros() as usize);
+          }
+          cur += CHUNK;
+
+          let (quads, rest) = tail_chunks.as_chunks::<4>();
+          for [b0, b1, b2, b3] in quads {
+            let m0 = table_match_mask::<C>(load_chunk(b0));
+            let m1 = table_match_mask::<C>(load_chunk(b1));
+            let m2 = table_match_mask::<C>(load_chunk(b2));
+            let m3 = table_match_mask::<C>(load_chunk(b3));
+            if (m0 | m1) | (m2 | m3) != 0 {
+              if m0 != 0 {
+                return Some(cur + m0.trailing_zeros() as usize);
+              }
+              if m1 != 0 {
+                return Some(cur + CHUNK + m1.trailing_zeros() as usize);
+              }
+              if m2 != 0 {
+                return Some(cur + 2 * CHUNK + m2.trailing_zeros() as usize);
+              }
+              return Some(cur + 3 * CHUNK + m3.trailing_zeros() as usize);
+            }
+            cur += 4 * CHUNK;
+          }
+
+          for b in rest {
+            let bits = table_match_mask::<C>(load_chunk(b));
+            if bits != 0 {
+              return Some(cur + bits.trailing_zeros() as usize);
+            }
+            cur += CHUNK;
+          }
+        }
+
+        if cur == len {
+          return None;
+        }
+
+        let overlap_start = len - CHUNK;
+        let Some(last) = input.last_chunk::<CHUNK>() else {
+          return super::cold_find_with(input, super::find_class::<C>);
+        };
+        let bits = table_match_mask::<C>(load_chunk(last));
+        let already = cur - overlap_start;
+        let hit = bits & ((!0u64) << already);
+        if hit != 0 {
+          Some(overlap_start + hit.trailing_zeros() as usize)
+        } else {
+          None
+        }
+      } else {
+        skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
+      }
     }
   };
   (@while $input:ident, $prefix_len:expr, $mask:expr) => {{
@@ -362,6 +548,46 @@ macro_rules! skip_ascii_class {
       None
     }
   }};
+}
+
+/// Bit `i` is set iff lane `i` of `chunk` belongs to `C`'s class, via
+/// `_mm512_shuffle_epi8` and `_mm512_test_epi8_mask` (`vptestmb`).
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn table_match_mask<C: crate::ClassSpec>(chunk: __m512i) -> u64 {
+  let mask_0f = _mm512_set1_epi8(0x0F);
+  let hi_idx = _mm512_and_si512(_mm512_srli_epi16::<4>(chunk), mask_0f);
+  match C::TABLE.form {
+    TableForm::Rectangles => {
+      let lo_tbl = load_chunk(&C::LO_64);
+      let hi_tbl = load_chunk(&C::HI_64);
+      // When high-nibble rows 8..15 are all empty (`ascii_only`), `vpshufb`
+      // zeroes lanes with bit 7 set and ignores bits 4..6, so raw `chunk`
+      // indexes `lo_tbl` without masking `& 0x0F`.
+      let lo_idx = if C::TABLE.ascii_only {
+        chunk
+      } else {
+        _mm512_and_si512(chunk, mask_0f)
+      };
+      let lo_bits = _mm512_shuffle_epi8(lo_tbl, lo_idx);
+      let hi_bits = _mm512_shuffle_epi8(hi_tbl, hi_idx);
+      _mm512_test_epi8_mask(lo_bits, hi_bits)
+    }
+    TableForm::Universal => {
+      let lo_tbl = load_chunk(&C::LO_64);
+      let hi_tbl = load_chunk(&C::HI_64);
+      let bit_tbl = load_chunk(&UNIVERSAL_BIT_MASK_64);
+      let sign_bit = _mm512_set1_epi8(0x80u8 as i8);
+      let col_bits = _mm512_or_si512(
+        _mm512_shuffle_epi8(lo_tbl, chunk),
+        _mm512_shuffle_epi8(hi_tbl, _mm512_xor_si512(chunk, sign_bit)),
+      );
+      let bit_mask = _mm512_shuffle_epi8(bit_tbl, hi_idx);
+      _mm512_test_epi8_mask(col_bits, bit_mask)
+    }
+  }
 }
 
 /// Bits whose byte is in `C`'s class are set: one compare per single byte and
