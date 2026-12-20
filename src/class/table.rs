@@ -253,7 +253,7 @@ pub(crate) const fn class_cost(class: &Class) -> usize {
 pub(crate) trait ClassTable: ClassSpec {
   const COST: usize = class_cost(&Self::CLASS);
   const TABLE: ByteTable = ByteTable::new(&Self::CLASS);
-  const BITS: &'static [u8; 32] = &Self::TABLE.bits;
+  const TABLE_REF: &'static ByteTable = &Self::TABLE;
   #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
   const LO_32: [u8; 32] = broadcast_32(Self::TABLE.lo);
   #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -281,8 +281,7 @@ const _: () = assert!(
 #[inline(always)]
 pub(crate) fn class_contains<C: ClassSpec>(byte: u8) -> bool {
   if SCALAR_TABLE_MIN != usize::MAX && C::COST >= SCALAR_TABLE_MIN {
-    let bits = C::BITS;
-    (bits[(byte >> 3) as usize] & (1u8 << (byte & 7))) != 0
+    C::TABLE_REF.contains(byte)
   } else {
     C::CLASS.contains(byte)
   }
@@ -385,15 +384,17 @@ mod tests {
     &[]
   );
 
-  // Q3 boundary classes: costs 3, 4, 4, 3, and Universal cost 7.
+  // Q3 boundary classes: costs 3, 4, 4, 3, and the minimum-cost Universal class
+  // (cost 8: 6 single bytes + 1 three-row range = 9 distinct non-empty rows;
+  // any class of cost <= 7 has at most cost + 1 <= 8 distinct non-empty rows).
   def_spec!(ThreeBytes, b" \t\n", &[]);
   def_spec!(FourBytes, b" \t\r\n", &[]);
   def_spec!(TwoRanges, b"", &[(b'a', b'z'), (b'0', b'9')]);
   def_spec!(OneByteOneRange, b"_", &[(b'a', b'z')]);
   def_spec!(
-    UniversalCost7,
-    &[0x00, 0x11, 0x22, 0x33, 0x44],
-    &[(0x55, 0x88)]
+    UniversalMinCost,
+    &[0x00, 0x11, 0x22, 0x33, 0x44, 0x55],
+    &[(0x66, 0x88)]
   );
 
   #[test]
@@ -414,7 +415,7 @@ mod tests {
     check_spec::<FourBytes>("FourBytes");
     check_spec::<TwoRanges>("TwoRanges");
     check_spec::<OneByteOneRange>("OneByteOneRange");
-    check_spec::<UniversalCost7>("UniversalCost7");
+    check_spec::<UniversalMinCost>("UniversalMinCost");
 
     // 1000 xorshift64-seeded random classes with a fixed seed.
     let mut state: u64 = 0x5EED_CAFE_BABE_1234;
@@ -465,13 +466,15 @@ mod tests {
   #[test]
   fn the_forms_are_chosen_at_the_boundary() {
     assert_eq!(Tchar::TABLE.form, TableForm::Rectangles);
-    assert!(Tchar::TABLE.ascii_only);
     assert_eq!(FieldContent::TABLE.form, TableForm::Rectangles);
-    assert!(!FieldContent::TABLE.ascii_only);
     assert_eq!(EightRows::TABLE.form, TableForm::Rectangles);
-    assert!(EightRows::TABLE.ascii_only);
     assert_eq!(NineRows::TABLE.form, TableForm::Universal);
-    assert!(!NineRows::TABLE.ascii_only);
+    const {
+      assert!(Tchar::TABLE.ascii_only);
+      assert!(!FieldContent::TABLE.ascii_only);
+      assert!(EightRows::TABLE.ascii_only);
+      assert!(!NineRows::TABLE.ascii_only);
+    }
   }
 
   #[test]
@@ -482,20 +485,23 @@ mod tests {
     assert_eq!(FourBytes::COST, 4);
     assert_eq!(TwoRanges::COST, 4);
     assert_eq!(OneByteOneRange::COST, 3);
-    assert_eq!(UniversalCost7::COST, 7);
-    assert_eq!(UniversalCost7::TABLE.form, TableForm::Universal);
+    assert_eq!(UniversalMinCost::COST, 8);
+    assert_eq!(UniversalMinCost::TABLE.form, TableForm::Universal);
 
     // Against the start bars (5 for Rectangles, 7 for Universal):
-    assert!(Tchar::TABLE.use_table(Tchar::COST, 5, 7));
-    assert!(FieldContent::TABLE.use_table(FieldContent::COST, 5, 7));
-    assert!(!ThreeBytes::TABLE.use_table(ThreeBytes::COST, 5, 7));
-    assert!(!FourBytes::TABLE.use_table(FourBytes::COST, 5, 7));
-    assert!(!TwoRanges::TABLE.use_table(TwoRanges::COST, 5, 7));
-    assert!(!OneByteOneRange::TABLE.use_table(OneByteOneRange::COST, 5, 7));
-    assert!(UniversalCost7::TABLE.use_table(UniversalCost7::COST, 5, 7));
-    assert!(!UniversalCost7::TABLE.use_table(6, 5, 7));
-    assert!(!Tchar::TABLE.use_table(usize::MAX, usize::MAX, usize::MAX));
-    assert!(!UniversalCost7::TABLE.use_table(usize::MAX, usize::MAX, usize::MAX));
+    const {
+      assert!(Tchar::TABLE.use_table(Tchar::COST, 5, 7));
+      assert!(FieldContent::TABLE.use_table(FieldContent::COST, 5, 7));
+      assert!(!ThreeBytes::TABLE.use_table(ThreeBytes::COST, 5, 7));
+      assert!(!FourBytes::TABLE.use_table(FourBytes::COST, 5, 7));
+      assert!(!TwoRanges::TABLE.use_table(TwoRanges::COST, 5, 7));
+      assert!(!OneByteOneRange::TABLE.use_table(OneByteOneRange::COST, 5, 7));
+      assert!(UniversalMinCost::TABLE.use_table(UniversalMinCost::COST, 5, 7));
+      assert!(UniversalMinCost::TABLE.use_table(7, 5, 7));
+      assert!(!UniversalMinCost::TABLE.use_table(6, 5, 7));
+      assert!(!Tchar::TABLE.use_table(usize::MAX, usize::MAX, usize::MAX));
+      assert!(!UniversalMinCost::TABLE.use_table(usize::MAX, usize::MAX, usize::MAX));
+    }
   }
 
   #[test]
@@ -517,7 +523,9 @@ mod tests {
     }
 
     assert_eq!(Repeated65kBytes::TABLE.form, TableForm::Rectangles);
-    assert!(Repeated65kBytes::TABLE.ascii_only);
+    const {
+      assert!(Repeated65kBytes::TABLE.ascii_only);
+    }
     for b in 0..=u8::MAX {
       assert_eq!(Repeated65kBytes::TABLE.contains(b), b == b'a');
       assert_eq!(class_contains::<Repeated65kBytes>(b), b == b'a');

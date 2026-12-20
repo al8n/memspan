@@ -1197,9 +1197,10 @@ fn the_rfc_9110_classes_answer_as_their_rules_at_every_tier() {
 }
 
 /// Every ordered pair of byte values `(a, b)` is classified identically at
-/// every tier for `Tchar` and `FieldContent`, planted across 16- and 32-byte
-/// chunk boundaries past any scalar probe, ruling out cross-lane nibble or
-/// carry interference in the nibble-table kernels.
+/// every tier for `Tchar` and `FieldContent`, planted at even+odd 16-bit lane
+/// positions past each backend's scalar probe (16..31B `_v3`, 32B AVX2, and
+/// 64B AVX-512), ruling out cross-lane `srli_epi16` carry interference in the
+/// nibble-table kernels.
 #[test]
 #[cfg_attr(
   miri,
@@ -1209,28 +1210,38 @@ fn every_byte_pair_is_classified_alike() {
   let _guard = lock();
   let tiers = tiers();
   let mut buf24 = [b'a'; 24];
-  let mut buf64 = [b'a'; 64];
+  let mut buf48 = [b'a'; 48];
+  let mut buf96 = [b'a'; 96];
   for built_in in &BUILT_INS {
     let (name, with, rule) = (built_in.name, built_in.with, built_in.rule);
     for a in 0u8..=255 {
       for b in 0u8..=255 {
-        buf24[15] = a;
-        buf24[16] = b;
-        buf64[31] = a;
-        buf64[32] = b;
+        buf24[16] = a;
+        buf24[17] = b;
+        buf48[32] = a;
+        buf48[33] = b;
+        buf96[64] = a;
+        buf96[65] = b;
         let want24 = if !rule(a) {
-          15
-        } else if !rule(b) {
           16
+        } else if !rule(b) {
+          17
         } else {
           24
         };
-        let want64 = if !rule(a) {
-          31
-        } else if !rule(b) {
+        let want48 = if !rule(a) {
           32
+        } else if !rule(b) {
+          33
         } else {
+          48
+        };
+        let want96 = if !rule(a) {
           64
+        } else if !rule(b) {
+          65
+        } else {
+          96
         };
         for &tier in &tiers {
           assert_eq!(
@@ -1239,9 +1250,14 @@ fn every_byte_pair_is_classified_alike() {
             "{name}_with len=24 pair=({a:#04x},{b:#04x}) at {tier:?}"
           );
           assert_eq!(
-            with(tier, &buf64),
-            want64,
-            "{name}_with len=64 pair=({a:#04x},{b:#04x}) at {tier:?}"
+            with(tier, &buf48),
+            want48,
+            "{name}_with len=48 pair=({a:#04x},{b:#04x}) at {tier:?}"
+          );
+          assert_eq!(
+            with(tier, &buf96),
+            want96,
+            "{name}_with len=96 pair=({a:#04x},{b:#04x}) at {tier:?}"
           );
         }
       }
