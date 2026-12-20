@@ -695,7 +695,7 @@ macro_rules! skip_ascii_class {
     #[inline(always)]
     #[cfg(target_feature = "neon")]
     pub(super) fn $name(input: &[u8]) -> usize {
-      skip_ascii_class!(@while input, super::$prefix_len, $mask)
+      skip_ascii_class!(@while input, super::$prefix_len, $mask; true)
     }
   };
   (generic_while $name:ident) => {
@@ -741,7 +741,7 @@ macro_rules! skip_ascii_class {
         }
         skip_while_class_table_long::<C>(input)
       } else {
-        skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
+        skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>; C::COST <= 8)
       }
     }
   };
@@ -783,11 +783,11 @@ macro_rules! skip_ascii_class {
         }
         skip_until_class_table_long::<C>(input)
       } else {
-        skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
+        skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>; C::COST <= 8)
       }
     }
   };
-  (@while $input:ident, $prefix_len:expr, $mask:expr) => {{
+  (@while $input:ident, $prefix_len:expr, $mask:expr; $unroll:expr) => {{
     let input = $input;
     let len = input.len();
 
@@ -821,8 +821,17 @@ macro_rules! skip_ascii_class {
       (0usize, input)
     };
 
+    const UNROLL: bool = $unroll;
     let (chunks, _) = rem.as_chunks::<NEON_CHUNK_SIZE>();
-    if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+    if !UNROLL {
+      for b in chunks {
+        let miss = !nibble_mask($mask(load_chunk(b)));
+        if miss != 0 {
+          return cur + (miss.trailing_zeros() / 4) as usize;
+        }
+        cur += NEON_CHUNK_SIZE;
+      }
+    } else if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
       let miss = !nibble_mask($mask(load_chunk(first_chunk)));
       if miss != 0 {
         return cur + (miss.trailing_zeros() / 4) as usize;
@@ -884,7 +893,7 @@ macro_rules! skip_ascii_class {
       len
     }
   }};
-  (@until $input:ident, $find:expr, $mask:expr) => {{
+  (@until $input:ident, $find:expr, $mask:expr; $unroll:expr) => {{
     let input = $input;
     let len = input.len();
     if len < NEON_CHUNK_SIZE {
@@ -908,8 +917,17 @@ macro_rules! skip_ascii_class {
       (0usize, input)
     };
 
+    const UNROLL: bool = $unroll;
     let (chunks, _) = rem.as_chunks::<NEON_CHUNK_SIZE>();
-    if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+    if !UNROLL {
+      for b in chunks {
+        let hit = nibble_mask($mask(load_chunk(b)));
+        if hit != 0 {
+          return Some(cur + (hit.trailing_zeros() / 4) as usize);
+        }
+        cur += NEON_CHUNK_SIZE;
+      }
+    } else if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
       let hit = nibble_mask($mask(load_chunk(first_chunk)));
       if hit != 0 {
         return Some(cur + (hit.trailing_zeros() / 4) as usize);

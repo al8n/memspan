@@ -679,7 +679,7 @@ macro_rules! skip_ascii_class {
     #[inline]
     #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
     pub(super) fn $name(input: &[u8]) -> usize {
-      skip_ascii_class!(@while input, super::$prefix_len, $mask)
+      skip_ascii_class!(@while input, super::$prefix_len, $mask; true)
     }
   };
   (generic_while $name:ident) => {
@@ -725,7 +725,7 @@ macro_rules! skip_ascii_class {
         }
         skip_while_class_table_long::<C>(input)
       } else {
-        skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
+        skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>; C::COST <= 8)
       }
     }
   };
@@ -767,11 +767,11 @@ macro_rules! skip_ascii_class {
         }
         skip_until_class_table_long::<C>(input)
       } else {
-        skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
+        skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>; C::COST <= 8)
       }
     }
   };
-  (@while $input:ident, $prefix_len:expr, $mask:expr) => {{
+  (@while $input:ident, $prefix_len:expr, $mask:expr; $unroll:expr) => {{
     let input = $input;
     let len = input.len();
     if len < CHUNK {
@@ -801,8 +801,17 @@ macro_rules! skip_ascii_class {
       (0usize, input)
     };
 
+    const UNROLL: bool = $unroll;
     let (chunks, _) = rem.as_chunks::<CHUNK>();
-    if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+    if !UNROLL {
+      for b in chunks {
+        let bits = movemask($mask(load_chunk(b)));
+        if bits != !0u32 {
+          return cur + (!bits).trailing_zeros() as usize;
+        }
+        cur += CHUNK;
+      }
+    } else if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
       let bits = movemask($mask(load_chunk(first_chunk)));
       if bits != !0u32 {
         return cur + (!bits).trailing_zeros() as usize;
@@ -862,7 +871,7 @@ macro_rules! skip_ascii_class {
       len
     }
   }};
-  (@until $input:ident, $find:expr, $mask:expr) => {{
+  (@until $input:ident, $find:expr, $mask:expr; $unroll:expr) => {{
     let input = $input;
     let len = input.len();
     if len < CHUNK {
@@ -886,8 +895,17 @@ macro_rules! skip_ascii_class {
       (0usize, input)
     };
 
+    const UNROLL: bool = $unroll;
     let (chunks, _) = rem.as_chunks::<CHUNK>();
-    if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+    if !UNROLL {
+      for b in chunks {
+        let bits = movemask($mask(load_chunk(b)));
+        if bits != 0 {
+          return Some(cur + bits.trailing_zeros() as usize);
+        }
+        cur += CHUNK;
+      }
+    } else if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
       let bits = movemask($mask(load_chunk(first_chunk)));
       if bits != 0 {
         return Some(cur + bits.trailing_zeros() as usize);
