@@ -51,9 +51,11 @@ PERFORMANCE
    (`_mm512_test_epi8_mask`), AVX2 (including 128-bit `x86-64-v3` on 16–31 byte inputs), NEON
    (`vtstq_u8`), and WASM SIMD128, plus 256-bit scalar bitmaps; shipped cost thresholds are
    `(5, 7, 5)` and nibble-table probe width is `0` on x86 and NEON
-5. Narrow needle scalar probes to `0` for fixed-count `skip_until` (`u8`, `[u8; N]`) and `8`
-   for runtime slices (`&[u8]`) and `skip_while` on SSE2, AVX2, AVX-512, and NEON; AVX-512
-   `CLASS_PROBE` stays at `64` where Zen 4/Intel (32) and Zen 5 (16) disagree
+5. Narrow needle scalar probes to `0` for fixed-count `skip_until` up to 8 bytes (`u8`,
+   `[u8; N]`) and `8` for small runtime slices (`&[u8]`) and `skip_while` on SSE2, AVX2,
+   AVX-512, and NEON, while keeping the full-chunk bitmap probe for sets above 8 underlying
+   needle bytes; AVX-512 `CLASS_PROBE` stays at `64` where Zen 4/Intel (32) and Zen 5 (16)
+   disagree
 6. Sign-bit ASCII masks and 4× OR-combined `skip_ascii`: direct `movemask`/`vpmovb2m`, NEON
    `vmaxvq_u8`, inline SSE2 for `<= 64` bytes on x86\_64 (avoiding `vzeroupper`), an 8-byte SWAR
    early exit on long runs, and direct chunk OR for `skip_until_or_non_ascii` on SSE2, AVX2,

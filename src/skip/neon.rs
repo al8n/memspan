@@ -26,8 +26,8 @@ const NEON_CHUNK_SIZE: usize = 16;
 /// | **0** | **1.25x (0.92x)**          | **1.50x (0.92x)**       |
 const NEEDLE_PROBE: usize = super::needle_probe(0, NEON_CHUNK_SIZE);
 
-/// Scalar probe width for dynamic `&[u8]` slice needles in `skip_until` and
-/// for `skip_while`.
+/// Scalar probe width for dynamic `&[u8]` slice needles (up to 8 bytes) in
+/// `skip_until` and for small-set `skip_while`.
 ///
 /// On runtime slice sets (`graphql_ignored`, `quote_or_escape`) and short-run
 /// `skip_while` (`pretty_json`), width 0 regressed 1.66x–4.13x against width
@@ -36,10 +36,23 @@ const NEEDLE_PROBE: usize = super::needle_probe(0, NEON_CHUNK_SIZE);
 /// `memspan_needle_probe` is set.
 const SHORT_NEEDLE_PROBE: usize = super::needle_probe(8, NEON_CHUNK_SIZE);
 
-const _: () = assert!(NEEDLE_PROBE <= NEON_CHUNK_SIZE && SHORT_NEEDLE_PROBE <= NEON_CHUNK_SIZE);
+/// Scalar probe width for needle sets with more than 8 underlying needle bytes.
+///
+/// Above 8 needles, the vector loop falls back to a linear per-needle compare
+/// chain while the scalar probe uses a 256-bit word-at-a-time bitmap; keeping
+/// the full-chunk probe avoids linear-in-needles work on short hits and
+/// single-chunk inputs. Overridden uniformly when `memspan_needle_probe` is set.
+const LARGE_NEEDLE_PROBE: usize = super::needle_probe(NEON_CHUNK_SIZE, NEON_CHUNK_SIZE);
+
 const _: () = assert!(
-  super::NEEDLE_PROBE_OVERRIDE.is_some() || (NEEDLE_PROBE == 0 && SHORT_NEEDLE_PROBE == 8),
-  "NEON pins NEEDLE_PROBE=0 and SHORT_NEEDLE_PROBE=8 (see doc comment)."
+  NEEDLE_PROBE <= NEON_CHUNK_SIZE
+    && SHORT_NEEDLE_PROBE <= NEON_CHUNK_SIZE
+    && LARGE_NEEDLE_PROBE <= NEON_CHUNK_SIZE
+);
+const _: () = assert!(
+  super::NEEDLE_PROBE_OVERRIDE.is_some()
+    || (NEEDLE_PROBE == 0 && SHORT_NEEDLE_PROBE == 8 && LARGE_NEEDLE_PROBE == NEON_CHUNK_SIZE),
+  "NEON pins NEEDLE_PROBE=0, SHORT_NEEDLE_PROBE=8 and LARGE_NEEDLE_PROBE=NEON_CHUNK_SIZE (see doc comment)."
 );
 
 /// Minimum class cost (`bytes + 2 * ranges`) to select the nibble-table path
@@ -1218,7 +1231,10 @@ where
   if len < NEON_CHUNK_SIZE {
     return needles.tail_find(input);
   }
-  let probe = if crate::needles::fixed_count(&needles) {
+  let set = NeedleSet::of(&needles);
+  let probe = if set.bytes().len() > 8 {
+    LARGE_NEEDLE_PROBE
+  } else if crate::needles::fixed_count(&needles) {
     NEEDLE_PROBE
   } else {
     SHORT_NEEDLE_PROBE
@@ -1232,7 +1248,6 @@ where
     }
   }
 
-  let set = NeedleSet::of(&needles);
   if probe != NEON_CHUNK_SIZE {
     let Some(first) = input.first_chunk::<NEON_CHUNK_SIZE>() else {
       return super::cold_tail_find(input, &needles);
@@ -1360,18 +1375,23 @@ where
   if len < NEON_CHUNK_SIZE {
     return needles.prefix_len(input);
   }
-  if SHORT_NEEDLE_PROBE != 0 {
-    let Some(head) = input.get(..SHORT_NEEDLE_PROBE) else {
+  let set = NeedleSet::of(&needles);
+  let probe = if set.bytes().len() > 8 {
+    LARGE_NEEDLE_PROBE
+  } else {
+    SHORT_NEEDLE_PROBE
+  };
+  if probe != 0 {
+    let Some(head) = input.get(..probe) else {
       return super::cold_prefix_len(input, &needles);
     };
     let first_chunk_len = needles.prefix_len(head);
-    if first_chunk_len != SHORT_NEEDLE_PROBE {
+    if first_chunk_len != probe {
       return first_chunk_len;
     }
   }
 
-  let set = NeedleSet::of(&needles);
-  if SHORT_NEEDLE_PROBE != NEON_CHUNK_SIZE {
+  if probe != NEON_CHUNK_SIZE {
     let Some(first) = input.first_chunk::<NEON_CHUNK_SIZE>() else {
       return super::cold_prefix_len(input, &needles);
     };
