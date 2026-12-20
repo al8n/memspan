@@ -23,7 +23,7 @@ const CHUNK: usize = 16;
 /// Kept at `CHUNK` because no workflow benchmarks wasm SIMD128.
 const NEEDLE_PROBE: usize = super::needle_probe(CHUNK, CHUNK);
 
-const _: () = assert!(NEEDLE_PROBE <= CHUNK);
+const _: () = assert!(CHUNK.checked_sub(NEEDLE_PROBE).is_some());
 const _: () = assert!(
   super::NEEDLE_PROBE_OVERRIDE.is_some() || NEEDLE_PROBE == CHUNK,
   "wasm simd128 keeps NEEDLE_PROBE == CHUNK (no wasm timing workflow)."
@@ -38,7 +38,7 @@ const TABLE_MIN_UNIVERSAL: usize = super::table_min(7);
 /// (unmeasured on wasm).
 const TABLE_PROBE: usize = super::table_probe(CHUNK, CHUNK);
 
-const _: () = assert!(TABLE_PROBE <= CHUNK);
+const _: () = assert!(CHUNK.checked_sub(TABLE_PROBE).is_some());
 const _: () = assert!(
   super::TABLE_MIN_OVERRIDE.is_some() || (TABLE_MIN == 5 && TABLE_MIN_UNIVERSAL == 7),
   "wasm simd128 keeps table cost bars at (5, 7) (no wasm timing workflow)."

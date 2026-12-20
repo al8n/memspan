@@ -9,7 +9,7 @@
 //! `#[target_feature]` function cannot be, and call these instead.
 
 use core::arch::aarch64::{
-  self as arch, int8x16_t, uint8x8_t, uint8x16_t, uint8x16x2_t, uint16x8_t, uint64x1_t,
+  self as arch, int8x16_t, uint8x8_t, uint8x16_t, uint8x16x2_t, uint16x8_t, uint64x1_t, uint64x2_t,
 };
 
 /// Loads a bounds-proved 16-byte array with an unaligned NEON load.
@@ -135,11 +135,33 @@ pub(crate) fn vtstq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
   unsafe { arch::vtstq_u8(a, b) }
 }
 
-/// `vmaxvq_u8`: horizontal unsigned maximum across all 16 byte lanes.
+/// `vgetq_lane_u64`: lane `N` of a two-lane `u64` vector.
 #[inline(always)]
-pub(crate) fn vmaxvq_u8(a: uint8x16_t) -> u8 {
+pub(crate) fn vgetq_lane_u64<const N: i32>(v: uint64x2_t) -> u64 {
+  // SAFETY: NEON is on for the whole build (this module's cfg). The intrinsic
+  // checks `N` at compile time.
+  unsafe { arch::vgetq_lane_u64::<N>(v) }
+}
+
+/// `vpmaxq_u8`: pairwise unsigned maximum of adjacent bytes across two vectors.
+#[inline(always)]
+pub(crate) fn vpmaxq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
   // SAFETY: NEON is on for the whole build (this module's cfg).
-  unsafe { arch::vmaxvq_u8(a) }
+  unsafe { arch::vpmaxq_u8(a, b) }
+}
+
+/// `vpminq_u8`: pairwise unsigned minimum of adjacent bytes across two vectors.
+#[inline(always)]
+pub(crate) fn vpminq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vpminq_u8(a, b) }
+}
+
+/// `vreinterpretq_u64_u8`: the same 128 bits, as two `u64` lanes.
+#[inline(always)]
+pub(crate) fn vreinterpretq_u64_u8(a: uint8x16_t) -> uint64x2_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vreinterpretq_u64_u8(a) }
 }
 
 /// `vsubq_u8`: lane-wise wrapping subtraction.

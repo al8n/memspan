@@ -55,8 +55,11 @@ const SHORT_NEEDLE_PROBE: usize = super::needle_probe(8, CHUNK);
 /// `memspan_needle_probe` is set.
 const LARGE_NEEDLE_PROBE: usize = super::needle_probe(CHUNK, CHUNK);
 
-const _: () =
-  assert!(NEEDLE_PROBE <= CHUNK && SHORT_NEEDLE_PROBE <= CHUNK && LARGE_NEEDLE_PROBE <= CHUNK);
+const _: () = assert!(
+  CHUNK.checked_sub(NEEDLE_PROBE).is_some()
+    && CHUNK.checked_sub(SHORT_NEEDLE_PROBE).is_some()
+    && CHUNK.checked_sub(LARGE_NEEDLE_PROBE).is_some()
+);
 const _: () = assert!(
   super::NEEDLE_PROBE_OVERRIDE.is_some()
     || (NEEDLE_PROBE == 0 && SHORT_NEEDLE_PROBE == 8 && LARGE_NEEDLE_PROBE == CHUNK),
@@ -90,7 +93,7 @@ const TABLE_MIN_UNIVERSAL: usize = super::table_min(7);
 /// | **0** | **1.06x (0.50x)**     | **1.17x (0.51x)**        |
 const TABLE_PROBE: usize = super::table_probe(0, CHUNK);
 
-const _: () = assert!(TABLE_PROBE <= CHUNK);
+const _: () = assert!(CHUNK.checked_sub(TABLE_PROBE).is_some());
 const _: () = assert!(
   super::TABLE_MIN_OVERRIDE.is_some() || (TABLE_MIN == 5 && TABLE_MIN_UNIVERSAL == 7),
   "AVX-512 table cost bars are pinned at (5, 7) (see doc comment)."
@@ -281,293 +284,6 @@ fn load_chunk(bytes: &[u8; CHUNK]) -> __m512i {
   unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) }
 }
 
-/// Aligned 4×-unrolled AVX-512 tail for [`skip_ascii`] on inputs longer than
-/// `4 * CHUNK` bytes (or `2 * CHUNK` when a full-chunk probe already verified
-/// the first chunk).
-#[inline]
-#[target_feature(
-  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
-)]
-fn skip_ascii_long<const SWAR_HEAD: bool, const CHECK_FIRST: bool>(input: &[u8]) -> usize {
-  if SWAR_HEAD && let Some(first8) = input.first_chunk::<8>() {
-    let hi = u64::from_le_bytes(*first8) & 0x8080_8080_8080_8080;
-    if hi != 0 {
-      return (hi.trailing_zeros() / 8) as usize;
-    }
-  }
-  if CHECK_FIRST {
-    let Some(first) = input.first_chunk::<CHUNK>() else {
-      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
-    };
-    let bits = _mm512_movepi8_mask(load_chunk(first));
-    if bits != 0 {
-      return bits.trailing_zeros() as usize;
-    }
-  }
-
-  let len = input.len();
-  let base_addr = input.as_ptr().addr();
-  let align_off = CHUNK - (base_addr & (CHUNK - 1));
-  let Some(aligned) = input.get(align_off..) else {
-    return super::cold_prefix_len_with(input, super::prefix_len_ascii);
-  };
-  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
-  let (quads, rest) = chunks.as_chunks::<4>();
-  for [b0, b1, b2, b3] in quads {
-    let c0 = load_chunk(b0);
-    let c1 = load_chunk(b1);
-    let c2 = load_chunk(b2);
-    let c3 = load_chunk(b3);
-    if _mm512_movepi8_mask(_mm512_or_si512(
-      _mm512_or_si512(c0, c1),
-      _mm512_or_si512(c2, c3),
-    )) != 0
-    {
-      let base = b0.as_ptr().addr().wrapping_sub(base_addr);
-      let k0 = _mm512_movepi8_mask(c0);
-      if k0 != 0 {
-        return base + k0.trailing_zeros() as usize;
-      }
-      let k1 = _mm512_movepi8_mask(c1);
-      if k1 != 0 {
-        return base + CHUNK + k1.trailing_zeros() as usize;
-      }
-      let k2 = _mm512_movepi8_mask(c2);
-      if k2 != 0 {
-        return base + 2 * CHUNK + k2.trailing_zeros() as usize;
-      }
-      let k3 = _mm512_movepi8_mask(c3);
-      return base + 3 * CHUNK + k3.trailing_zeros() as usize;
-    }
-  }
-
-  for b in rest {
-    let bits = _mm512_movepi8_mask(load_chunk(b));
-    if bits != 0 {
-      return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
-    }
-  }
-
-  if !tail.is_empty() {
-    let Some(last) = input.last_chunk::<CHUNK>() else {
-      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
-    };
-    let bits = _mm512_movepi8_mask(load_chunk(last));
-    if bits != 0 {
-      return (len - CHUNK) + bits.trailing_zeros() as usize;
-    }
-  }
-  len
-}
-
-/// Aligned 4×-unrolled AVX-512 nibble-table tail for [`skip_while_class`].
-/// Precondition: `input.len() > 2 * CHUNK` and every byte in `input[..CHUNK]`
-/// belongs to `C`.
-#[inline]
-#[target_feature(
-  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
-)]
-fn skip_while_class_table_long<C: crate::ClassSpec>(input: &[u8]) -> usize {
-  let len = input.len();
-  if len <= 3 * CHUNK {
-    let (Some(front), Some(b2)) = (
-      input.first_chunk::<{ 2 * CHUNK }>(),
-      input.last_chunk::<CHUNK>(),
-    ) else {
-      return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
-    };
-    let Some(b1) = front.last_chunk::<CHUNK>() else {
-      return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
-    };
-    let m1 = table_match_mask::<C>(load_chunk(b1));
-    let m2 = table_match_mask::<C>(load_chunk(b2));
-    if (m1 & m2) == !0u64 {
-      return len;
-    }
-    if m1 != !0u64 {
-      return CHUNK + (!m1).trailing_zeros() as usize;
-    }
-    return (len - CHUNK) + (!m2).trailing_zeros() as usize;
-  }
-  if len <= 4 * CHUNK {
-    let (Some(front), Some(back)) = (
-      input.first_chunk::<{ 2 * CHUNK }>(),
-      input.last_chunk::<{ 2 * CHUNK }>(),
-    ) else {
-      return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
-    };
-    let (Some(b1), Some(b2), Some(b3)) = (
-      front.last_chunk::<CHUNK>(),
-      back.first_chunk::<CHUNK>(),
-      back.last_chunk::<CHUNK>(),
-    ) else {
-      return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
-    };
-    let m1 = table_match_mask::<C>(load_chunk(b1));
-    let m2 = table_match_mask::<C>(load_chunk(b2));
-    let m3 = table_match_mask::<C>(load_chunk(b3));
-    if (m1 & m2) & m3 == !0u64 {
-      return len;
-    }
-    if m1 != !0u64 {
-      return CHUNK + (!m1).trailing_zeros() as usize;
-    }
-    if m2 != !0u64 {
-      return (len - 2 * CHUNK) + (!m2).trailing_zeros() as usize;
-    }
-    return (len - CHUNK) + (!m3).trailing_zeros() as usize;
-  }
-
-  let base_addr = input.as_ptr().addr();
-  let align_off = CHUNK - (base_addr & (CHUNK - 1));
-  let Some(aligned) = input.get(align_off..) else {
-    return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
-  };
-  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
-  let (quads, rest) = chunks.as_chunks::<4>();
-  for [b0, b1, b2, b3] in quads {
-    let m0 = table_match_mask::<C>(load_chunk(b0));
-    let m1 = table_match_mask::<C>(load_chunk(b1));
-    let m2 = table_match_mask::<C>(load_chunk(b2));
-    let m3 = table_match_mask::<C>(load_chunk(b3));
-    if (m0 & m1) & (m2 & m3) != !0u64 {
-      let base = b0.as_ptr().addr().wrapping_sub(base_addr);
-      if m0 != !0u64 {
-        return base + (!m0).trailing_zeros() as usize;
-      }
-      if m1 != !0u64 {
-        return base + CHUNK + (!m1).trailing_zeros() as usize;
-      }
-      if m2 != !0u64 {
-        return base + 2 * CHUNK + (!m2).trailing_zeros() as usize;
-      }
-      return base + 3 * CHUNK + (!m3).trailing_zeros() as usize;
-    }
-  }
-
-  for b in rest {
-    let bits = table_match_mask::<C>(load_chunk(b));
-    if bits != !0u64 {
-      return b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
-    }
-  }
-
-  if !tail.is_empty() {
-    let Some(last) = input.last_chunk::<CHUNK>() else {
-      return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
-    };
-    let bits = table_match_mask::<C>(load_chunk(last));
-    if bits != !0u64 {
-      return (len - CHUNK) + (!bits).trailing_zeros() as usize;
-    }
-  }
-  len
-}
-
-/// Aligned 4×-unrolled AVX-512 nibble-table tail for [`skip_until_class`].
-/// Precondition: `input.len() > 2 * CHUNK` and no byte in `input[..CHUNK]`
-/// belongs to `C`.
-#[inline]
-#[target_feature(
-  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
-)]
-fn skip_until_class_table_long<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
-  let len = input.len();
-  if len <= 3 * CHUNK {
-    let (Some(front), Some(b2)) = (
-      input.first_chunk::<{ 2 * CHUNK }>(),
-      input.last_chunk::<CHUNK>(),
-    ) else {
-      return super::cold_find_with(input, super::find_class::<C>);
-    };
-    let Some(b1) = front.last_chunk::<CHUNK>() else {
-      return super::cold_find_with(input, super::find_class::<C>);
-    };
-    let m1 = table_match_mask::<C>(load_chunk(b1));
-    let m2 = table_match_mask::<C>(load_chunk(b2));
-    if (m1 | m2) == 0 {
-      return None;
-    }
-    if m1 != 0 {
-      return Some(CHUNK + m1.trailing_zeros() as usize);
-    }
-    return Some((len - CHUNK) + m2.trailing_zeros() as usize);
-  }
-  if len <= 4 * CHUNK {
-    let (Some(front), Some(back)) = (
-      input.first_chunk::<{ 2 * CHUNK }>(),
-      input.last_chunk::<{ 2 * CHUNK }>(),
-    ) else {
-      return super::cold_find_with(input, super::find_class::<C>);
-    };
-    let (Some(b1), Some(b2), Some(b3)) = (
-      front.last_chunk::<CHUNK>(),
-      back.first_chunk::<CHUNK>(),
-      back.last_chunk::<CHUNK>(),
-    ) else {
-      return super::cold_find_with(input, super::find_class::<C>);
-    };
-    let m1 = table_match_mask::<C>(load_chunk(b1));
-    let m2 = table_match_mask::<C>(load_chunk(b2));
-    let m3 = table_match_mask::<C>(load_chunk(b3));
-    if (m1 | m2) | m3 == 0 {
-      return None;
-    }
-    if m1 != 0 {
-      return Some(CHUNK + m1.trailing_zeros() as usize);
-    }
-    if m2 != 0 {
-      return Some((len - 2 * CHUNK) + m2.trailing_zeros() as usize);
-    }
-    return Some((len - CHUNK) + m3.trailing_zeros() as usize);
-  }
-
-  let base_addr = input.as_ptr().addr();
-  let align_off = CHUNK - (base_addr & (CHUNK - 1));
-  let Some(aligned) = input.get(align_off..) else {
-    return super::cold_find_with(input, super::find_class::<C>);
-  };
-  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
-  let (quads, rest) = chunks.as_chunks::<4>();
-  for [b0, b1, b2, b3] in quads {
-    let m0 = table_match_mask::<C>(load_chunk(b0));
-    let m1 = table_match_mask::<C>(load_chunk(b1));
-    let m2 = table_match_mask::<C>(load_chunk(b2));
-    let m3 = table_match_mask::<C>(load_chunk(b3));
-    if (m0 | m1) | (m2 | m3) != 0 {
-      let base = b0.as_ptr().addr().wrapping_sub(base_addr);
-      if m0 != 0 {
-        return Some(base + m0.trailing_zeros() as usize);
-      }
-      if m1 != 0 {
-        return Some(base + CHUNK + m1.trailing_zeros() as usize);
-      }
-      if m2 != 0 {
-        return Some(base + 2 * CHUNK + m2.trailing_zeros() as usize);
-      }
-      return Some(base + 3 * CHUNK + m3.trailing_zeros() as usize);
-    }
-  }
-
-  for b in rest {
-    let bits = table_match_mask::<C>(load_chunk(b));
-    if bits != 0 {
-      return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
-    }
-  }
-
-  if !tail.is_empty() {
-    let Some(last) = input.last_chunk::<CHUNK>() else {
-      return super::cold_find_with(input, super::find_class::<C>);
-    };
-    let bits = table_match_mask::<C>(load_chunk(last));
-    if bits != 0 {
-      return Some((len - CHUNK) + bits.trailing_zeros() as usize);
-    }
-  }
-  None
-}
-
 macro_rules! skip_ascii_class {
   (skip_ascii, $prefix_len:ident) => {
     #[inline]
@@ -606,24 +322,30 @@ macro_rules! skip_ascii_class {
             len
           };
         }
-        return skip_ascii_long::<false, false>(input);
+      } else if len == CHUNK {
+        let Some(first) = input.first_chunk::<CHUNK>() else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        let bits = _mm512_movepi8_mask(load_chunk(first));
+        return if bits != 0 {
+          bits.trailing_zeros() as usize
+        } else {
+          len
+        };
       }
       if len <= 2 * CHUNK {
         let (Some(b0), Some(b1)) = (input.first_chunk::<CHUNK>(), input.last_chunk::<CHUNK>())
         else {
           return super::cold_prefix_len_with(input, super::$prefix_len);
         };
-        let c0 = load_chunk(b0);
-        let c1 = load_chunk(b1);
-        if _mm512_movepi8_mask(_mm512_or_si512(c0, c1)) == 0 {
+        if _mm512_movepi8_mask(_mm512_or_si512(load_chunk(b0), load_chunk(b1))) == 0 {
           return len;
         }
-        let k0 = _mm512_movepi8_mask(c0);
+        let k0 = _mm512_movepi8_mask(load_chunk(b0));
         if k0 != 0 {
           return k0.trailing_zeros() as usize;
         }
-        let k1 = _mm512_movepi8_mask(c1);
-        return (len - CHUNK) + k1.trailing_zeros() as usize;
+        return (len - CHUNK) + _mm512_movepi8_mask(load_chunk(b1)).trailing_zeros() as usize;
       }
       if len <= 4 * CHUNK {
         let (Some(front), Some(back)) = (
@@ -640,37 +362,67 @@ macro_rules! skip_ascii_class {
         ) else {
           return super::cold_prefix_len_with(input, super::$prefix_len);
         };
-        let c0 = load_chunk(b0);
-        let c1 = load_chunk(b1);
-        let c2 = load_chunk(b2);
-        let c3 = load_chunk(b3);
         if _mm512_movepi8_mask(_mm512_or_si512(
-          _mm512_or_si512(c0, c1),
-          _mm512_or_si512(c2, c3),
+          _mm512_or_si512(load_chunk(b0), load_chunk(b1)),
+          _mm512_or_si512(load_chunk(b2), load_chunk(b3)),
         )) == 0
         {
           return len;
         }
-        let k0 = _mm512_movepi8_mask(c0);
+        let k0 = _mm512_movepi8_mask(load_chunk(b0));
         if k0 != 0 {
           return k0.trailing_zeros() as usize;
         }
-        let k1 = _mm512_movepi8_mask(c1);
+        let k1 = _mm512_movepi8_mask(load_chunk(b1));
         if k1 != 0 {
           return CHUNK + k1.trailing_zeros() as usize;
         }
-        let k2 = _mm512_movepi8_mask(c2);
+        let k2 = _mm512_movepi8_mask(load_chunk(b2));
         if k2 != 0 {
           return (len - 2 * CHUNK) + k2.trailing_zeros() as usize;
         }
-        let k3 = _mm512_movepi8_mask(c3);
-        return (len - CHUNK) + k3.trailing_zeros() as usize;
+        return (len - CHUNK) + _mm512_movepi8_mask(load_chunk(b3)).trailing_zeros() as usize;
       }
-      if PROBE == 0 {
-        skip_ascii_long::<true, true>(input)
-      } else {
-        skip_ascii_long::<false, true>(input)
+
+      let base_addr = input.as_ptr().addr();
+      let (chunks, tail) = input.as_chunks::<CHUNK>();
+      let (quads, rem) = chunks.as_chunks::<4>();
+      for quad @ [b0, b1, b2, b3] in quads {
+        if _mm512_movepi8_mask(_mm512_or_si512(
+          _mm512_or_si512(load_chunk(b0), load_chunk(b1)),
+          _mm512_or_si512(load_chunk(b2), load_chunk(b3)),
+        )) != 0
+        {
+          for b in quad {
+            let bits = _mm512_movepi8_mask(load_chunk(b));
+            if bits != 0 {
+              return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+            }
+          }
+        }
       }
+      if !rem.is_empty() || !tail.is_empty() {
+        let Some(last) = input.last_chunk::<{ 4 * CHUNK }>() else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        let (lc, _) = last.as_chunks::<CHUNK>();
+        let Some(quad @ [b0, b1, b2, b3]) = lc.first_chunk::<4>() else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        if _mm512_movepi8_mask(_mm512_or_si512(
+          _mm512_or_si512(load_chunk(b0), load_chunk(b1)),
+          _mm512_or_si512(load_chunk(b2), load_chunk(b3)),
+        )) != 0
+        {
+          for b in quad {
+            let bits = _mm512_movepi8_mask(load_chunk(b));
+            if bits != 0 {
+              return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+            }
+          }
+        }
+      }
+      len
     }
   };
   ($name:ident, $prefix_len:ident, $mask:ident) => {
@@ -721,7 +473,54 @@ macro_rules! skip_ascii_class {
             len
           };
         }
-        skip_while_class_table_long::<C>(input)
+
+        let base_addr = input.as_ptr().addr();
+        let align_off = CHUNK - (base_addr & (CHUNK - 1));
+        let Some(aligned) = input.get(align_off..) else {
+          return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+        };
+        let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+        if let Some((second, after_second)) = chunks.split_first() {
+          let bits = table_match_mask::<C>(load_chunk(second));
+          if bits != !0u64 {
+            return second.as_ptr().addr().wrapping_sub(base_addr)
+              + (!bits).trailing_zeros() as usize;
+          }
+
+          let (quads, rest) = after_second.as_chunks::<4>();
+          for quad @ [b0, b1, b2, b3] in quads {
+            let combined = (table_match_mask::<C>(load_chunk(b0))
+              & table_match_mask::<C>(load_chunk(b1)))
+              & (table_match_mask::<C>(load_chunk(b2)) & table_match_mask::<C>(load_chunk(b3)));
+            if combined != !0u64 {
+              for b in quad {
+                let bits = table_match_mask::<C>(load_chunk(b));
+                if bits != !0u64 {
+                  return b.as_ptr().addr().wrapping_sub(base_addr)
+                    + (!bits).trailing_zeros() as usize;
+                }
+              }
+            }
+          }
+
+          for b in rest {
+            let bits = table_match_mask::<C>(load_chunk(b));
+            if bits != !0u64 {
+              return b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
+            }
+          }
+        }
+
+        if !tail.is_empty() {
+          let Some(last) = input.last_chunk::<CHUNK>() else {
+            return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+          };
+          let bits = table_match_mask::<C>(load_chunk(last));
+          if bits != !0u64 {
+            return (len - CHUNK) + (!bits).trailing_zeros() as usize;
+          }
+        }
+        len
       } else {
         skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>; C::COST <= 8)
       }
@@ -763,7 +562,58 @@ macro_rules! skip_ascii_class {
           let bits = table_match_mask::<C>(load_chunk(last));
           return (bits != 0).then(|| (len - CHUNK) + bits.trailing_zeros() as usize);
         }
-        skip_until_class_table_long::<C>(input)
+
+        let base_addr = input.as_ptr().addr();
+        let align_off = CHUNK - (base_addr & (CHUNK - 1));
+        let Some(aligned) = input.get(align_off..) else {
+          return super::cold_find_with(input, super::find_class::<C>);
+        };
+        let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+        if let Some((second, after_second)) = chunks.split_first() {
+          let bits = table_match_mask::<C>(load_chunk(second));
+          if bits != 0 {
+            return Some(
+              second.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize,
+            );
+          }
+
+          let (quads, rest) = after_second.as_chunks::<4>();
+          for quad @ [b0, b1, b2, b3] in quads {
+            let combined = (table_match_mask::<C>(load_chunk(b0))
+              | table_match_mask::<C>(load_chunk(b1)))
+              | (table_match_mask::<C>(load_chunk(b2)) | table_match_mask::<C>(load_chunk(b3)));
+            if combined != 0 {
+              for b in quad {
+                let bits = table_match_mask::<C>(load_chunk(b));
+                if bits != 0 {
+                  return Some(
+                    b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize,
+                  );
+                }
+              }
+            }
+          }
+
+          for b in rest {
+            let bits = table_match_mask::<C>(load_chunk(b));
+            if bits != 0 {
+              return Some(
+                b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize,
+              );
+            }
+          }
+        }
+
+        if !tail.is_empty() {
+          let Some(last) = input.last_chunk::<CHUNK>() else {
+            return super::cold_find_with(input, super::find_class::<C>);
+          };
+          let bits = table_match_mask::<C>(load_chunk(last));
+          if bits != 0 {
+            return Some((len - CHUNK) + bits.trailing_zeros() as usize);
+          }
+        }
+        None
       } else {
         skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>; C::COST <= 8)
       }
@@ -1172,139 +1022,6 @@ where
 
 // ── generic skip_until / skip_while ─────────────────────────────────────────
 
-/// Aligned 4×-unrolled AVX-512 tail for [`skip_until`]. Precondition:
-/// `input.len() > 2 * CHUNK` and `input[..CHUNK]` contains no needle.
-#[inline]
-#[target_feature(
-  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
-)]
-fn skip_until_long<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
-  let avx512 = Avx512::new();
-  let len = input.len();
-  let set = NeedleSet::of(&needles);
-
-  // Above 8 underlying needles, each chunk runs a linear compare chain; scan
-  // one chunk at a time so early hits do not pay extra full reductions.
-  if set.bytes().len() > 8 {
-    let Some(rem) = input.get(CHUNK..) else {
-      return super::cold_tail_find(input, &needles);
-    };
-    let base_addr = input.as_ptr().addr();
-    let (chunks, tail) = rem.as_chunks::<CHUNK>();
-    for b in chunks {
-      let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
-      if bits != 0 {
-        return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
-      }
-    }
-    if !tail.is_empty() {
-      let Some(last) = input.last_chunk::<CHUNK>() else {
-        return super::cold_tail_find(input, &needles);
-      };
-      let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
-      if bits != 0 {
-        return Some((len - CHUNK) + bits.trailing_zeros() as usize);
-      }
-    }
-    return None;
-  }
-
-  if len <= 3 * CHUNK {
-    let (Some(front), Some(b2)) = (
-      input.first_chunk::<{ 2 * CHUNK }>(),
-      input.last_chunk::<CHUNK>(),
-    ) else {
-      return super::cold_tail_find(input, &needles);
-    };
-    let Some(b1) = front.last_chunk::<CHUNK>() else {
-      return super::cold_tail_find(input, &needles);
-    };
-    let m1 = eq_any_mask_avx512(avx512, set, load_chunk(b1));
-    let m2 = eq_any_mask_avx512(avx512, set, load_chunk(b2));
-    if (m1 | m2) == 0 {
-      return None;
-    }
-    if m1 != 0 {
-      return Some(CHUNK + m1.trailing_zeros() as usize);
-    }
-    return Some((len - CHUNK) + m2.trailing_zeros() as usize);
-  }
-
-  if len <= 4 * CHUNK {
-    let (Some(front), Some(back)) = (
-      input.first_chunk::<{ 2 * CHUNK }>(),
-      input.last_chunk::<{ 2 * CHUNK }>(),
-    ) else {
-      return super::cold_tail_find(input, &needles);
-    };
-    let (Some(b1), Some(b2), Some(b3)) = (
-      front.last_chunk::<CHUNK>(),
-      back.first_chunk::<CHUNK>(),
-      back.last_chunk::<CHUNK>(),
-    ) else {
-      return super::cold_tail_find(input, &needles);
-    };
-    let m1 = eq_any_mask_avx512(avx512, set, load_chunk(b1));
-    let m2 = eq_any_mask_avx512(avx512, set, load_chunk(b2));
-    let m3 = eq_any_mask_avx512(avx512, set, load_chunk(b3));
-    if (m1 | m2) | m3 == 0 {
-      return None;
-    }
-    if m1 != 0 {
-      return Some(CHUNK + m1.trailing_zeros() as usize);
-    }
-    if m2 != 0 {
-      return Some((len - 2 * CHUNK) + m2.trailing_zeros() as usize);
-    }
-    return Some((len - CHUNK) + m3.trailing_zeros() as usize);
-  }
-
-  let base_addr = input.as_ptr().addr();
-  let align_off = CHUNK - (base_addr & (CHUNK - 1));
-  let Some(aligned) = input.get(align_off..) else {
-    return super::cold_tail_find(input, &needles);
-  };
-  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
-  let (quads, rest) = chunks.as_chunks::<4>();
-  for [b0, b1, b2, b3] in quads {
-    let m0 = eq_any_mask_avx512(avx512, set, load_chunk(b0));
-    let m1 = eq_any_mask_avx512(avx512, set, load_chunk(b1));
-    let m2 = eq_any_mask_avx512(avx512, set, load_chunk(b2));
-    let m3 = eq_any_mask_avx512(avx512, set, load_chunk(b3));
-    if (m0 | m1) | (m2 | m3) != 0 {
-      let base = b0.as_ptr().addr().wrapping_sub(base_addr);
-      if m0 != 0 {
-        return Some(base + m0.trailing_zeros() as usize);
-      }
-      if m1 != 0 {
-        return Some(base + CHUNK + m1.trailing_zeros() as usize);
-      }
-      if m2 != 0 {
-        return Some(base + 2 * CHUNK + m2.trailing_zeros() as usize);
-      }
-      return Some(base + 3 * CHUNK + m3.trailing_zeros() as usize);
-    }
-  }
-
-  for b in rest {
-    let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
-    if bits != 0 {
-      return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
-    }
-  }
-
-  if !tail.is_empty() {
-    let Some(last) = input.last_chunk::<CHUNK>() else {
-      return super::cold_tail_find(input, &needles);
-    };
-    let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
-    if bits != 0 {
-      return Some((len - CHUNK) + bits.trailing_zeros() as usize);
-    }
-  }
-  None
-}
-
 #[inline]
 #[target_feature(
   enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
@@ -1355,141 +1072,80 @@ where
     let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
     return (bits != 0).then(|| (len - CHUNK) + bits.trailing_zeros() as usize);
   }
-  skip_until_long(input, needles)
-}
 
-/// Aligned 4×-unrolled AVX-512 tail for [`skip_while`]. Precondition:
-/// `input.len() > 2 * CHUNK` and every byte in `input[..CHUNK]` matches
-/// `needles`.
-#[inline]
-#[target_feature(
-  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
-)]
-fn skip_while_long<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
-  let avx512 = Avx512::new();
-  let len = input.len();
-  let set = NeedleSet::of(&needles);
-
+  let base_addr = input.as_ptr().addr();
   // Above 8 underlying needles, each chunk runs a linear compare chain; scan
-  // one chunk at a time so early exits do not pay extra full reductions.
+  // one chunk at a time so early hits do not pay extra full reductions.
   if set.bytes().len() > 8 {
     let Some(rem) = input.get(CHUNK..) else {
-      return super::cold_prefix_len(input, &needles);
+      return super::cold_tail_find(input, &needles);
     };
-    let base_addr = input.as_ptr().addr();
     let (chunks, tail) = rem.as_chunks::<CHUNK>();
     for b in chunks {
       let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
-      if bits != !0u64 {
-        return b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
+      if bits != 0 {
+        return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
       }
     }
     if !tail.is_empty() {
       let Some(last) = input.last_chunk::<CHUNK>() else {
-        return super::cold_prefix_len(input, &needles);
+        return super::cold_tail_find(input, &needles);
       };
       let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
-      if bits != !0u64 {
-        return (len - CHUNK) + (!bits).trailing_zeros() as usize;
+      if bits != 0 {
+        return Some((len - CHUNK) + bits.trailing_zeros() as usize);
       }
     }
-    return len;
+    return None;
   }
 
-  if len <= 3 * CHUNK {
-    let (Some(front), Some(b2)) = (
-      input.first_chunk::<{ 2 * CHUNK }>(),
-      input.last_chunk::<CHUNK>(),
-    ) else {
-      return super::cold_prefix_len(input, &needles);
-    };
-    let Some(b1) = front.last_chunk::<CHUNK>() else {
-      return super::cold_prefix_len(input, &needles);
-    };
-    let m1 = eq_any_mask_avx512(avx512, set, load_chunk(b1));
-    let m2 = eq_any_mask_avx512(avx512, set, load_chunk(b2));
-    if (m1 & m2) == !0u64 {
-      return len;
-    }
-    if m1 != !0u64 {
-      return CHUNK + (!m1).trailing_zeros() as usize;
-    }
-    return (len - CHUNK) + (!m2).trailing_zeros() as usize;
-  }
-
-  if len <= 4 * CHUNK {
-    let (Some(front), Some(back)) = (
-      input.first_chunk::<{ 2 * CHUNK }>(),
-      input.last_chunk::<{ 2 * CHUNK }>(),
-    ) else {
-      return super::cold_prefix_len(input, &needles);
-    };
-    let (Some(b1), Some(b2), Some(b3)) = (
-      front.last_chunk::<CHUNK>(),
-      back.first_chunk::<CHUNK>(),
-      back.last_chunk::<CHUNK>(),
-    ) else {
-      return super::cold_prefix_len(input, &needles);
-    };
-    let m1 = eq_any_mask_avx512(avx512, set, load_chunk(b1));
-    let m2 = eq_any_mask_avx512(avx512, set, load_chunk(b2));
-    let m3 = eq_any_mask_avx512(avx512, set, load_chunk(b3));
-    if (m1 & m2) & m3 == !0u64 {
-      return len;
-    }
-    if m1 != !0u64 {
-      return CHUNK + (!m1).trailing_zeros() as usize;
-    }
-    if m2 != !0u64 {
-      return (len - 2 * CHUNK) + (!m2).trailing_zeros() as usize;
-    }
-    return (len - CHUNK) + (!m3).trailing_zeros() as usize;
-  }
-
-  let base_addr = input.as_ptr().addr();
   let align_off = CHUNK - (base_addr & (CHUNK - 1));
   let Some(aligned) = input.get(align_off..) else {
-    return super::cold_prefix_len(input, &needles);
+    return super::cold_tail_find(input, &needles);
   };
   let (chunks, tail) = aligned.as_chunks::<CHUNK>();
-  let (quads, rest) = chunks.as_chunks::<4>();
-  for [b0, b1, b2, b3] in quads {
-    let m0 = eq_any_mask_avx512(avx512, set, load_chunk(b0));
-    let m1 = eq_any_mask_avx512(avx512, set, load_chunk(b1));
-    let m2 = eq_any_mask_avx512(avx512, set, load_chunk(b2));
-    let m3 = eq_any_mask_avx512(avx512, set, load_chunk(b3));
-    if (m0 & m1) & (m2 & m3) != !0u64 {
-      let base = b0.as_ptr().addr().wrapping_sub(base_addr);
-      if m0 != !0u64 {
-        return base + (!m0).trailing_zeros() as usize;
-      }
-      if m1 != !0u64 {
-        return base + CHUNK + (!m1).trailing_zeros() as usize;
-      }
-      if m2 != !0u64 {
-        return base + 2 * CHUNK + (!m2).trailing_zeros() as usize;
-      }
-      return base + 3 * CHUNK + (!m3).trailing_zeros() as usize;
+  if let Some((second, after_second)) = chunks.split_first() {
+    let bits = eq_any_mask_avx512(avx512, set, load_chunk(second));
+    if bits != 0 {
+      return Some(second.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
     }
-  }
 
-  for b in rest {
-    let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
-    if bits != !0u64 {
-      return b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
+    let (quads, rest) = after_second.as_chunks::<4>();
+    for quad @ [b0, b1, b2, b3] in quads {
+      let combined = (eq_any_mask_avx512(avx512, set, load_chunk(b0))
+        | eq_any_mask_avx512(avx512, set, load_chunk(b1)))
+        | (eq_any_mask_avx512(avx512, set, load_chunk(b2))
+          | eq_any_mask_avx512(avx512, set, load_chunk(b3)));
+      if combined != 0 {
+        for b in quad {
+          let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
+          if bits != 0 {
+            return Some(
+              b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize,
+            );
+          }
+        }
+      }
+    }
+
+    for b in rest {
+      let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
+      if bits != 0 {
+        return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+      }
     }
   }
 
   if !tail.is_empty() {
     let Some(last) = input.last_chunk::<CHUNK>() else {
-      return super::cold_prefix_len(input, &needles);
+      return super::cold_tail_find(input, &needles);
     };
     let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
-    if bits != !0u64 {
-      return (len - CHUNK) + (!bits).trailing_zeros() as usize;
+    if bits != 0 {
+      return Some((len - CHUNK) + bits.trailing_zeros() as usize);
     }
   }
-  len
+  None
 }
 
 #[inline]
@@ -1545,5 +1201,76 @@ where
       len
     };
   }
-  skip_while_long(input, needles)
+
+  let base_addr = input.as_ptr().addr();
+  // Above 8 underlying needles, each chunk runs a linear compare chain; scan
+  // one chunk at a time so early exits do not pay extra full reductions.
+  if set.bytes().len() > 8 {
+    let Some(rem) = input.get(CHUNK..) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let (chunks, tail) = rem.as_chunks::<CHUNK>();
+    for b in chunks {
+      let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
+      if bits != !0u64 {
+        return b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
+      }
+    }
+    if !tail.is_empty() {
+      let Some(last) = input.last_chunk::<CHUNK>() else {
+        return super::cold_prefix_len(input, &needles);
+      };
+      let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
+      if bits != !0u64 {
+        return (len - CHUNK) + (!bits).trailing_zeros() as usize;
+      }
+    }
+    return len;
+  }
+
+  let align_off = CHUNK - (base_addr & (CHUNK - 1));
+  let Some(aligned) = input.get(align_off..) else {
+    return super::cold_prefix_len(input, &needles);
+  };
+  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+  if let Some((second, after_second)) = chunks.split_first() {
+    let bits = eq_any_mask_avx512(avx512, set, load_chunk(second));
+    if bits != !0u64 {
+      return second.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
+    }
+
+    let (quads, rest) = after_second.as_chunks::<4>();
+    for quad @ [b0, b1, b2, b3] in quads {
+      let combined = (eq_any_mask_avx512(avx512, set, load_chunk(b0))
+        & eq_any_mask_avx512(avx512, set, load_chunk(b1)))
+        & (eq_any_mask_avx512(avx512, set, load_chunk(b2))
+          & eq_any_mask_avx512(avx512, set, load_chunk(b3)));
+      if combined != !0u64 {
+        for b in quad {
+          let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
+          if bits != !0u64 {
+            return b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
+          }
+        }
+      }
+    }
+
+    for b in rest {
+      let bits = eq_any_mask_avx512(avx512, set, load_chunk(b));
+      if bits != !0u64 {
+        return b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
+      }
+    }
+  }
+
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<CHUNK>() else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
+    if bits != !0u64 {
+      return (len - CHUNK) + (!bits).trailing_zeros() as usize;
+    }
+  }
+  len
 }

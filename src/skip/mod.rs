@@ -1973,6 +1973,17 @@ fn skip_ascii_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ascii(input);
       }
+      if input.len() > 256
+        && CLASS_PROBE_OVERRIDE == 0
+        && let Some(first8) = input.first_chunk::<8>()
+      {
+        let hi = u64::from_le_bytes(*first8) & 0x8080_8080_8080_8080;
+        if hi != 0 {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+          return (hi.trailing_zeros() / 8) as usize;
+        }
+      }
       if tier().neon() {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
@@ -1990,7 +2001,7 @@ fn skip_ascii_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u
       }
       #[cfg(target_arch = "x86_64")]
       if PLAIN
-        && input.len() <= 64
+        && input.len() < 64
         && !cfg!(memspan_force_scalar)
         && !cfg!(memspan_disable_sse2)
       {
@@ -2001,12 +2012,26 @@ fn skip_ascii_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u
         // SSE2 when neither `memspan_force_scalar` nor `memspan_disable_sse2` is set.
         return unsafe { sse2::skip_ascii(input) };
       }
+      // On long slices (e.g. lexer cursors over a whole document), reject a
+      // non-ASCII byte in the first 8 bytes before taking an out-of-line AVX2
+      // or AVX-512 call and its `vzeroupper` transition.
+      if input.len() > 256
+        && CLASS_PROBE_OVERRIDE == 0
+        && let Some(first8) = input.first_chunk::<8>()
+      {
+        let hi = u64::from_le_bytes(*first8) & 0x8080_8080_8080_8080;
+        if hi != 0 {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+          return (hi.trailing_zeros() / 8) as usize;
+        }
+      }
       let p = tier();
       #[cfg(target_arch = "x86_64")]
       {
-        // Up to 64 bytes (4 SSE2 lanes), inline SSE2 runs in 2 or 4 overlapping
-        // loads with no cross-feature call and no `vzeroupper` transition.
-        if input.len() <= 64 && !cfg!(memspan_disable_sse2) {
+        // Below 64 bytes (4 SSE2 lanes), inline SSE2 runs in 1, 2 or 4 loads
+        // with no cross-feature call and no `vzeroupper` transition.
+        if input.len() < 64 && !cfg!(memspan_disable_sse2) {
           if p.sse2() {
             #[cfg(memspan_tier_probe)]
             crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
