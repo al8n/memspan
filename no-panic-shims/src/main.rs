@@ -102,6 +102,12 @@ macro_rules! shims {
       $($(stringify!($needle_shim),)*)*
       $(stringify!($prefix_shim),)*
       $(stringify!($class_shim),)*
+      "shim_dispatch_noop",
+      "shim_dispatch_skip_binary",
+      "shim_dispatch_skip_until_u8",
+      "shim_dispatch_skip_until_slice",
+      "shim_dispatch_skip_tchar",
+      "shim_dispatch_skip_until_class_univ",
       "shim_dispatch_header_loop",
       "shim_dispatch_all_classes",
     ];
@@ -129,6 +135,31 @@ macro_rules! shims {
             ::std::hint::black_box(input),
           )),
         )*
+        Answer::code(shim_dispatch_noop(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_skip_binary(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_skip_until_u8(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_skip_until_slice(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+          ::std::hint::black_box(SLICE),
+        )),
+        Answer::code(shim_dispatch_skip_tchar(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_skip_until_class_univ(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
         Answer::code(shim_dispatch_header_loop(
           ::std::hint::black_box(tier),
           ::std::hint::black_box(input),
@@ -349,6 +380,111 @@ impl WithTier for DispatchAllClasses<'_> {
           .skip_until_class::<UniversalClass>(i)
           .unwrap_or(usize::MAX),
       )
+  }
+}
+
+struct DispatchNoop<'a>(&'a [u8]);
+
+impl WithTier for DispatchNoop<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    self
+      .0
+      .len()
+      .wrapping_add(usize::from(scan.tier().kind() == scan.kind()))
+  }
+}
+
+struct DispatchSkipBinary<'a>(&'a [u8]);
+
+impl WithTier for DispatchSkipBinary<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    scan.skip_binary(self.0)
+  }
+}
+
+struct DispatchSkipUntilU8<'a>(&'a [u8]);
+
+impl WithTier for DispatchSkipUntilU8<'_> {
+  type Output = Option<usize>;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> Option<usize> {
+    scan.skip_until(self.0, b':')
+  }
+}
+
+struct DispatchSkipUntilSlice<'a>(&'a [u8], &'a [u8]);
+
+impl WithTier for DispatchSkipUntilSlice<'_> {
+  type Output = Option<usize>;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> Option<usize> {
+    scan.skip_until(self.0, self.1)
+  }
+}
+
+struct DispatchSkipTchar<'a>(&'a [u8]);
+
+impl WithTier for DispatchSkipTchar<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    scan.skip_tchar(self.0)
+  }
+}
+
+struct DispatchSkipUntilClassUniv<'a>(&'a [u8]);
+
+impl WithTier for DispatchSkipUntilClassUniv<'_> {
+  type Output = Option<usize>;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> Option<usize> {
+    scan.skip_until_class::<UniversalClass>(self.0)
+  }
+}
+
+shim! {
+  fn shim_dispatch_noop(tier: Tier, input: &[u8]) -> usize {
+    tier.dispatch(DispatchNoop(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_binary(tier: Tier, input: &[u8]) -> usize {
+    tier.dispatch(DispatchSkipBinary(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_until_u8(tier: Tier, input: &[u8]) -> Option<usize> {
+    tier.dispatch(DispatchSkipUntilU8(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_until_slice(tier: Tier, input: &[u8], slice_needles: &[u8]) -> Option<usize> {
+    tier.dispatch(DispatchSkipUntilSlice(input, slice_needles))
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_tchar(tier: Tier, input: &[u8]) -> usize {
+    tier.dispatch(DispatchSkipTchar(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_until_class_univ(tier: Tier, input: &[u8]) -> Option<usize> {
+    tier.dispatch(DispatchSkipUntilClassUniv(input))
   }
 }
 

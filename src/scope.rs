@@ -500,7 +500,10 @@ fn sse2_skip_until_inline<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<16>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 16)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 16)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = sse2_movemask(eq_any_mask_sse2(set, load_chunk_16(b)));
     if bits != 0 {
@@ -513,7 +516,10 @@ fn sse2_skip_until_inline<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
       return unsafe { cold_sse2_skip_until(input, needles) };
     };
     // SAFETY: `target_feature = "sse2"` holds for the entire build.
-    return unsafe { cold_sse2_skip_until(rest, needles) }.map(|pos| MAX_INLINE + pos);
+    return match unsafe { cold_sse2_skip_until(rest, needles) } {
+      Some(pos) => Some(MAX_INLINE + pos),
+      None => None,
+    };
   }
   if !tail.is_empty() {
     let Some(last) = input.last_chunk::<16>() else {
@@ -532,12 +538,8 @@ fn sse2_skip_until_inline<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
 #[inline(always)]
 fn sse2_skip_until_16_31<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   if !crate::needles::fixed_count(&needles) {
-    return crate::skip::cold_run(|| {
-      // SAFETY: `target_feature = "sse2"` holds for the entire build,
-      // `cold_run` invokes the closure synchronously, and `sse2::skip_until`
-      // carries `#[target_feature(enable = "sse2")]`.
-      unsafe { sse2::skip_until(input, crate::needles::ColdNeedles(needles)) }
-    });
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_until(input, crate::needles::ColdNeedles(needles)) };
   }
   let set = NeedleSet::of(&needles);
   if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some() || set.bytes().len() > 8 {
@@ -557,7 +559,11 @@ fn sse2_skip_until_16_31<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize
     return None;
   }
   let bits1 = sse2_movemask(eq_any_mask_sse2(set, load_chunk_16(last)));
-  (bits1 != 0).then(|| len.wrapping_sub(16) + bits1.trailing_zeros() as usize)
+  if bits1 != 0 {
+    Some(len.wrapping_sub(16) + bits1.trailing_zeros() as usize)
+  } else {
+    None
+  }
 }
 
 #[cfg(all(
@@ -578,7 +584,10 @@ fn sse2_skip_while_inline<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<16>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 16)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 16)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = sse2_movemask(eq_any_mask_sse2(set, load_chunk_16(b)));
     if bits != 0xFFFF {
@@ -611,12 +620,8 @@ fn sse2_skip_while_inline<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
 #[inline(always)]
 fn sse2_skip_while_16_31<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   if !crate::needles::fixed_count(&needles) {
-    return crate::skip::cold_run(|| {
-      // SAFETY: `target_feature = "sse2"` holds for the entire build,
-      // `cold_run` invokes the closure synchronously, and `sse2::skip_while`
-      // carries `#[target_feature(enable = "sse2")]`.
-      unsafe { sse2::skip_while(input, crate::needles::ColdNeedles(needles)) }
-    });
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_while(input, crate::needles::ColdNeedles(needles)) };
   }
   let set = NeedleSet::of(&needles);
   if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some() || set.bytes().len() > 8 {
@@ -725,7 +730,10 @@ fn sse2_skip_ascii_inline(input: &[u8]) -> usize {
   }
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<16>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 16)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 16)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = sse2_movemask(load_chunk_16(b));
     if bits != 0 {
@@ -767,7 +775,10 @@ fn sse2_skip_while_class_inline<C: ClassSpec>(input: &[u8]) -> usize {
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<16>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 16)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 16)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = sse2_movemask(sse2_class_mask::<C>(load_chunk_16(b)));
     if bits != 0xFFFF {
@@ -810,7 +821,10 @@ fn sse2_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<16>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 16)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 16)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = sse2_movemask(sse2_class_mask::<C>(load_chunk_16(b)));
     if bits != 0 {
@@ -823,7 +837,10 @@ fn sse2_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
       return unsafe { cold_sse2_skip_until_class::<C>(input) };
     };
     // SAFETY: `target_feature = "sse2"` holds for the entire build.
-    return unsafe { cold_sse2_skip_until_class::<C>(rest) }.map(|pos| MAX_INLINE + pos);
+    return match unsafe { cold_sse2_skip_until_class::<C>(rest) } {
+      Some(pos) => Some(MAX_INLINE + pos),
+      None => None,
+    };
   }
   if !tail.is_empty() {
     let Some(last) = input.last_chunk::<16>() else {
@@ -912,7 +929,10 @@ fn avx2_skip_until_inline<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<32>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 32)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 32)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = avx2::movemask(eq_any_mask_avx2(avx2, set, avx2::load_chunk(b)));
     if bits != 0 {
@@ -923,7 +943,10 @@ fn avx2_skip_until_inline<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
     let Some(rest) = input.get(MAX_INLINE..) else {
       return cold_avx2_skip_until(input, needles);
     };
-    return cold_avx2_skip_until(rest, needles).map(|pos| MAX_INLINE + pos);
+    return match cold_avx2_skip_until(rest, needles) {
+      Some(pos) => Some(MAX_INLINE + pos),
+      None => None,
+    };
   }
   if !tail.is_empty() {
     let Some(last) = input.last_chunk::<32>() else {
@@ -961,7 +984,11 @@ fn avx2_skip_until_32_63<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize
     return None;
   }
   let bits1 = avx2::movemask(eq_any_mask_avx2(avx2, set, avx2::load_chunk(last)));
-  (bits1 != 0).then(|| len.wrapping_sub(32) + bits1.trailing_zeros() as usize)
+  if bits1 != 0 {
+    Some(len.wrapping_sub(32) + bits1.trailing_zeros() as usize)
+  } else {
+    None
+  }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -980,7 +1007,10 @@ fn avx2_skip_while_inline<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<32>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 32)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 32)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = avx2::movemask(eq_any_mask_avx2(avx2, set, avx2::load_chunk(b)));
     if bits != !0u32 {
@@ -1047,7 +1077,10 @@ fn avx2_skip_ascii_inline(input: &[u8]) -> usize {
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<32>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 32)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 32)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = avx2::movemask(avx2::load_chunk(b));
     if bits != 0 {
@@ -1140,7 +1173,11 @@ fn v3_skip_until_class_16_31<C: ClassSpec>(input: &[u8]) -> Option<usize> {
       return None;
     }
     let bits1 = _mm_movemask_epi8(sse2::table_non_match_mask_v3::<C>(load_chunk_16(last))) as u32;
-    (bits1 != 0xFFFF).then(|| len.wrapping_sub(16) + ((!bits1) & 0xFFFF).trailing_zeros() as usize)
+    if bits1 != 0xFFFF {
+      Some(len.wrapping_sub(16) + ((!bits1) & 0xFFFF).trailing_zeros() as usize)
+    } else {
+      None
+    }
   } else {
     let bits0 = _mm_movemask_epi8(sse2_class_mask::<C>(load_chunk_16(first))) as u32;
     if bits0 != 0 {
@@ -1150,7 +1187,11 @@ fn v3_skip_until_class_16_31<C: ClassSpec>(input: &[u8]) -> Option<usize> {
       return None;
     }
     let bits1 = _mm_movemask_epi8(sse2_class_mask::<C>(load_chunk_16(last))) as u32;
-    (bits1 != 0).then(|| len.wrapping_sub(16) + bits1.trailing_zeros() as usize)
+    if bits1 != 0 {
+      Some(len.wrapping_sub(16) + bits1.trailing_zeros() as usize)
+    } else {
+      None
+    }
   }
 }
 
@@ -1222,7 +1263,11 @@ fn avx2_skip_until_class_32_63<C: ClassSpec>(input: &[u8]) -> Option<usize> {
       return None;
     }
     let bits1 = avx2::movemask(avx2::table_non_match_mask::<C>(avx2::load_chunk(last)));
-    (bits1 != !0u32).then(|| len.wrapping_sub(32) + (!bits1).trailing_zeros() as usize)
+    if bits1 != !0u32 {
+      Some(len.wrapping_sub(32) + (!bits1).trailing_zeros() as usize)
+    } else {
+      None
+    }
   } else {
     let bits0 = avx2::movemask(avx2::class_mask::<C>(avx2::load_chunk(first)));
     if bits0 != 0 {
@@ -1232,7 +1277,11 @@ fn avx2_skip_until_class_32_63<C: ClassSpec>(input: &[u8]) -> Option<usize> {
       return None;
     }
     let bits1 = avx2::movemask(avx2::class_mask::<C>(avx2::load_chunk(last)));
-    (bits1 != 0).then(|| len.wrapping_sub(32) + bits1.trailing_zeros() as usize)
+    if bits1 != 0 {
+      Some(len.wrapping_sub(32) + bits1.trailing_zeros() as usize)
+    } else {
+      None
+    }
   }
 }
 
@@ -1250,7 +1299,10 @@ fn avx2_skip_while_class_inline<C: ClassSpec>(input: &[u8]) -> usize {
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<32>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 32)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 32)) {
+    Some(head) => head,
+    None => chunks,
+  };
   if C::TABLE.use_table(C::COST, 5, 7) {
     for b in fast_chunks {
       let bits = avx2::movemask(avx2::table_non_match_mask::<C>(avx2::load_chunk(b)));
@@ -1313,7 +1365,10 @@ fn avx2_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<32>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 32)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 32)) {
+    Some(head) => head,
+    None => chunks,
+  };
   if C::TABLE.use_table(C::COST, 5, 7) {
     for b in fast_chunks {
       let bits = avx2::movemask(avx2::table_non_match_mask::<C>(avx2::load_chunk(b)));
@@ -1325,7 +1380,10 @@ fn avx2_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
       let Some(rest) = input.get(MAX_INLINE..) else {
         return cold_avx2_skip_until_class::<C>(input);
       };
-      return cold_avx2_skip_until_class::<C>(rest).map(|pos| MAX_INLINE + pos);
+      return match cold_avx2_skip_until_class::<C>(rest) {
+        Some(pos) => Some(MAX_INLINE + pos),
+        None => None,
+      };
     }
     if !tail.is_empty() {
       let Some(last) = input.last_chunk::<32>() else {
@@ -1347,7 +1405,10 @@ fn avx2_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
       let Some(rest) = input.get(MAX_INLINE..) else {
         return cold_avx2_skip_until_class::<C>(input);
       };
-      return cold_avx2_skip_until_class::<C>(rest).map(|pos| MAX_INLINE + pos);
+      return match cold_avx2_skip_until_class::<C>(rest) {
+        Some(pos) => Some(MAX_INLINE + pos),
+        None => None,
+      };
     }
     if !tail.is_empty() {
       let Some(last) = input.last_chunk::<32>() else {
@@ -1432,7 +1493,10 @@ fn avx512_skip_until_inline<Nd: Needles>(input: &[u8], needles: Nd) -> Option<us
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<64>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 64)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 64)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = eq_any_mask_avx512(avx512, set, avx512::load_chunk(b));
     if bits != 0 {
@@ -1443,7 +1507,10 @@ fn avx512_skip_until_inline<Nd: Needles>(input: &[u8], needles: Nd) -> Option<us
     let Some(rest) = input.get(MAX_INLINE..) else {
       return cold_avx512_skip_until(input, needles);
     };
-    return cold_avx512_skip_until(rest, needles).map(|pos| MAX_INLINE + pos);
+    return match cold_avx512_skip_until(rest, needles) {
+      Some(pos) => Some(MAX_INLINE + pos),
+      None => None,
+    };
   }
   if !tail.is_empty() {
     let Some(last) = input.last_chunk::<64>() else {
@@ -1475,7 +1542,10 @@ fn avx512_skip_while_inline<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<64>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 64)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 64)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = eq_any_mask_avx512(avx512, set, avx512::load_chunk(b));
     if bits != !0u64 {
@@ -1513,7 +1583,10 @@ fn avx512_skip_ascii_inline(input: &[u8]) -> usize {
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<64>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 64)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 64)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = _mm512_movepi8_mask(avx512::load_chunk(b));
     if bits != 0 {
@@ -1554,7 +1627,10 @@ fn avx512_skip_while_class_inline<C: ClassSpec>(input: &[u8]) -> usize {
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<64>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 64)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 64)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = if C::TABLE.use_table(C::COST, 5, 7) {
       avx512::table_match_mask::<C>(avx512::load_chunk(b))
@@ -1603,7 +1679,10 @@ fn avx512_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
   let len = input.len();
   let base_addr = input.as_ptr().addr();
   let (chunks, tail) = input.as_chunks::<64>();
-  let fast_chunks = chunks.get(..(MAX_INLINE / 64)).unwrap_or(chunks);
+  let fast_chunks = match chunks.get(..(MAX_INLINE / 64)) {
+    Some(head) => head,
+    None => chunks,
+  };
   for b in fast_chunks {
     let bits = if C::TABLE.use_table(C::COST, 5, 7) {
       avx512::table_match_mask::<C>(avx512::load_chunk(b))
@@ -1618,7 +1697,10 @@ fn avx512_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
     let Some(rest) = input.get(MAX_INLINE..) else {
       return cold_avx512_skip_until_class::<C>(input);
     };
-    return cold_avx512_skip_until_class::<C>(rest).map(|pos| MAX_INLINE + pos);
+    return match cold_avx512_skip_until_class::<C>(rest) {
+      Some(pos) => Some(MAX_INLINE + pos),
+      None => None,
+    };
   }
   if !tail.is_empty() {
     let Some(last) = input.last_chunk::<64>() else {
