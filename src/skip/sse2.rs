@@ -52,9 +52,10 @@ const SHORT_NEEDLE_PROBE: usize = super::needle_probe(8, CHUNK);
 /// Scalar probe width for needle sets with more than 8 underlying needle bytes.
 ///
 /// Above 8 needles, the vector loop falls back to a linear per-needle compare
-/// chain while the scalar probe uses a 256-bit word-at-a-time bitmap; keeping
-/// the full-chunk probe avoids linear-in-needles work on short hits and
-/// single-chunk inputs. Overridden uniformly when `memspan_needle_probe` is set.
+/// chain while the scalar probe uses the word-at-a-time lookup table in
+/// `needles.rs`; keeping the full-chunk probe avoids linear-in-needles work on
+/// short hits and single-chunk inputs. Overridden uniformly when
+/// `memspan_needle_probe` is set.
 const LARGE_NEEDLE_PROBE: usize = super::needle_probe(CHUNK, CHUNK);
 
 const _: () =
@@ -1037,6 +1038,55 @@ fn skip_until_long<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   let len = input.len();
   let set = NeedleSet::of(&needles);
 
+  // Above 8 underlying needles, each chunk runs a linear compare chain; scan
+  // one chunk at a time so early hits do not pay extra full reductions.
+  if set.bytes().len() > 8 {
+    let Some(rem) = input.get(CHUNK..) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let base_addr = input.as_ptr().addr();
+    let (chunks, tail) = rem.as_chunks::<CHUNK>();
+    for b in chunks {
+      let bits = movemask(eq_any_mask_sse2(set, load_chunk(b)));
+      if bits != 0 {
+        return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+      }
+    }
+    if !tail.is_empty() {
+      let Some(last) = input.last_chunk::<CHUNK>() else {
+        return super::cold_tail_find(input, &needles);
+      };
+      let bits = movemask(eq_any_mask_sse2(set, load_chunk(last)));
+      if bits != 0 {
+        return Some((len - CHUNK) + bits.trailing_zeros() as usize);
+      }
+    }
+    return None;
+  }
+
+  if len <= 3 * CHUNK {
+    let (Some(front), Some(b2)) = (
+      input.first_chunk::<{ 2 * CHUNK }>(),
+      input.last_chunk::<CHUNK>(),
+    ) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let Some(b1) = front.last_chunk::<CHUNK>() else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let m1 = eq_any_mask_sse2(set, load_chunk(b1));
+    let m2 = eq_any_mask_sse2(set, load_chunk(b2));
+    if movemask(_mm_or_si128(m1, m2)) == 0 {
+      return None;
+    }
+    let k1 = movemask(m1);
+    if k1 != 0 {
+      return Some(CHUNK + k1.trailing_zeros() as usize);
+    }
+    let k2 = movemask(m2);
+    return Some((len - CHUNK) + k2.trailing_zeros() as usize);
+  }
+
   if len <= 4 * CHUNK {
     let (Some(front), Some(back)) = (
       input.first_chunk::<{ 2 * CHUNK }>(),
@@ -1175,6 +1225,56 @@ where
 fn skip_while_long<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   let len = input.len();
   let set = NeedleSet::of(&needles);
+
+  // Above 8 underlying needles, each chunk runs a linear compare chain; scan
+  // one chunk at a time so early exits do not pay extra full reductions.
+  if set.bytes().len() > 8 {
+    let Some(rem) = input.get(CHUNK..) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let base_addr = input.as_ptr().addr();
+    let (chunks, tail) = rem.as_chunks::<CHUNK>();
+    for b in chunks {
+      let bits = movemask(eq_any_mask_sse2(set, load_chunk(b)));
+      if bits != 0xFFFF {
+        return b.as_ptr().addr().wrapping_sub(base_addr)
+          + ((!bits) & 0xFFFF).trailing_zeros() as usize;
+      }
+    }
+    if !tail.is_empty() {
+      let Some(last) = input.last_chunk::<CHUNK>() else {
+        return super::cold_prefix_len(input, &needles);
+      };
+      let bits = movemask(eq_any_mask_sse2(set, load_chunk(last)));
+      if bits != 0xFFFF {
+        return (len - CHUNK) + ((!bits) & 0xFFFF).trailing_zeros() as usize;
+      }
+    }
+    return len;
+  }
+
+  if len <= 3 * CHUNK {
+    let (Some(front), Some(b2)) = (
+      input.first_chunk::<{ 2 * CHUNK }>(),
+      input.last_chunk::<CHUNK>(),
+    ) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let Some(b1) = front.last_chunk::<CHUNK>() else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let m1 = eq_any_mask_sse2(set, load_chunk(b1));
+    let m2 = eq_any_mask_sse2(set, load_chunk(b2));
+    if movemask(_mm_and_si128(m1, m2)) == 0xFFFF {
+      return len;
+    }
+    let k1 = movemask(m1);
+    if k1 != 0xFFFF {
+      return CHUNK + ((!k1) & 0xFFFF).trailing_zeros() as usize;
+    }
+    let k2 = movemask(m2);
+    return (len - CHUNK) + ((!k2) & 0xFFFF).trailing_zeros() as usize;
+  }
 
   if len <= 4 * CHUNK {
     let (Some(front), Some(back)) = (

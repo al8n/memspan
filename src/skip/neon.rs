@@ -39,9 +39,10 @@ const SHORT_NEEDLE_PROBE: usize = super::needle_probe(8, NEON_CHUNK_SIZE);
 /// Scalar probe width for needle sets with more than 8 underlying needle bytes.
 ///
 /// Above 8 needles, the vector loop falls back to a linear per-needle compare
-/// chain while the scalar probe uses a 256-bit word-at-a-time bitmap; keeping
-/// the full-chunk probe avoids linear-in-needles work on short hits and
-/// single-chunk inputs. Overridden uniformly when `memspan_needle_probe` is set.
+/// chain while the scalar probe uses the word-at-a-time lookup table in
+/// `needles.rs`; keeping the full-chunk probe avoids linear-in-needles work on
+/// short hits and single-chunk inputs. Overridden uniformly when
+/// `memspan_needle_probe` is set.
 const LARGE_NEEDLE_PROBE: usize = super::needle_probe(NEON_CHUNK_SIZE, NEON_CHUNK_SIZE);
 
 const _: () = assert!(
@@ -375,6 +376,28 @@ fn skip_ascii_long<const SWAR_HEAD: bool, const CHECK_FIRST: bool>(input: &[u8])
 #[cfg(target_feature = "neon")]
 fn skip_while_class_table_long<C: crate::ClassSpec>(input: &[u8]) -> usize {
   let len = input.len();
+  if len <= 3 * NEON_CHUNK_SIZE {
+    let (Some(front), Some(b2)) = (
+      input.first_chunk::<{ 2 * NEON_CHUNK_SIZE }>(),
+      input.last_chunk::<NEON_CHUNK_SIZE>(),
+    ) else {
+      return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+    };
+    let Some(b1) = front.last_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+    };
+    let m1 = table_mask::<C>(load_chunk(b1));
+    let m2 = table_mask::<C>(load_chunk(b2));
+    if !nibble_mask(vandq_u8(m1, m2)) == 0 {
+      return len;
+    }
+    let mb1 = !nibble_mask(m1);
+    if mb1 != 0 {
+      return NEON_CHUNK_SIZE + (mb1.trailing_zeros() / 4) as usize;
+    }
+    let mb2 = !nibble_mask(m2);
+    return (len - NEON_CHUNK_SIZE) + (mb2.trailing_zeros() / 4) as usize;
+  }
   if len <= 4 * NEON_CHUNK_SIZE {
     let (Some(front), Some(back)) = (
       input.first_chunk::<{ 2 * NEON_CHUNK_SIZE }>(),
@@ -465,6 +488,28 @@ fn skip_while_class_table_long<C: crate::ClassSpec>(input: &[u8]) -> usize {
 #[cfg(target_feature = "neon")]
 fn skip_until_class_table_long<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
   let len = input.len();
+  if len <= 3 * NEON_CHUNK_SIZE {
+    let (Some(front), Some(b2)) = (
+      input.first_chunk::<{ 2 * NEON_CHUNK_SIZE }>(),
+      input.last_chunk::<NEON_CHUNK_SIZE>(),
+    ) else {
+      return super::cold_find_with(input, super::find_class::<C>);
+    };
+    let Some(b1) = front.last_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_find_with(input, super::find_class::<C>);
+    };
+    let m1 = table_mask::<C>(load_chunk(b1));
+    let m2 = table_mask::<C>(load_chunk(b2));
+    if nibble_mask(vorrq_u8(m1, m2)) == 0 {
+      return None;
+    }
+    let h1 = nibble_mask(m1);
+    if h1 != 0 {
+      return Some(NEON_CHUNK_SIZE + (h1.trailing_zeros() / 4) as usize);
+    }
+    let h2 = nibble_mask(m2);
+    return Some((len - NEON_CHUNK_SIZE) + (h2.trailing_zeros() / 4) as usize);
+  }
   if len <= 4 * NEON_CHUNK_SIZE {
     let (Some(front), Some(back)) = (
       input.first_chunk::<{ 2 * NEON_CHUNK_SIZE }>(),
@@ -1133,6 +1178,57 @@ fn skip_until_long<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   let len = input.len();
   let set = NeedleSet::of(&needles);
 
+  // Above 8 underlying needles, each chunk runs a linear compare chain; scan
+  // one chunk at a time so early hits do not pay extra full reductions.
+  if set.bytes().len() > 8 {
+    let Some(rem) = input.get(NEON_CHUNK_SIZE..) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let base_addr = input.as_ptr().addr();
+    let (chunks, tail) = rem.as_chunks::<NEON_CHUNK_SIZE>();
+    for b in chunks {
+      let bits = nibble_mask(eq_any_mask_neon(set, load_chunk(b)));
+      if bits != 0 {
+        return Some(
+          b.as_ptr().addr().wrapping_sub(base_addr) + (bits.trailing_zeros() / 4) as usize,
+        );
+      }
+    }
+    if !tail.is_empty() {
+      let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+        return super::cold_tail_find(input, &needles);
+      };
+      let bits = nibble_mask(eq_any_mask_neon(set, load_chunk(last)));
+      if bits != 0 {
+        return Some((len - NEON_CHUNK_SIZE) + (bits.trailing_zeros() / 4) as usize);
+      }
+    }
+    return None;
+  }
+
+  if len <= 3 * NEON_CHUNK_SIZE {
+    let (Some(front), Some(b2)) = (
+      input.first_chunk::<{ 2 * NEON_CHUNK_SIZE }>(),
+      input.last_chunk::<NEON_CHUNK_SIZE>(),
+    ) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let Some(b1) = front.last_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let m1 = eq_any_mask_neon(set, load_chunk(b1));
+    let m2 = eq_any_mask_neon(set, load_chunk(b2));
+    if nibble_mask(vorrq_u8(m1, m2)) == 0 {
+      return None;
+    }
+    let k1 = nibble_mask(m1);
+    if k1 != 0 {
+      return Some(NEON_CHUNK_SIZE + (k1.trailing_zeros() / 4) as usize);
+    }
+    let k2 = nibble_mask(m2);
+    return Some((len - NEON_CHUNK_SIZE) + (k2.trailing_zeros() / 4) as usize);
+  }
+
   if len <= 4 * NEON_CHUNK_SIZE {
     let (Some(front), Some(back)) = (
       input.first_chunk::<{ 2 * NEON_CHUNK_SIZE }>(),
@@ -1278,6 +1374,55 @@ where
 fn skip_while_long<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   let len = input.len();
   let set = NeedleSet::of(&needles);
+
+  // Above 8 underlying needles, each chunk runs a linear compare chain; scan
+  // one chunk at a time so early exits do not pay extra full reductions.
+  if set.bytes().len() > 8 {
+    let Some(rem) = input.get(NEON_CHUNK_SIZE..) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let base_addr = input.as_ptr().addr();
+    let (chunks, tail) = rem.as_chunks::<NEON_CHUNK_SIZE>();
+    for b in chunks {
+      let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(b)));
+      if miss != 0 {
+        return b.as_ptr().addr().wrapping_sub(base_addr) + (miss.trailing_zeros() / 4) as usize;
+      }
+    }
+    if !tail.is_empty() {
+      let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+        return super::cold_prefix_len(input, &needles);
+      };
+      let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(last)));
+      if miss != 0 {
+        return (len - NEON_CHUNK_SIZE) + (miss.trailing_zeros() / 4) as usize;
+      }
+    }
+    return len;
+  }
+
+  if len <= 3 * NEON_CHUNK_SIZE {
+    let (Some(front), Some(b2)) = (
+      input.first_chunk::<{ 2 * NEON_CHUNK_SIZE }>(),
+      input.last_chunk::<NEON_CHUNK_SIZE>(),
+    ) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let Some(b1) = front.last_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let m1 = eq_any_mask_neon(set, load_chunk(b1));
+    let m2 = eq_any_mask_neon(set, load_chunk(b2));
+    if !nibble_mask(vandq_u8(m1, m2)) == 0 {
+      return len;
+    }
+    let mb1 = !nibble_mask(m1);
+    if mb1 != 0 {
+      return NEON_CHUNK_SIZE + (mb1.trailing_zeros() / 4) as usize;
+    }
+    let mb2 = !nibble_mask(m2);
+    return (len - NEON_CHUNK_SIZE) + (mb2.trailing_zeros() / 4) as usize;
+  }
 
   if len <= 4 * NEON_CHUNK_SIZE {
     let (Some(front), Some(back)) = (

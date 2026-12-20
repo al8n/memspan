@@ -1314,6 +1314,71 @@ fn ascii_sign_bit_scans_agree_on_every_byte_at_every_tier() {
   }
 }
 
+/// Large needle sets (> 8 underlying bytes, both fixed array and runtime slice)
+/// agree across all tiers at 1x, 2x+1, 3x and 4x+1 chunk boundaries for early
+/// hits, second-chunk hits, final-byte hits and complete misses.
+#[test]
+fn large_needle_sets_agree_across_chunk_boundaries() {
+  let _guard = lock();
+  let tiers = tiers();
+  let needles_arr: [u8; 63] = *b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+  let needles_slice: &[u8] = &needles_arr;
+  let lengths: &[usize] = if cfg!(miri) {
+    &[33, 65, 129]
+  } else {
+    &[16, 32, 33, 48, 64, 65, 96, 128, 129, 192, 256, 257]
+  };
+
+  for &len in lengths {
+    let positions: &[Option<usize>] = if cfg!(miri) {
+      &[None, Some(0), Some(len - 1)]
+    } else {
+      &[None, Some(0), Some(16), Some(32), Some(64), Some(len - 1)]
+    };
+    for &pos in positions {
+      if let Some(p) = pos
+        && p >= len
+      {
+        continue;
+      }
+      let mut until_buf = vec![b'!'; len];
+      let mut while_buf = vec![b'a'; len];
+      if let Some(p) = pos {
+        until_buf[p] = b'0';
+        while_buf[p] = b'!';
+      }
+      let want_while = pos.unwrap_or(len);
+      for &tier in &tiers {
+        assert_eq!(
+          memspan::skip_until_with(tier, &until_buf, needles_arr),
+          pos,
+          "skip_until_with [u8; 63] len={len} pos={pos:?} tier={tier:?}"
+        );
+        assert_eq!(
+          memspan::skip_until_with(tier, &until_buf, needles_slice),
+          pos,
+          "skip_until_with &[u8] len={len} pos={pos:?} tier={tier:?}"
+        );
+        assert_eq!(
+          memspan::skip_until_or_non_ascii_with(tier, &until_buf, needles_arr),
+          pos,
+          "skip_until_or_non_ascii_with [u8; 63] len={len} pos={pos:?} tier={tier:?}"
+        );
+        assert_eq!(
+          memspan::skip_while_with(tier, &while_buf, needles_arr),
+          want_while,
+          "skip_while_with [u8; 63] len={len} pos={pos:?} tier={tier:?}"
+        );
+        assert_eq!(
+          memspan::skip_while_with(tier, &while_buf, needles_slice),
+          want_while,
+          "skip_while_with &[u8] len={len} pos={pos:?} tier={tier:?}"
+        );
+      }
+    }
+  }
+}
+
 // ── the scalar tier over one to three needles ────────────────────────────────
 
 /// The lengths the scalar tier's needle search is checked at: every length from
