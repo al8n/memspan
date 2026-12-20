@@ -576,9 +576,9 @@ macro_rules! skip_ascii_class {
       (0usize, input)
     };
 
-    const UNROLL: bool = $unroll;
+    let unroll: bool = $unroll;
     let (chunks, _) = rem.as_chunks::<CHUNK>();
-    if !UNROLL {
+    if !unroll {
       for b in chunks {
         let bits = bitmask($mask(load_chunk(b)));
         if bits != 0xFFFF {
@@ -670,9 +670,9 @@ macro_rules! skip_ascii_class {
       (0usize, input)
     };
 
-    const UNROLL: bool = $unroll;
+    let unroll: bool = $unroll;
     let (chunks, _) = rem.as_chunks::<CHUNK>();
-    if !UNROLL {
+    if !unroll {
       for b in chunks {
         let bits = bitmask($mask(load_chunk(b)));
         if bits != 0 {

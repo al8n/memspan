@@ -18,8 +18,9 @@ use core::arch::x86::*;
 use core::arch::x86_64::*;
 
 use crate::Needles;
+use crate::class::table::ClassTable;
 #[cfg(target_arch = "x86_64")]
-use crate::class::table::{ClassTable, TableForm, UNIVERSAL_BIT_MASK};
+use crate::class::table::{TableForm, UNIVERSAL_BIT_MASK};
 use crate::needles::NeedleSet;
 use crate::needles::arch::x86::eq_any_mask_sse2;
 
@@ -506,9 +507,9 @@ macro_rules! skip_ascii_class {
       (0usize, input)
     };
 
-    const UNROLL: bool = $unroll;
+    let unroll: bool = $unroll;
     let (chunks, _) = rem.as_chunks::<CHUNK>();
-    if !UNROLL {
+    if !unroll {
       for b in chunks {
         let bits = movemask($mask(load_chunk(b)));
         if bits != 0xFFFF {
@@ -600,9 +601,9 @@ macro_rules! skip_ascii_class {
       (0usize, input)
     };
 
-    const UNROLL: bool = $unroll;
+    let unroll: bool = $unroll;
     let (chunks, _) = rem.as_chunks::<CHUNK>();
-    if !UNROLL {
+    if !unroll {
       for b in chunks {
         let bits = movemask($mask(load_chunk(b)));
         if bits != 0 {

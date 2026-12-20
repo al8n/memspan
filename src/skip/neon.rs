@@ -821,9 +821,9 @@ macro_rules! skip_ascii_class {
       (0usize, input)
     };
 
-    const UNROLL: bool = $unroll;
+    let unroll: bool = $unroll;
     let (chunks, _) = rem.as_chunks::<NEON_CHUNK_SIZE>();
-    if !UNROLL {
+    if !unroll {
       for b in chunks {
         let miss = !nibble_mask($mask(load_chunk(b)));
         if miss != 0 {
@@ -917,9 +917,9 @@ macro_rules! skip_ascii_class {
       (0usize, input)
     };
 
-    const UNROLL: bool = $unroll;
+    let unroll: bool = $unroll;
     let (chunks, _) = rem.as_chunks::<NEON_CHUNK_SIZE>();
-    if !UNROLL {
+    if !unroll {
       for b in chunks {
         let hit = nibble_mask($mask(load_chunk(b)));
         if hit != 0 {
