@@ -152,6 +152,18 @@ impl ClassSpec for ShimClass {
   };
 }
 
+/// Nine distinct high-nibble rows (including bit 7 set), so `ByteTable::new`
+/// selects `TableForm::Universal` and links both generic Universal class paths
+/// under `#[no_panic]`.
+struct UniversalClass;
+
+impl ClassSpec for UniversalClass {
+  const CLASS: Class = match Class::new(b"\x00\x11\x22\x33\x44\x55\x66\x77\x88", &[]) {
+    Some(class) => class,
+    None => panic!("UniversalClass has no ranges"),
+  };
+}
+
 shims! {
   needles {
     skip_until_with -> Option<usize> {
@@ -226,6 +238,8 @@ shims! {
   classes {
     shim_skip_while_class: skip_while_class_with::<ShimClass> -> usize,
     shim_skip_until_class: skip_until_class_with::<ShimClass> -> Option<usize>,
+    shim_skip_while_class_universal: skip_while_class_with::<UniversalClass> -> usize,
+    shim_skip_until_class_universal: skip_until_class_with::<UniversalClass> -> Option<usize>,
   }
 }
 

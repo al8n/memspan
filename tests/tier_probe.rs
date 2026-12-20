@@ -265,8 +265,10 @@ mod probe {
 
   /// The tiers an expectation admits: itself, and the tiers below it on its
   /// architecture. Every tier answers short inputs from a scalar arm, and the
-  /// AVX2 and AVX-512 tiers hand inputs too short for their own chunk to SSE2,
-  /// except under `memspan_disable_sse2`, where no SSE2 kernel runs at all.
+  /// AVX2 and AVX-512 tiers hand inputs too short for their own chunk to SSE2
+  /// (or to the 128-bit x86-64-v3 kernel, counted under `Tier::Avx2`, for
+  /// generic class scans at 16..32 bytes), except under `memspan_disable_sse2`,
+  /// where no SSE2 kernel runs at all.
   fn admitted(expected: Tier) -> &'static [Tier] {
     let no_sse2 = cfg!(memspan_disable_sse2);
     match expected {

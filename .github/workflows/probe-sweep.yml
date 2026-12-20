@@ -152,7 +152,7 @@ env:
 
 jobs:
   sweep:
-    name: sweep-${{ matrix.tier }}${{ matrix.required_measurement && ' (must measure)' || ' (optional, needs AVX-512 hardware)' }}
+    name: sweep-${{ matrix.tier }}${{ matrix.slot && format('-{0}', matrix.slot) || '' }}${{ matrix.required_measurement && ' (must measure)' || ' (optional, needs AVX-512 hardware)' }}
     runs-on: ${{ github.event.inputs.runner || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
@@ -192,6 +192,37 @@ jobs:
             required_measurement: true
             isolate: --cfg memspan_disable_avx512
           - tier: avx512
+            slot: 1
+            default_probe: 64
+            probes: "64,32,16,8"
+            required_measurement: false
+            isolate: ""
+          - tier: avx512
+            slot: 2
+            default_probe: 64
+            probes: "64,32,16,8"
+            required_measurement: false
+            isolate: ""
+          - tier: avx512
+            slot: 3
+            default_probe: 64
+            probes: "64,32,16,8"
+            required_measurement: false
+            isolate: ""
+          - tier: avx512
+            slot: 4
+            default_probe: 64
+            probes: "64,32,16,8"
+            required_measurement: false
+            isolate: ""
+          - tier: avx512
+            slot: 5
+            default_probe: 64
+            probes: "64,32,16,8"
+            required_measurement: false
+            isolate: ""
+          - tier: avx512
+            slot: 6
             default_probe: 64
             probes: "64,32,16,8"
             required_measurement: false
@@ -364,7 +395,7 @@ jobs:
         if: steps.cpu.outputs.available == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: probe-sweep-${{ matrix.tier }}
+          name: probe-sweep-${{ matrix.tier }}${{ matrix.slot && format('-slot{0}', matrix.slot) || '' }}
           path: ${{ github.workspace }}/criterion-sweep
           if-no-files-found: error
 

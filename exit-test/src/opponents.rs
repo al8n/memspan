@@ -4,8 +4,8 @@ use std::hint::black_box;
 
 use fearless_simd::{Level, Simd, SimdBase, SimdFrom, SimdMask, u8x16};
 use memspan::{
-  Tier, TierKind, skip_ascii_with, skip_field_content_with, skip_tchar_with,
-  skip_until_or_non_ascii_with, skip_until_with, skip_while_with,
+  Class, ClassSpec, Tier, TierKind, skip_ascii_with, skip_field_content_with, skip_tchar_with,
+  skip_until_or_non_ascii_with, skip_until_with, skip_while_class_with, skip_while_with,
 };
 
 use crate::fulmar_loops;
@@ -140,7 +140,12 @@ pub fn contenders_for(workload: WorkloadId) -> &'static [ContenderId] {
     | WorkloadId::QuoteOrEscape
     | WorkloadId::CommentNewline
     | WorkloadId::Spaces
-    | WorkloadId::PrettyJson => &[ContenderId::Memspan, ContenderId::Memspan2],
+    | WorkloadId::PrettyJson
+    | WorkloadId::Boundary3Bytes
+    | WorkloadId::Boundary4Bytes
+    | WorkloadId::Boundary2Ranges
+    | WorkloadId::Boundary1Byte1Range
+    | WorkloadId::BoundaryUniversal9 => &[ContenderId::Memspan, ContenderId::Memspan2],
     WorkloadId::Delim(_) => unreachable!(),
   }
 }
@@ -1047,6 +1052,62 @@ fn run_f3_slice(tier: Tier, workload: WorkloadId, input: &InputData) -> usize {
   }
 }
 
+struct Boundary3Bytes;
+impl ClassSpec for Boundary3Bytes {
+  const CLASS: Class = match Class::new(b" \t\r", &[]) {
+    Some(c) => c,
+    None => unreachable!(),
+  };
+}
+
+struct Boundary4Bytes;
+impl ClassSpec for Boundary4Bytes {
+  const CLASS: Class = match Class::new(b" \t\r\n", &[]) {
+    Some(c) => c,
+    None => unreachable!(),
+  };
+}
+
+struct Boundary2Ranges;
+impl ClassSpec for Boundary2Ranges {
+  const CLASS: Class = match Class::new(b"", &[(b'a', b'z'), (b'0', b'9')]) {
+    Some(c) => c,
+    None => unreachable!(),
+  };
+}
+
+struct Boundary1Byte1Range;
+impl ClassSpec for Boundary1Byte1Range {
+  const CLASS: Class = match Class::new(b"_", &[(b'a', b'z')]) {
+    Some(c) => c,
+    None => unreachable!(),
+  };
+}
+
+struct BoundaryUniversal9;
+impl ClassSpec for BoundaryUniversal9 {
+  const CLASS: Class = match Class::new(b"\x00\x11\x22\x33\x44\x55\x66\x77\x88", &[]) {
+    Some(c) => c,
+    None => unreachable!(),
+  };
+}
+
+#[inline(never)]
+fn run_boundary_class(tier: Tier, workload: WorkloadId, input: &InputData) -> usize {
+  let InputData::Bytes(buf) = input else {
+    unreachable!();
+  };
+  let buf = black_box(buf.as_slice());
+  match workload {
+    WorkloadId::Boundary3Bytes => skip_while_class_with::<Boundary3Bytes>(tier, buf),
+    WorkloadId::Boundary4Bytes => skip_while_class_with::<Boundary4Bytes>(tier, buf),
+    WorkloadId::Boundary2Ranges => skip_while_class_with::<Boundary2Ranges>(tier, buf),
+    WorkloadId::Boundary1Byte1Range => skip_while_class_with::<Boundary1Byte1Range>(tier, buf),
+    WorkloadId::BoundaryUniversal9 => skip_while_class_with::<BoundaryUniversal9>(tier, buf),
+    _ => unreachable!(),
+  }
+}
+
 pub fn make_runner(
   workload: WorkloadId,
   shape: Shape,
@@ -1080,6 +1141,13 @@ pub fn make_runner(
       | WorkloadId::Spaces
       | WorkloadId::PrettyJson => {
         Runner::Available(Box::new(move || run_f3_slice(tier, workload, input)))
+      }
+      WorkloadId::Boundary3Bytes
+      | WorkloadId::Boundary4Bytes
+      | WorkloadId::Boundary2Ranges
+      | WorkloadId::Boundary1Byte1Range
+      | WorkloadId::BoundaryUniversal9 => {
+        Runner::Available(Box::new(move || run_boundary_class(tier, workload, input)))
       }
     },
     (WorkloadId::Delim(n), ContenderId::MemchrArch) if n <= 3 => {

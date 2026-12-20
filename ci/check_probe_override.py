@@ -88,10 +88,21 @@ import subprocess
 import sys
 import tempfile
 
-# The cfg that moves the probe width. `Cargo.toml` declares it under
-# `lints.rust.unexpected_cfgs.check-cfg` and `src/skip/mod.rs` reads it; no
-# build of this crate is supposed to set it except a sweep leg.
-OVERRIDE_CFG = "memspan_class_probe"
+# The measurement-hook cfgs that move probe widths or table cost bars.
+# `Cargo.toml` declares each under `lints.rust.unexpected_cfgs.check-cfg` and
+# `src/skip/mod.rs` reads them; no shipped build is supposed to set any of them.
+OVERRIDE_CFGS: tuple[str, ...] = (
+    "memspan_class_probe",
+    "memspan_needle_probe",
+    "memspan_table_probe",
+    "memspan_table_min",
+)
+OVERRIDE_SELFTEST_VALUES: tuple[tuple[str, str], ...] = (
+    ("memspan_class_probe", "16"),
+    ("memspan_needle_probe", "0"),
+    ("memspan_table_probe", "0"),
+    ("memspan_table_min", "0"),
+)
 
 CRATE = "memspan"
 
@@ -216,38 +227,42 @@ def check(repo_root: str) -> int:
         require_compiled(units, extra)
 
         for unit, values in sorted(units.items()):
-            named = [value for value in values if value.split("=", 1)[0].strip() == OVERRIDE_CFG]
+            named = [
+                value
+                for value in values
+                if value.split("=", 1)[0].strip() in OVERRIDE_CFGS
+            ]
             if named:
                 die(
                     f"building `{CRATE}` with {label} passes rustc "
                     + ", ".join(f"`--cfg {value}`" for value in named)
                     + f" when compiling `{unit}`.\n\n"
-                    "That overrides every backend's scalar-probe width, and it "
-                    "also disables the compile-time assertion that would "
-                    "otherwise pin the shipped width -- see "
-                    "`CLASS_PROBE_OVERRIDE` in `src/skip/mod.rs`. So the crate "
-                    "would ship a width no source file states and nothing else "
+                    "That overrides a shipped probe width or table cost bar, "
+                    "and also disables the compile-time assertion that would "
+                    "otherwise pin the shipped constant -- see "
+                    "`*_OVERRIDE` in `src/skip/mod.rs`. So the crate would "
+                    "ship a constant no source file states and nothing else "
                     "would notice.\n\n"
                     "It arrives from one of `RUSTFLAGS`, "
                     "`CARGO_ENCODED_RUSTFLAGS`, a `rustflags` key in "
                     "`.cargo/config.toml`, or a `cargo:rustc-cfg` line in "
-                    "`build.rs`. The sweep in "
-                    "`.github/workflows/probe-sweep.yml` is the one place that "
-                    "is meant to set it, one build at a time."
+                    "`build.rs`. Sweep workflows are the only place meant to "
+                    "set it, one build at a time."
                 )
             rows.append((label, unit, len(values)))
 
-    print("### probe-override cfg\n")
-    print("| build | unit | `--cfg` arguments | `memspan_class_probe` |")
+    cfgs_str = ", ".join(f"`{c}`" for c in OVERRIDE_CFGS)
+    print("### probe-override cfgs\n")
+    print("| build | unit | `--cfg` arguments | measurement-hook cfgs |")
     print("|---|---|---|---|")
     for label, unit, count in rows:
-        print(f"| {label} | `{unit}` | {count} | not set |")
+        print(f"| {label} | `{unit}` | {count} | none set |")
     print(
-        f"\nNo build observed here hands rustc `--cfg {OVERRIDE_CFG}`, so every "
-        "backend compiles at the width its source states and every backend's "
-        "shipped-width assertion was live while it did. The widths themselves "
-        "are pinned by those assertions, not by this check; this only rules out "
-        "the flag that would stand them down."
+        f"\nNo build observed here hands rustc any of {cfgs_str}, so every "
+        "backend compiles at the constants its source states and every "
+        "shipped-constant assertion was live while it did. The constants "
+        "themselves are pinned by those assertions, not by this check; this "
+        "only rules out the flags that would stand them down."
     )
     return 0
 
@@ -283,26 +298,27 @@ def selftest() -> int:
             "a clean build was rejected:\n" + indent(passed.stdout + passed.stderr)
         )
 
-    # 2. The flag this check exists for, arriving the way the reviewer described:
-    #    ambient `RUSTFLAGS`, which no source scan can see at all.
-    overridden = dict(clean)
-    overridden["RUSTFLAGS"] = f'--cfg {OVERRIDE_CFG}="16"'
-    caught = run("an ambient RUSTFLAGS override fails", overridden)
-    if caught.returncode == 0:
-        failures.append(
-            "an ambient `RUSTFLAGS` override was accepted:\n"
-            + indent(caught.stdout + caught.stderr)
-        )
-    elif OVERRIDE_CFG not in caught.stdout:
-        failures.append(
-            "an ambient `RUSTFLAGS` override failed without naming the cfg:\n"
-            + indent(caught.stdout + caught.stderr)
-        )
+    # 2. Each measurement-hook cfg arriving via ambient `RUSTFLAGS`, which no
+    #    source scan can see at all.
+    for cfg_name, cfg_val in OVERRIDE_SELFTEST_VALUES:
+        overridden = dict(clean)
+        overridden["RUSTFLAGS"] = f'--cfg {cfg_name}="{cfg_val}"'
+        caught = run(f"an ambient RUSTFLAGS override ({cfg_name}) fails", overridden)
+        if caught.returncode == 0:
+            failures.append(
+                f"an ambient `RUSTFLAGS` override ({cfg_name}) was accepted:\n"
+                + indent(caught.stdout + caught.stderr)
+            )
+        elif cfg_name not in caught.stdout:
+            failures.append(
+                f"an ambient `RUSTFLAGS` override ({cfg_name}) failed without naming the cfg:\n"
+                + indent(caught.stdout + caught.stderr)
+            )
 
-    # 3. The `--check-cfg` trap. A clean build's rustc line already contains the
-    #    cfg name, inside the `--check-cfg` argument `Cargo.toml` declares, so a
-    #    check that searched the text would be red above and this pins that the
-    #    distinction is the reason it is not.
+    # 3. The `--check-cfg` trap. A clean build's rustc line already contains
+    #    every override cfg name inside the `--check-cfg` arguments `Cargo.toml`
+    #    declares, so a check that searched the text would be red above and this
+    #    pins that the distinction is the reason it is not.
     with tempfile.TemporaryDirectory(prefix="memspan-probe-override-selftest-") as target_dir:
         environment = dict(clean)
         environment["CARGO_TARGET_DIR"] = target_dir
@@ -314,29 +330,29 @@ def selftest() -> int:
             capture_output=True,
             text=True,
         )
-        print("  the cfg name appears in --check-cfg and is not counted ...", flush=True)
+        print("  the cfg names appear in --check-cfg and are not counted ...", flush=True)
         text = raw.stdout + raw.stderr
-        if f"--check-cfg 'cfg({OVERRIDE_CFG}" not in text:
-            failures.append(
-                "a clean build no longer declares the cfg under `--check-cfg`, so "
-                "this case is no longer testing the trap it was written for. "
-                "Either `Cargo.toml` stopped declaring it -- which would make "
-                "`unexpected_cfgs` fire on `src/skip/mod.rs` -- or cargo changed "
-                "how it prints the argument."
-            )
-        else:
-            counted = [
-                value
-                for tokens in invocations(text)
-                if compiles_this_crate(tokens)
-                for value in cfg_values(tokens)
-                if value.split("=", 1)[0].strip() == OVERRIDE_CFG
-            ]
-            if counted:
+        for cfg_name in OVERRIDE_CFGS:
+            if f"--check-cfg 'cfg({cfg_name}" not in text:
                 failures.append(
-                    "the `--check-cfg` declaration was read as a `--cfg`: "
-                    f"{counted}"
+                    f"a clean build no longer declares `{cfg_name}` under `--check-cfg`, so "
+                    "this case is no longer testing the trap it was written for. "
+                    "Either `Cargo.toml` stopped declaring it -- which would make "
+                    "`unexpected_cfgs` fire on `src/skip/mod.rs` -- or cargo changed "
+                    "how it prints the argument."
                 )
+        counted = [
+            value
+            for tokens in invocations(text)
+            if compiles_this_crate(tokens)
+            for value in cfg_values(tokens)
+            if value.split("=", 1)[0].strip() in OVERRIDE_CFGS
+        ]
+        if counted:
+            failures.append(
+                "the `--check-cfg` declarations were read as a `--cfg`: "
+                f"{counted}"
+            )
 
     # 4. Nothing compiled. Cargo prints no `rustc` line for a fresh unit, so a
     #    second observation in the same target directory sees no invocation --

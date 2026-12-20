@@ -86,10 +86,15 @@ pub enum WorkloadId {
   CommentNewline,
   Spaces,
   PrettyJson,
+  Boundary3Bytes,
+  Boundary4Bytes,
+  Boundary2Ranges,
+  Boundary1Byte1Range,
+  BoundaryUniversal9,
 }
 
 impl WorkloadId {
-  pub const ALL: [WorkloadId; 17] = [
+  pub const ALL: [WorkloadId; 22] = [
     WorkloadId::Delim(1),
     WorkloadId::Delim(2),
     WorkloadId::Delim(3),
@@ -107,6 +112,11 @@ impl WorkloadId {
     WorkloadId::CommentNewline,
     WorkloadId::Spaces,
     WorkloadId::PrettyJson,
+    WorkloadId::Boundary3Bytes,
+    WorkloadId::Boundary4Bytes,
+    WorkloadId::Boundary2Ranges,
+    WorkloadId::Boundary1Byte1Range,
+    WorkloadId::BoundaryUniversal9,
   ];
 
   pub const fn name(self) -> &'static str {
@@ -129,7 +139,19 @@ impl WorkloadId {
       WorkloadId::CommentNewline => "comment_newline",
       WorkloadId::Spaces => "spaces",
       WorkloadId::PrettyJson => "pretty_json",
+      WorkloadId::Boundary3Bytes => "boundary_3b",
+      WorkloadId::Boundary4Bytes => "boundary_4b",
+      WorkloadId::Boundary2Ranges => "boundary_2r",
+      WorkloadId::Boundary1Byte1Range => "boundary_1b1r",
+      WorkloadId::BoundaryUniversal9 => "boundary_univ9",
     }
+  }
+
+  pub fn parse(s: &str) -> Result<Self, String> {
+    Self::ALL
+      .into_iter()
+      .find(|w| w.name() == s)
+      .ok_or_else(|| format!("unknown workload `{s}`"))
   }
 
   pub fn shapes(self) -> &'static [Shape] {
@@ -143,6 +165,11 @@ impl WorkloadId {
       | WorkloadId::CommentNewline
       | WorkloadId::Spaces
       | WorkloadId::PrettyJson => &[Shape::ScanAll],
+      WorkloadId::Boundary3Bytes
+      | WorkloadId::Boundary4Bytes
+      | WorkloadId::Boundary2Ranges
+      | WorkloadId::Boundary1Byte1Range
+      | WorkloadId::BoundaryUniversal9 => &[Shape::Single],
     }
   }
 }
@@ -307,6 +334,27 @@ pub fn build_input(workload: WorkloadId, shape: Shape, size: usize) -> InputData
     (WorkloadId::CommentNewline, Shape::ScanAll) => repeat_to_len(COMMENT_NEWLINE_FRAGMENT, size),
     (WorkloadId::Spaces, Shape::ScanAll) => repeat_to_len(SPACES_FRAGMENT, size),
     (WorkloadId::PrettyJson, Shape::ScanAll) => repeat_to_len(PRETTY_JSON_FRAGMENT, size),
+    (WorkloadId::Boundary3Bytes | WorkloadId::Boundary4Bytes, Shape::Single) => {
+      let mut buf = vec![b' '; size];
+      if let Some(last) = buf.last_mut() {
+        *last = b'a';
+      }
+      buf
+    }
+    (WorkloadId::Boundary2Ranges | WorkloadId::Boundary1Byte1Range, Shape::Single) => {
+      let mut buf = vec![b'a'; size];
+      if let Some(last) = buf.last_mut() {
+        *last = b'!';
+      }
+      buf
+    }
+    (WorkloadId::BoundaryUniversal9, Shape::Single) => {
+      let mut buf = vec![0x11u8; size];
+      if let Some(last) = buf.last_mut() {
+        *last = 0x89;
+      }
+      buf
+    }
     _ => unreachable!("invalid workload/shape pair"),
   };
   InputData::Bytes(bytes)

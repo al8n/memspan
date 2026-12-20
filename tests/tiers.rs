@@ -805,6 +805,13 @@ test_classes! {
   Empty = (b"", &[]);
   /// All 256 byte values, as one range.
   Every = (b"", &[(0x00, 0xFF)]);
+  /// Eight distinct non-empty high-nibble rows (incl. high bit set) — sits at
+  /// the exact `Rectangles` upper boundary with `ascii_only = false`.
+  EightRows = (b"\x00\x11\x22\x33\x44\x55\x66\x88", &[]);
+  /// Nine distinct non-empty high-nibble rows — crosses into `Universal`.
+  NineRows = (b"\x00\x11\x22\x33\x44\x55\x66\x77\x88", &[]);
+  /// Two single bytes (cost 2) — stays on the compare path below `TABLE_MIN`.
+  TwoEntries = (b"\r\n", &[]);
 }
 
 /// Whether `byte` is in `C`, read off the bytes and ranges `C` is built from.
@@ -906,6 +913,9 @@ fn every_class_scan_answers_as_a_plain_scan_at_every_tier() {
     check_class::<HighEnd>(&tiers, &lengths),
     check_class::<Empty>(&tiers, &lengths),
     check_class::<Every>(&tiers, &lengths),
+    check_class::<EightRows>(&tiers, &lengths),
+    check_class::<NineRows>(&tiers, &lengths),
+    check_class::<TwoEntries>(&tiers, &lengths),
   ];
   println!("inputs per class: {checked:?}, at {tiers:?}");
   assert!(
@@ -1184,6 +1194,108 @@ fn the_rfc_9110_classes_answer_as_their_rules_at_every_tier() {
   }
   println!("{checked} inputs, at {tiers:?}");
   assert!(checked > 0, "the sweep checked nothing");
+}
+
+/// Every ordered pair of byte values `(a, b)` is classified identically at
+/// every tier for `Tchar` and `FieldContent`, planted across 16- and 32-byte
+/// chunk boundaries past any scalar probe, ruling out cross-lane nibble or
+/// carry interference in the nibble-table kernels.
+#[test]
+#[cfg_attr(
+  miri,
+  ignore = "65,536 byte-pair sweep; miri covers table paths via unit and boundary tests"
+)]
+fn every_byte_pair_is_classified_alike() {
+  let _guard = lock();
+  let tiers = tiers();
+  let mut buf24 = [b'a'; 24];
+  let mut buf64 = [b'a'; 64];
+  for built_in in &BUILT_INS {
+    let (name, with, rule) = (built_in.name, built_in.with, built_in.rule);
+    for a in 0u8..=255 {
+      for b in 0u8..=255 {
+        buf24[15] = a;
+        buf24[16] = b;
+        buf64[31] = a;
+        buf64[32] = b;
+        let want24 = if !rule(a) {
+          15
+        } else if !rule(b) {
+          16
+        } else {
+          24
+        };
+        let want64 = if !rule(a) {
+          31
+        } else if !rule(b) {
+          32
+        } else {
+          64
+        };
+        for &tier in &tiers {
+          assert_eq!(
+            with(tier, &buf24),
+            want24,
+            "{name}_with len=24 pair=({a:#04x},{b:#04x}) at {tier:?}"
+          );
+          assert_eq!(
+            with(tier, &buf64),
+            want64,
+            "{name}_with len=64 pair=({a:#04x},{b:#04x}) at {tier:?}"
+          );
+        }
+      }
+    }
+  }
+}
+
+/// Every byte value `0x00..=0xFF` planted at SIMD and 4x-unrolled chunk
+/// boundaries produces the exact answer across all tiers for `skip_ascii`,
+/// `skip_non_ascii`, and empty-needle `skip_until_or_non_ascii`.
+#[test]
+fn ascii_sign_bit_scans_agree_on_every_byte_at_every_tier() {
+  let _guard = lock();
+  let tiers = tiers();
+  let values = planted_values();
+  let offsets: &[usize] = if cfg!(miri) {
+    &[0, 15, 16, 31, 64, 128]
+  } else {
+    &[
+      0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 260, 320,
+    ]
+  };
+  let buf_len = if cfg!(miri) { 140 } else { 340 };
+  let mut ascii_buf = end_aligned(&vec![b'a'; buf_len], 0);
+  let mut non_ascii_buf = end_aligned(&vec![0xFFu8; buf_len], 0);
+
+  for &at in offsets {
+    for &byte in &values {
+      ascii_buf[at] = byte;
+      non_ascii_buf[at] = byte;
+      let want_ascii = if byte.is_ascii() { buf_len } else { at };
+      let want_until = if byte.is_ascii() { None } else { Some(at) };
+      let want_non_ascii = if byte.is_ascii() { at } else { buf_len };
+      for &tier in &tiers {
+        assert_eq!(
+          memspan::skip_ascii_with(tier, &ascii_buf),
+          want_ascii,
+          "skip_ascii_with {byte:#04x} at {at} tier {tier:?}"
+        );
+        assert_eq!(
+          memspan::skip_until_or_non_ascii_with(tier, &ascii_buf, []),
+          want_until,
+          "skip_until_or_non_ascii_with([]) {byte:#04x} at {at} tier {tier:?}"
+        );
+        assert_eq!(
+          memspan::skip_non_ascii_with(tier, &non_ascii_buf),
+          want_non_ascii,
+          "skip_non_ascii_with {byte:#04x} at {at} tier {tier:?}"
+        );
+      }
+      ascii_buf[at] = b'a';
+      non_ascii_buf[at] = 0xFF;
+    }
+  }
 }
 
 // ── the scalar tier over one to three needles ────────────────────────────────
@@ -1828,5 +1940,40 @@ mod probe {
       }
     }
     println!("{checked} short scans");
+  }
+
+  /// On x86_64, generic class scans on 16..32-byte inputs enter the 128-bit
+  /// x86-64-v3 kernel (`Counter::Avx2`) at both AVX2 and AVX-512 tiers, even
+  /// under `memspan_disable_sse2`, and fall back to SSE2 (or scalar under
+  /// `memspan_disable_sse2`) at `TierKind::Sse2`.
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  #[test]
+  fn generic_classes_at_16_to_31_bytes_enter_v3_kernel_at_avx2_and_avx512() {
+    let tiers = super::tiers();
+    for &tier in &tiers {
+      let expected = match tier.kind() {
+        TierKind::Avx2 | TierKind::Avx512 => Counter::Avx2,
+        other => counter_of(other),
+      };
+      for len in [16usize, 24, 31] {
+        for scan in &CLASS_SCANS {
+          let input = end_aligned(&vec![scan.fill; len], 0);
+          let entered = kernels_entered(|| {
+            black_box((scan.with)(tier, &input));
+          });
+          for counter in Counter::ALL {
+            let count = entered[counter as usize];
+            assert_eq!(
+              count,
+              usize::from(counter == expected),
+              "{} len={len} at {tier:?} entered {count} {} kernel(s) (expected {})",
+              scan.name,
+              counter.name(),
+              expected.name()
+            );
+          }
+        }
+      }
+    }
   }
 }

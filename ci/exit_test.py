@@ -46,6 +46,11 @@ EXPECTED_CONTENDERS: dict[str, tuple[str, ...]] = {
     "comment_newline": ("memspan", "memspan#2"),
     "spaces": ("memspan", "memspan#2"),
     "pretty_json": ("memspan", "memspan#2"),
+    "boundary_3b": ("memspan", "memspan#2"),
+    "boundary_4b": ("memspan", "memspan#2"),
+    "boundary_2r": ("memspan", "memspan#2"),
+    "boundary_1b1r": ("memspan", "memspan#2"),
+    "boundary_univ9": ("memspan", "memspan#2"),
 }
 
 ALL_SIZES = (16, 32, 64, 256, 4096, 65536)
@@ -67,6 +72,11 @@ EXPECTED_SHAPES: dict[str, tuple[str, ...]] = {
     "comment_newline": ("scan_all",),
     "spaces": ("scan_all",),
     "pretty_json": ("scan_all",),
+    "boundary_3b": ("single",),
+    "boundary_4b": ("single",),
+    "boundary_2r": ("single",),
+    "boundary_1b1r": ("single",),
+    "boundary_univ9": ("single",),
 }
 
 TRACKING_WORKLOADS = {
@@ -75,6 +85,11 @@ TRACKING_WORKLOADS = {
     "comment_newline",
     "spaces",
     "pretty_json",
+    "boundary_3b",
+    "boundary_4b",
+    "boundary_2r",
+    "boundary_1b1r",
+    "boundary_univ9",
 }
 
 REQUIRES_FEARLESS_SIMD = {
@@ -450,6 +465,117 @@ def render_merged(tables: list[tuple[dict[str, str], list[dict]]]) -> str:
     return "\n".join(lines) + "\n" + "".join(model_sections)
 
 
+def combine_round_jsons(paths: list[str], out_path: str) -> None:
+    """Combine multiple alternating-round JSON files for one sweep value by
+    taking the minimum `min_ns` per `(workload, shape, size, asked, contender)`."""
+    if not paths:
+        die("combine_round_jsons requires at least one JSON path")
+    merged: dict[tuple[str, str, int, str, str], dict] = {}
+    order: list[tuple[str, str, int, str, str]] = []
+    for path in paths:
+        _, rows = load_table(path, require_full=False)
+        for r in rows:
+            key = (
+                str(r["workload"]),
+                str(r["shape"]),
+                int(r["size"]),
+                str(r.get("asked") or r["tier"]),
+                str(r["contender"]),
+            )
+            if key not in merged:
+                order.append(key)
+                copy = dict(r)
+                copy["rounds"] = int(r["rounds"])
+                merged[key] = copy
+            else:
+                cur = merged[key]
+                cur["rounds"] = int(cur["rounds"]) + int(r["rounds"])
+                if r["status"] == "ok" and (
+                    cur["status"] != "ok" or float(r["min_ns"]) < float(cur["min_ns"])
+                ):
+                    cur["min_ns"] = float(r["min_ns"])
+                    cur["status"] = "ok"
+    out_rows = [merged[k] for k in order]
+    with open(out_path, "w", encoding="utf-8") as handle:
+        json.dump(out_rows, handle, indent=2)
+        handle.write("\n")
+
+
+def render_sweep(cfg_name: str, items: list[tuple[str, str]]) -> str:
+    """Render a side-by-side comparison table across sweep `(value, json_path)` pairs,
+    grouped by runner model `(family, model, best)`."""
+    # Group files by (model_key, cpu, hypervisor) -> value -> list of scored tables
+    by_model: dict[
+        tuple[str, str, str, str], dict[str, list[list[dict]]]
+    ] = defaultdict(lambda: defaultdict(list))
+    values_order: list[str] = []
+    for val, path in items:
+        if val not in values_order:
+            values_order.append(val)
+        host, rows = load_table(path, require_full=False)
+        scored = score_table(rows)
+        mkey = (host["family"], host["model"], host["best"], host["cpu"])
+        by_model[mkey][val].append(scored)
+
+    lines = [f"## Sweep report: `{cfg_name}` (values: {', '.join(values_order)})", ""]
+    for mkey in sorted(by_model):
+        family, model, best, cpu = mkey
+        val_map = by_model[mkey]
+        lines.append(f"### `{cpu}` (family={family}, model={model}, best={best})")
+        lines.append("")
+        hdr = "| workload | shape | size | tier | opp | " + " | ".join(
+            f"{cfg_name}={v} (ns / ratio)" for v in values_order
+        ) + " | fastest |"
+        sep = "|---|---|---:|---|---|" + "|".join("---:" for _ in values_order) + "|---|"
+        lines.extend([hdr, sep])
+
+        # Collect row keys in order from the first available table
+        row_order: list[tuple[str, str, int, str, str]] = []
+        seen: set[tuple[str, str, int, str, str]] = set()
+        # (rkey, val) -> list of scored dicts
+        cells: dict[tuple[tuple[str, str, int, str, str], str], list[dict]] = defaultdict(list)
+        for val in values_order:
+            for scored in val_map.get(val, ()):
+                for r in scored:
+                    rkey = (r["workload"], r["shape"], r["size"], r["asked"], r["tier"])
+                    if rkey not in seen:
+                        seen.add(rkey)
+                        row_order.append(rkey)
+                    cells[(rkey, val)].append(r)
+
+        for rkey in row_order:
+            workload, shape, size, _asked, tier = rkey
+            opp = "-"
+            best_val = "-"
+            best_ns = float("inf")
+            cols: list[str] = []
+            for val in values_order:
+                obs = cells.get((rkey, val), [])
+                if not obs:
+                    cols.append("-")
+                    continue
+                if opp == "-":
+                    opp = obs[0]["best_opp"]
+                # Use median across runs if multiple runners of the same model exist,
+                # or single observation when one runner.
+                ms = sorted(o["memspan_ns"] for o in obs)
+                med_ns = ms[len(ms) // 2]
+                ratios = sorted(o["ratio"] for o in obs if o["ratio"] is not None)
+                ratio_str = f" ({ratios[len(ratios) // 2]:.3f}x)" if ratios else ""
+                cols.append(f"{med_ns:.1f}{ratio_str}")
+                if med_ns < best_ns:
+                    best_ns = med_ns
+                    best_val = val
+            lines.append(
+                f"| `{workload}` | `{shape}` | {size} | `{tier}` | `{opp}` | "
+                + " | ".join(cols)
+                + f" | **{best_val}** |"
+            )
+        lines.append("")
+
+    return "\n".join(lines)
+
+
 def selftest() -> int:
     import shutil
     import subprocess
@@ -608,6 +734,34 @@ def selftest() -> int:
         expect("M8 merge single loss -> OPEN", code == 0 and "**OPEN**" in out, out)
         code, out = run_cli([p_loss1, p_loss2])
         expect("M8 merge reproduced loss -> LOSS", code == 0 and "**LOSS**" in out, out)
+
+        # 8. Sweep combine + sweep report
+        p_r1 = write_json("sweep_v0_r1.json", pass_rows)
+        pass_rows_faster = [dict(r) for r in pass_rows]
+        pass_rows_faster[0]["min_ns"] = 70.0
+        p_r2 = write_json("sweep_v0_r2.json", pass_rows_faster)
+        combined = os.path.join(root, "sweep_v0.json")
+        combine_round_jsons([p_r1, p_r2], combined)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                os.path.abspath(__file__),
+                "--sweep-cfg",
+                "memspan_needle_probe",
+                "--sweep-item",
+                f"0={combined}",
+                "--sweep-item",
+                f"32={p_r1}",
+            ],
+            capture_output=True,
+            text=True,
+        )
+        out = proc.stdout + proc.stderr
+        expect(
+            "sweep report picks faster value (0 over 32)",
+            proc.returncode == 0 and "70.0" in out and "**0**" in out,
+            out,
+        )
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -620,10 +774,40 @@ def main() -> int:
     parser.add_argument("--selftest", action="store_true")
     parser.add_argument("--full", action="store_true", help="require every expected row of the full suite")
     parser.add_argument("--json", nargs="+", help="one or more exit-test JSON files")
+    parser.add_argument(
+        "--combine-out",
+        help="combine --json alternating-round files into one min-per-cell JSON at this path",
+    )
+    parser.add_argument(
+        "--sweep-cfg",
+        help="cfg name for sweep comparison report (paired with --sweep-item)",
+    )
+    parser.add_argument(
+        "--sweep-item",
+        action="append",
+        default=[],
+        help="VALUE=PATH pair for --sweep-cfg comparison report (repeatable)",
+    )
     args = parser.parse_args()
 
     if args.selftest:
         return selftest()
+    if args.combine_out:
+        if not args.json:
+            die("--combine-out requires --json <file>...")
+        combine_round_jsons(args.json, args.combine_out)
+        return 0
+    if args.sweep_cfg:
+        if not args.sweep_item:
+            die("--sweep-cfg requires at least one --sweep-item VALUE=PATH")
+        items: list[tuple[str, str]] = []
+        for raw in args.sweep_item:
+            if "=" not in raw:
+                die(f"invalid --sweep-item `{raw}` (expected VALUE=PATH)")
+            val, path = raw.split("=", 1)
+            items.append((val, path))
+        sys.stdout.write(render_sweep(args.sweep_cfg, items))
+        return 0
     if not args.json:
         die("missing --json <file>...")
 

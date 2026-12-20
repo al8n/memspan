@@ -163,9 +163,9 @@ impl RowSpec {
   }
 }
 
-fn enumerate_rows(tiers: &[AskedTier]) -> Vec<RowSpec> {
+fn enumerate_rows(tiers: &[AskedTier], workloads: &[WorkloadId]) -> Vec<RowSpec> {
   let mut rows = Vec::new();
-  for &workload in &WorkloadId::ALL {
+  for &workload in workloads {
     for &shape in workload.shapes() {
       for &size in shape.sizes() {
         for &asked in tiers {
@@ -193,14 +193,14 @@ fn print_banner(host: &HostInfo) {
   println!("hypervisor: {}", host.hypervisor);
 }
 
-fn run_check(tiers: &[AskedTier]) -> Result<(), String> {
+fn run_check(tiers: &[AskedTier], workloads: &[WorkloadId]) -> Result<(), String> {
   for &asked in tiers {
     let kind = asked.resolve_memspan().kind();
     check_all_256_nibble_bytes(kind)?;
   }
 
   let mut checked = 0usize;
-  for &workload in &WorkloadId::ALL {
+  for &workload in workloads {
     for &shape in workload.shapes() {
       for &size in shape.sizes() {
         let input: &'static InputData = Box::leak(Box::new(build_input(workload, shape, size)));
@@ -300,6 +300,7 @@ struct JsonRow {
 
 fn run_measure(
   tiers: &[AskedTier],
+  workloads: &[WorkloadId],
   rounds: usize,
   json_path: &str,
   host: &HostInfo,
@@ -309,7 +310,7 @@ fn run_measure(
   }
   let mut rows_out: Vec<JsonRow> = Vec::new();
 
-  for &workload in &WorkloadId::ALL {
+  for &workload in workloads {
     for &shape in workload.shapes() {
       for &size in shape.sizes() {
         let input: &'static InputData = Box::leak(Box::new(build_input(workload, shape, size)));
@@ -443,7 +444,7 @@ enum Mode {
   Only { row: String, iterations: u64 },
 }
 
-fn parse_args() -> Result<(Mode, Vec<AskedTier>, Option<String>), String> {
+fn parse_args() -> Result<(Mode, Vec<AskedTier>, Vec<WorkloadId>, Option<String>), String> {
   let args: Vec<String> = std::env::args().skip(1).collect();
   let mut list = false;
   let mut check = false;
@@ -452,6 +453,7 @@ fn parse_args() -> Result<(Mode, Vec<AskedTier>, Option<String>), String> {
   let mut only: Option<String> = None;
   let mut iterations: Option<u64> = None;
   let mut tiers: Option<Vec<AskedTier>> = None;
+  let mut workloads: Option<Vec<WorkloadId>> = None;
   let mut best: Option<String> = None;
 
   let mut i = 0;
@@ -495,6 +497,18 @@ fn parse_args() -> Result<(Mode, Vec<AskedTier>, Option<String>), String> {
         }
         tiers = Some(parsed);
       }
+      "--workloads" => {
+        i += 1;
+        let v = args.get(i).ok_or("--workloads requires a value")?;
+        let mut parsed = Vec::new();
+        for item in v.split(',').filter(|s| !s.is_empty()) {
+          parsed.push(WorkloadId::parse(item)?);
+        }
+        if parsed.is_empty() {
+          return Err(String::from("--workloads cannot be empty"));
+        }
+        workloads = Some(parsed);
+      }
       "--best" => {
         i += 1;
         best = Some(args.get(i).ok_or("--best requires a value")?.clone());
@@ -505,6 +519,7 @@ fn parse_args() -> Result<(Mode, Vec<AskedTier>, Option<String>), String> {
   }
 
   let tiers = tiers.unwrap_or_else(default_tiers);
+  let workloads = workloads.unwrap_or_else(|| WorkloadId::ALL.to_vec());
   let mode = if list {
     Mode::List
   } else if check {
@@ -518,14 +533,14 @@ fn parse_args() -> Result<(Mode, Vec<AskedTier>, Option<String>), String> {
     Mode::Measure { rounds: r, json: j }
   } else {
     return Err(String::from(
-      "usage: exit-test --list | --check | --rounds <R> --json <path> [--tiers ...] [--best ...] | --only <row> --iterations <n>",
+      "usage: exit-test --list | --check | --rounds <R> --json <path> [--tiers ...] [--workloads ...] [--best ...] | --only <row> --iterations <n>",
     ));
   };
-  Ok((mode, tiers, best))
+  Ok((mode, tiers, workloads, best))
 }
 
 fn main() {
-  let (mode, tiers, best) = match parse_args() {
+  let (mode, tiers, workloads, best) = match parse_args() {
     Ok(v) => v,
     Err(e) => {
       eprintln!("{e}");
@@ -536,20 +551,20 @@ fn main() {
   let host = gather_host_info(best);
   match mode {
     Mode::List => {
-      for row in enumerate_rows(&tiers) {
+      for row in enumerate_rows(&tiers, &workloads) {
         println!("{}", row.label());
       }
     }
     Mode::Check => {
       print_banner(&host);
-      if let Err(e) = run_check(&tiers) {
+      if let Err(e) = run_check(&tiers, &workloads) {
         eprintln!("{e}");
         std::process::exit(1);
       }
     }
     Mode::Measure { rounds, json } => {
       print_banner(&host);
-      if let Err(e) = run_measure(&tiers, rounds, &json, &host) {
+      if let Err(e) = run_measure(&tiers, &workloads, rounds, &json, &host) {
         eprintln!("{e}");
         std::process::exit(1);
       }
