@@ -257,14 +257,14 @@ fn ascii_control_mask(c: __m256i) -> __m256i {
 
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-fn movemask(m: __m256i) -> u32 {
+pub(crate) fn movemask(m: __m256i) -> u32 {
   _mm256_movemask_epi8(m) as u32
 }
 
 /// Loads a bounds-proved `CHUNK`-byte array with an unaligned AVX2 load.
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-fn load_chunk(bytes: &[u8; CHUNK]) -> __m256i {
+pub(crate) fn load_chunk(bytes: &[u8; CHUNK]) -> __m256i {
   // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `_mm256_loadu_si256`
   // reads, and the load needs no alignment.
   unsafe { _mm256_loadu_si256(bytes.as_ptr().cast()) }
@@ -836,7 +836,7 @@ macro_rules! skip_ascii_class {
 /// AVX2: `vpcmpeqb(and, 0)` directly produces `0xFF` on non-matches.
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-fn table_non_match_mask<C: crate::ClassSpec>(chunk: __m256i) -> __m256i {
+pub(crate) fn table_non_match_mask<C: crate::ClassSpec>(chunk: __m256i) -> __m256i {
   let mask_0f = _mm256_set1_epi8(0x0F);
   let zero = _mm256_setzero_si256();
   let hi_idx = _mm256_and_si256(_mm256_srli_epi16::<4>(chunk), mask_0f);
@@ -877,7 +877,7 @@ fn table_non_match_mask<C: crate::ClassSpec>(chunk: __m256i) -> __m256i {
 /// loops unroll and every splat folds.
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-fn class_mask<C: crate::ClassSpec>(chunk: __m256i) -> __m256i {
+pub(crate) fn class_mask<C: crate::ClassSpec>(chunk: __m256i) -> __m256i {
   let class = C::CLASS;
   let mut acc = _mm256_setzero_si256();
   for &byte in class.bytes() {

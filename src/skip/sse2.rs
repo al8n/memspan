@@ -732,7 +732,7 @@ skip_ascii_class!(generic_until skip_until_class);
 #[cfg(target_arch = "x86_64")]
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-fn table_non_match_mask_v3<C: crate::ClassSpec>(chunk: __m128i) -> __m128i {
+pub(crate) fn table_non_match_mask_v3<C: crate::ClassSpec>(chunk: __m128i) -> __m128i {
   let mask_0f = _mm_set1_epi8(0x0F);
   let zero = _mm_setzero_si128();
   let hi_idx = _mm_and_si128(_mm_srli_epi16::<4>(chunk), mask_0f);

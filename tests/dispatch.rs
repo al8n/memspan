@@ -27,7 +27,11 @@ fn lengths() -> Vec<usize> {
   if cfg!(miri) {
     MIRI_LENGTHS.to_vec()
   } else {
-    (0..=260).chain([512, 1000, 4096]).collect()
+    (0..=260)
+      .chain([
+        511, 512, 513, 527, 528, 544, 576, 1023, 1024, 1025, 1039, 1040, 1056, 1088, 4096,
+      ])
+      .collect()
   }
 }
 
@@ -158,6 +162,14 @@ impl ClassSpec for UniversalClass {
   const CLASS: Class = match Class::new(b"\x00\x11\x22\x33\x44\x55\x66\x77\x88", &[]) {
     Some(c) => c,
     None => panic!("invalid UniversalClass"),
+  };
+}
+
+struct SmallClass;
+impl ClassSpec for SmallClass {
+  const CLASS: Class = match Class::new(b"\t", &[(b'a', b'z')]) {
+    Some(c) => c,
+    None => panic!("invalid SmallClass"),
   };
 }
 
@@ -365,6 +377,8 @@ struct ClassResults {
   skip_ascii_control: usize,
   skip_while_mixed: usize,
   skip_until_mixed: Option<usize>,
+  skip_while_small: usize,
+  skip_until_small: Option<usize>,
   skip_while_univ: usize,
   skip_until_univ: Option<usize>,
   skip_while_empty: usize,
@@ -399,6 +413,8 @@ impl WithTier for RunAllClasses<'_> {
       skip_ascii_control: scan.skip_ascii_control(i),
       skip_while_mixed: scan.skip_while_class::<MixedClass>(i),
       skip_until_mixed: scan.skip_until_class::<MixedClass>(i),
+      skip_while_small: scan.skip_while_class::<SmallClass>(i),
+      skip_until_small: scan.skip_until_class::<SmallClass>(i),
       skip_while_univ: scan.skip_while_class::<UniversalClass>(i),
       skip_until_univ: scan.skip_until_class::<UniversalClass>(i),
       skip_while_empty: scan.skip_while_class::<EmptyClass>(i),
@@ -429,6 +445,8 @@ fn scalar_class_results(i: &[u8]) -> ClassResults {
     skip_ascii_control: memspan::skip_ascii_control_with(s, i),
     skip_while_mixed: memspan::skip_while_class_with::<MixedClass>(s, i),
     skip_until_mixed: memspan::skip_until_class_with::<MixedClass>(s, i),
+    skip_while_small: memspan::skip_while_class_with::<SmallClass>(s, i),
+    skip_until_small: memspan::skip_until_class_with::<SmallClass>(s, i),
     skip_while_univ: memspan::skip_while_class_with::<UniversalClass>(s, i),
     skip_until_univ: memspan::skip_until_class_with::<UniversalClass>(s, i),
     skip_while_empty: memspan::skip_while_class_with::<EmptyClass>(s, i),
@@ -481,9 +499,103 @@ fn dispatch_all_class_methods_match_scalar_across_all_tiers() {
   }
 }
 
+// ── Inline-loop cutoff boundary test (also runs under Miri) ──────────────────
+
+struct RunCutoff<'a>(&'a [u8]);
+
+impl WithTier for RunCutoff<'_> {
+  type Output = (
+    Option<usize>,
+    Option<usize>,
+    usize,
+    usize,
+    usize,
+    usize,
+    usize,
+    Option<usize>,
+    usize,
+    Option<usize>,
+  );
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> Self::Output {
+    let i = self.0;
+    (
+      scan.skip_until(i, b':'),
+      scan.skip_until(i, *b"\r\n"),
+      scan.skip_while(i, *b"a\t"),
+      scan.skip_ascii(i),
+      scan.skip_tchar(i),
+      scan.skip_field_content(i),
+      scan.skip_while_class::<SmallClass>(i),
+      scan.skip_until_class::<SmallClass>(i),
+      scan.skip_while_class::<UniversalClass>(i),
+      scan.skip_until_class::<UniversalClass>(i),
+    )
+  }
+}
+
+#[test]
+fn dispatch_inline_cutoff_boundaries_match_scalar() {
+  let _guard = lock();
+  let all_tiers = tiers();
+  // Cover exact 512 and 1024 inline-to-cold handoff edges across 16/32/64B tiers.
+  const LENS: &[usize] = if cfg!(miri) {
+    &[512, 528, 544, 576, 1024, 1040, 1056, 1088]
+  } else {
+    &[
+      511, 512, 513, 527, 528, 543, 544, 575, 576, 1023, 1024, 1025, 1039, 1040, 1055, 1056, 1087,
+      1088,
+    ]
+  };
+  for &len in LENS {
+    for &(fill, stop) in &[
+      (b'a', b':'),
+      (b'a', b'\r'),
+      (b'a', 0x80),
+      (b'a', 0x00),
+      (b'\x00', b'a'),
+    ] {
+      for at in [
+        Some(511),
+        Some(512),
+        Some(1023),
+        Some(1024),
+        Some(len - 1),
+        None,
+      ] {
+        let mut buf = vec![fill; len];
+        if let Some(pos) = at
+          && pos < len
+        {
+          buf[pos] = stop;
+        }
+        let buf = end_aligned(&buf, 0);
+        let want = Tier::scalar().dispatch(RunCutoff(&buf));
+        for &tier in &all_tiers {
+          let got = tier.dispatch(RunCutoff(&buf));
+          assert_eq!(
+            got, want,
+            "cutoff len={len} fill={fill:#x} stop={stop:#x} at={at:?} tier={tier:?}"
+          );
+        }
+      }
+    }
+  }
+}
+
 // ── Escaped Scanner closure soundness test ───────────────────────────────────
 
-type EscapedFn = Box<dyn Fn(&[u8]) -> (Option<usize>, usize, usize, Option<usize>) + Send + Sync>;
+type EscapedOut = (
+  Option<usize>,
+  usize,
+  usize,
+  usize,
+  usize,
+  Option<usize>,
+  Option<usize>,
+);
+type EscapedFn = Box<dyn Fn(&[u8]) -> EscapedOut + Send + Sync>;
 
 struct EscapeScanner;
 
@@ -494,8 +606,11 @@ impl WithTier for EscapeScanner {
     Box::new(move |buf: &[u8]| {
       (
         scan.skip_until(buf, *b":\r\n"),
+        scan.skip_while(buf, *b"X- \t"),
+        scan.skip_ascii(buf),
         scan.skip_tchar(buf),
         scan.skip_field_content(buf),
+        scan.skip_until_class::<MixedClass>(buf),
         scan.find_last(buf, b'\n'),
       )
     })

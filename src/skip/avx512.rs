@@ -278,7 +278,7 @@ fn ascii_control_mask(c: __m512i) -> u64 {
 #[target_feature(
   enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
 )]
-fn load_chunk(bytes: &[u8; CHUNK]) -> __m512i {
+pub(crate) fn load_chunk(bytes: &[u8; CHUNK]) -> __m512i {
   // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `_mm512_loadu_si512`
   // reads, and the load needs no alignment.
   unsafe { _mm512_loadu_si512(bytes.as_ptr().cast()) }
@@ -837,7 +837,7 @@ macro_rules! skip_ascii_class {
 #[target_feature(
   enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
 )]
-fn table_match_mask<C: crate::ClassSpec>(chunk: __m512i) -> u64 {
+pub(crate) fn table_match_mask<C: crate::ClassSpec>(chunk: __m512i) -> u64 {
   let mask_0f = _mm512_set1_epi8(0x0F);
   let hi_idx = _mm512_and_si512(_mm512_srli_epi16::<4>(chunk), mask_0f);
   match C::TABLE.form {
@@ -878,7 +878,7 @@ fn table_match_mask<C: crate::ClassSpec>(chunk: __m512i) -> u64 {
 #[target_feature(
   enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
 )]
-fn class_mask<C: crate::ClassSpec>(chunk: __m512i) -> u64 {
+pub(crate) fn class_mask<C: crate::ClassSpec>(chunk: __m512i) -> u64 {
   let class = C::CLASS;
   let mut acc = 0u64;
   for &byte in class.bytes() {

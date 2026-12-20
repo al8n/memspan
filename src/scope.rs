@@ -7,6 +7,18 @@
 //! a single `#[target_feature]` region where every [`Scanner`] method inlines
 //! directly into the caller's loop with zero `unsafe` in user code.
 
+#[cfg(all(target_arch = "x86", target_feature = "sse2"))]
+use core::arch::x86::*;
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+use core::arch::x86_64::*;
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+use crate::needles::arch::x86::{Avx2, Avx512, eq_any_mask_avx2, eq_any_mask_avx512};
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+use crate::needles::{NeedleSet, arch::x86::eq_any_mask_sse2};
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 use crate::skip::neon;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
@@ -335,6 +347,1290 @@ mod tokens {
   }
 }
 
+// ── Compact inline fast paths for x86 / x86_64 enter-once loops ─────────────
+//
+// Standalone kernels in `src/skip/{sse2,avx2,avx512}.rs` carry 4× unrolled
+// loops, alignment setup, and multi-probe dispatch (~300–450 IR instructions),
+// which exceeds LLVM's inline threshold for `#[inline]` `#[target_feature]`
+// callees. Inside a multi-scan `WithTier::call` loop that forces out-of-line
+// calls and caller-saved register spills on every header or delimiter scan.
+//
+// The compact helpers below keep the hot loop to a single 1× chunk loop up to
+// `MAX_INLINE` bytes (or 2 loads for `16..31` / `32..63` ranges) and hand long
+// runs or probe-override builds to `#[cold] #[inline]` wrappers around the full
+// 4× kernels. That keeps every hot helper tiny so LLVM inlines it straight into
+// `enter_sse2` / `enter_avx2` / `enter_avx512`, hoisting nibble LUTs and needle
+// splats out of the caller's loop while preserving full soundness even if a
+// `Scanner` escapes its `dispatch` region.
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+fn load_chunk_16(bytes: &[u8; 16]) -> __m128i {
+  // SAFETY: `bytes` is 16 readable bytes and this helper compiles only when
+  // `target_feature = "sse2"` holds for the entire build.
+  unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+fn sse2_movemask(m: __m128i) -> u32 {
+  // SAFETY: this helper compiles only when `target_feature = "sse2"` holds for
+  // the entire build.
+  unsafe { _mm_movemask_epi8(m) as u32 }
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+fn sse2_range_mask(chunk: __m128i, lo: u8, hi: u8) -> __m128i {
+  // SAFETY: this helper compiles only when `target_feature = "sse2"` holds for
+  // the entire build.
+  unsafe {
+    let x = _mm_sub_epi8(chunk, _mm_set1_epi8(lo as i8));
+    let limit = _mm_set1_epi8(hi.wrapping_sub(lo) as i8);
+    _mm_cmpeq_epi8(x, _mm_min_epu8(x, limit))
+  }
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+fn sse2_class_mask<C: ClassSpec>(chunk: __m128i) -> __m128i {
+  let class = C::CLASS;
+  // SAFETY: this helper compiles only when `target_feature = "sse2"` holds for
+  // the entire build.
+  unsafe {
+    let mut acc = _mm_setzero_si128();
+    for &byte in class.bytes() {
+      acc = _mm_or_si128(acc, _mm_cmpeq_epi8(chunk, _mm_set1_epi8(byte as i8)));
+    }
+    for &(lo, hi) in class.ranges() {
+      acc = _mm_or_si128(acc, sse2_range_mask(chunk, lo, hi));
+    }
+    acc
+  }
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[cold]
+#[inline]
+#[target_feature(enable = "sse2")]
+fn cold_sse2_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+  sse2::skip_until(input, needles)
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[cold]
+#[inline]
+#[target_feature(enable = "sse2")]
+fn cold_sse2_skip_while<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
+  sse2::skip_while(input, needles)
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[cold]
+#[inline]
+#[target_feature(enable = "sse2")]
+fn cold_sse2_skip_ascii(input: &[u8]) -> usize {
+  sse2::skip_ascii(input)
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[cold]
+#[inline]
+#[target_feature(enable = "sse2")]
+fn cold_sse2_skip_while_class<C: ClassSpec>(input: &[u8]) -> usize {
+  sse2::skip_while_class::<C>(input)
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[cold]
+#[inline]
+#[target_feature(enable = "sse2")]
+fn cold_sse2_skip_until_class<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  sse2::skip_until_class::<C>(input)
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+fn sse2_skip_until_inline<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+  const MAX_INLINE: usize = 1024;
+  let set = NeedleSet::of(&needles);
+  if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some()
+    || !crate::needles::fixed_count(&needles)
+    || set.bytes().len() > 8
+  {
+    // SAFETY: this helper compiles only when `target_feature = "sse2"` holds
+    // for the entire build.
+    return unsafe { cold_sse2_skip_until(input, needles) };
+  }
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<16>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 16)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = sse2_movemask(eq_any_mask_sse2(set, load_chunk_16(b)));
+    if bits != 0 {
+      return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+    }
+  }
+  if chunks.len() > MAX_INLINE / 16 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build.
+      return unsafe { cold_sse2_skip_until(input, needles) };
+    };
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_until(rest, needles) }.map(|pos| MAX_INLINE + pos);
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<16>() else {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build.
+      return unsafe { cold_sse2_skip_until(input, needles) };
+    };
+    let bits = sse2_movemask(eq_any_mask_sse2(set, load_chunk_16(last)));
+    if bits != 0 {
+      return Some(len.wrapping_sub(16) + bits.trailing_zeros() as usize);
+    }
+  }
+  None
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+fn sse2_skip_until_16_31<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+  if !crate::needles::fixed_count(&needles) {
+    return crate::skip::cold_run(|| {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build,
+      // `cold_run` invokes the closure synchronously, and `sse2::skip_until`
+      // carries `#[target_feature(enable = "sse2")]`.
+      unsafe { sse2::skip_until(input, crate::needles::ColdNeedles(needles)) }
+    });
+  }
+  let set = NeedleSet::of(&needles);
+  if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some() || set.bytes().len() > 8 {
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_until(input, needles) };
+  }
+  let (Some(first), Some(last)) = (input.first_chunk::<16>(), input.last_chunk::<16>()) else {
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_until(input, needles) };
+  };
+  let bits0 = sse2_movemask(eq_any_mask_sse2(set, load_chunk_16(first)));
+  if bits0 != 0 {
+    return Some(bits0.trailing_zeros() as usize);
+  }
+  let len = input.len();
+  if len == 16 {
+    return None;
+  }
+  let bits1 = sse2_movemask(eq_any_mask_sse2(set, load_chunk_16(last)));
+  (bits1 != 0).then(|| len.wrapping_sub(16) + bits1.trailing_zeros() as usize)
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+fn sse2_skip_while_inline<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
+  const MAX_INLINE: usize = 512;
+  let set = NeedleSet::of(&needles);
+  if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some()
+    || !crate::needles::fixed_count(&needles)
+    || set.bytes().len() > 8
+  {
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_while(input, needles) };
+  }
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<16>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 16)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = sse2_movemask(eq_any_mask_sse2(set, load_chunk_16(b)));
+    if bits != 0xFFFF {
+      return b.as_ptr().addr().wrapping_sub(base_addr)
+        + ((!bits) & 0xFFFF).trailing_zeros() as usize;
+    }
+  }
+  if chunks.len() > MAX_INLINE / 16 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build.
+      return unsafe { cold_sse2_skip_while(input, needles) };
+    };
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return MAX_INLINE + unsafe { cold_sse2_skip_while(rest, needles) };
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<16>() else {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build.
+      return unsafe { cold_sse2_skip_while(input, needles) };
+    };
+    let bits = sse2_movemask(eq_any_mask_sse2(set, load_chunk_16(last)));
+    if bits != 0xFFFF {
+      return len.wrapping_sub(16) + ((!bits) & 0xFFFF).trailing_zeros() as usize;
+    }
+  }
+  len
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline(always)]
+fn sse2_skip_while_16_31<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
+  if !crate::needles::fixed_count(&needles) {
+    return crate::skip::cold_run(|| {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build,
+      // `cold_run` invokes the closure synchronously, and `sse2::skip_while`
+      // carries `#[target_feature(enable = "sse2")]`.
+      unsafe { sse2::skip_while(input, crate::needles::ColdNeedles(needles)) }
+    });
+  }
+  let set = NeedleSet::of(&needles);
+  if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some() || set.bytes().len() > 8 {
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_while(input, needles) };
+  }
+  let (Some(first), Some(last)) = (input.first_chunk::<16>(), input.last_chunk::<16>()) else {
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_while(input, needles) };
+  };
+  let bits0 = sse2_movemask(eq_any_mask_sse2(set, load_chunk_16(first)));
+  if bits0 != 0xFFFF {
+    return ((!bits0) & 0xFFFF).trailing_zeros() as usize;
+  }
+  let len = input.len();
+  if len == 16 {
+    return 16;
+  }
+  let bits1 = sse2_movemask(eq_any_mask_sse2(set, load_chunk_16(last)));
+  if bits1 != 0xFFFF {
+    len.wrapping_sub(16) + ((!bits1) & 0xFFFF).trailing_zeros() as usize
+  } else {
+    len
+  }
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+fn sse2_skip_ascii_16_64(input: &[u8]) -> usize {
+  if crate::skip::CLASS_PROBE_OVERRIDE != 0 {
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_ascii(input) };
+  }
+  let len = input.len();
+  if len <= 32 {
+    let (Some(b0), Some(b1)) = (input.first_chunk::<16>(), input.last_chunk::<16>()) else {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build.
+      return unsafe { cold_sse2_skip_ascii(input) };
+    };
+    let v0 = load_chunk_16(b0);
+    let v1 = load_chunk_16(b1);
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    if sse2_movemask(unsafe { _mm_or_si128(v0, v1) }) == 0 {
+      return len;
+    }
+    let k0 = sse2_movemask(v0);
+    if k0 != 0 {
+      return k0.trailing_zeros() as usize;
+    }
+    return len.wrapping_sub(16) + sse2_movemask(v1).trailing_zeros() as usize;
+  }
+  let (Some(front), Some(back)) = (input.first_chunk::<32>(), input.last_chunk::<32>()) else {
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_ascii(input) };
+  };
+  let (Some(b0), Some(b1), Some(b2), Some(b3)) = (
+    front.first_chunk::<16>(),
+    front.last_chunk::<16>(),
+    back.first_chunk::<16>(),
+    back.last_chunk::<16>(),
+  ) else {
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_ascii(input) };
+  };
+  let v0 = load_chunk_16(b0);
+  let v1 = load_chunk_16(b1);
+  let v2 = load_chunk_16(b2);
+  let v3 = load_chunk_16(b3);
+  // SAFETY: `target_feature = "sse2"` holds for the entire build.
+  let any = sse2_movemask(unsafe { _mm_or_si128(_mm_or_si128(v0, v1), _mm_or_si128(v2, v3)) });
+  if any == 0 {
+    return len;
+  }
+  let k0 = sse2_movemask(v0);
+  if k0 != 0 {
+    return k0.trailing_zeros() as usize;
+  }
+  let k1 = sse2_movemask(v1);
+  if k1 != 0 {
+    return 16 + k1.trailing_zeros() as usize;
+  }
+  let k2 = sse2_movemask(v2);
+  if k2 != 0 {
+    return len.wrapping_sub(32) + k2.trailing_zeros() as usize;
+  }
+  len.wrapping_sub(16) + sse2_movemask(v3).trailing_zeros() as usize
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+fn sse2_skip_ascii_inline(input: &[u8]) -> usize {
+  const MAX_INLINE: usize = 512;
+  if crate::skip::CLASS_PROBE_OVERRIDE != 0 {
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_ascii(input) };
+  }
+  let len = input.len();
+  if len <= 64 {
+    return sse2_skip_ascii_16_64(input);
+  }
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<16>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 16)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = sse2_movemask(load_chunk_16(b));
+    if bits != 0 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+    }
+  }
+  if chunks.len() > MAX_INLINE / 16 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build.
+      return unsafe { cold_sse2_skip_ascii(input) };
+    };
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return MAX_INLINE + unsafe { cold_sse2_skip_ascii(rest) };
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<16>() else {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build.
+      return unsafe { cold_sse2_skip_ascii(input) };
+    };
+    let bits = sse2_movemask(load_chunk_16(last));
+    if bits != 0 {
+      return len.wrapping_sub(16) + bits.trailing_zeros() as usize;
+    }
+  }
+  len
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+fn sse2_skip_while_class_inline<C: ClassSpec>(input: &[u8]) -> usize {
+  const MAX_INLINE: usize = 512;
+  if crate::skip::CLASS_PROBE_OVERRIDE != 0 || C::COST > 24 {
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_while_class::<C>(input) };
+  }
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<16>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 16)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = sse2_movemask(sse2_class_mask::<C>(load_chunk_16(b)));
+    if bits != 0xFFFF {
+      return b.as_ptr().addr().wrapping_sub(base_addr)
+        + ((!bits) & 0xFFFF).trailing_zeros() as usize;
+    }
+  }
+  if chunks.len() > MAX_INLINE / 16 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build.
+      return unsafe { cold_sse2_skip_while_class::<C>(input) };
+    };
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return MAX_INLINE + unsafe { cold_sse2_skip_while_class::<C>(rest) };
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<16>() else {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build.
+      return unsafe { cold_sse2_skip_while_class::<C>(input) };
+    };
+    let bits = sse2_movemask(sse2_class_mask::<C>(load_chunk_16(last)));
+    if bits != 0xFFFF {
+      return len.wrapping_sub(16) + ((!bits) & 0xFFFF).trailing_zeros() as usize;
+    }
+  }
+  len
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+fn sse2_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  const MAX_INLINE: usize = 512;
+  if crate::skip::CLASS_PROBE_OVERRIDE != 0 || C::COST > 24 {
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_until_class::<C>(input) };
+  }
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<16>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 16)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = sse2_movemask(sse2_class_mask::<C>(load_chunk_16(b)));
+    if bits != 0 {
+      return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+    }
+  }
+  if chunks.len() > MAX_INLINE / 16 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build.
+      return unsafe { cold_sse2_skip_until_class::<C>(input) };
+    };
+    // SAFETY: `target_feature = "sse2"` holds for the entire build.
+    return unsafe { cold_sse2_skip_until_class::<C>(rest) }.map(|pos| MAX_INLINE + pos);
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<16>() else {
+      // SAFETY: `target_feature = "sse2"` holds for the entire build.
+      return unsafe { cold_sse2_skip_until_class::<C>(input) };
+    };
+    let bits = sse2_movemask(sse2_class_mask::<C>(load_chunk_16(last)));
+    if bits != 0 {
+      return Some(len.wrapping_sub(16) + bits.trailing_zeros() as usize);
+    }
+  }
+  None
+}
+
+// ── x86-64-v3 (AVX2 + 128-bit v3) compact inline fast paths ──────────────────
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn cold_avx2_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+  avx2::skip_until(input, needles)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn cold_avx2_skip_while<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
+  avx2::skip_while(input, needles)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn cold_avx2_skip_ascii(input: &[u8]) -> usize {
+  avx2::skip_ascii(input)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn cold_avx2_skip_while_class<C: ClassSpec>(input: &[u8]) -> usize {
+  avx2::skip_while_class::<C>(input)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn cold_avx2_skip_until_class<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  avx2::skip_until_class::<C>(input)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn cold_v3_skip_while_class<C: ClassSpec>(input: &[u8]) -> usize {
+  sse2::skip_while_class_v3::<C>(input)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn cold_v3_skip_until_class<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  sse2::skip_until_class_v3::<C>(input)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn avx2_skip_until_inline<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+  const MAX_INLINE: usize = 1024;
+  let set = NeedleSet::of(&needles);
+  if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some()
+    || !crate::needles::fixed_count(&needles)
+    || set.bytes().len() > 8
+  {
+    return cold_avx2_skip_until(input, needles);
+  }
+  let avx2 = Avx2::new();
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<32>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 32)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = avx2::movemask(eq_any_mask_avx2(avx2, set, avx2::load_chunk(b)));
+    if bits != 0 {
+      return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+    }
+  }
+  if chunks.len() > MAX_INLINE / 32 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      return cold_avx2_skip_until(input, needles);
+    };
+    return cold_avx2_skip_until(rest, needles).map(|pos| MAX_INLINE + pos);
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<32>() else {
+      return cold_avx2_skip_until(input, needles);
+    };
+    let bits = avx2::movemask(eq_any_mask_avx2(avx2, set, avx2::load_chunk(last)));
+    if bits != 0 {
+      return Some(len.wrapping_sub(32) + bits.trailing_zeros() as usize);
+    }
+  }
+  None
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn avx2_skip_until_32_63<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+  let set = NeedleSet::of(&needles);
+  if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some()
+    || !crate::needles::fixed_count(&needles)
+    || set.bytes().len() > 8
+  {
+    return cold_avx2_skip_until(input, needles);
+  }
+  let avx2 = Avx2::new();
+  let (Some(first), Some(last)) = (input.first_chunk::<32>(), input.last_chunk::<32>()) else {
+    return cold_avx2_skip_until(input, needles);
+  };
+  let bits0 = avx2::movemask(eq_any_mask_avx2(avx2, set, avx2::load_chunk(first)));
+  if bits0 != 0 {
+    return Some(bits0.trailing_zeros() as usize);
+  }
+  let len = input.len();
+  if len == 32 {
+    return None;
+  }
+  let bits1 = avx2::movemask(eq_any_mask_avx2(avx2, set, avx2::load_chunk(last)));
+  (bits1 != 0).then(|| len.wrapping_sub(32) + bits1.trailing_zeros() as usize)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn avx2_skip_while_inline<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
+  const MAX_INLINE: usize = 512;
+  let set = NeedleSet::of(&needles);
+  if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some()
+    || !crate::needles::fixed_count(&needles)
+    || set.bytes().len() > 8
+  {
+    return cold_avx2_skip_while(input, needles);
+  }
+  let avx2 = Avx2::new();
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<32>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 32)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = avx2::movemask(eq_any_mask_avx2(avx2, set, avx2::load_chunk(b)));
+    if bits != !0u32 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
+    }
+  }
+  if chunks.len() > MAX_INLINE / 32 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      return cold_avx2_skip_while(input, needles);
+    };
+    return MAX_INLINE + cold_avx2_skip_while(rest, needles);
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<32>() else {
+      return cold_avx2_skip_while(input, needles);
+    };
+    let bits = avx2::movemask(eq_any_mask_avx2(avx2, set, avx2::load_chunk(last)));
+    if bits != !0u32 {
+      return len.wrapping_sub(32) + (!bits).trailing_zeros() as usize;
+    }
+  }
+  len
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn avx2_skip_while_32_63<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
+  let set = NeedleSet::of(&needles);
+  if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some()
+    || !crate::needles::fixed_count(&needles)
+    || set.bytes().len() > 8
+  {
+    return cold_avx2_skip_while(input, needles);
+  }
+  let avx2 = Avx2::new();
+  let (Some(first), Some(last)) = (input.first_chunk::<32>(), input.last_chunk::<32>()) else {
+    return cold_avx2_skip_while(input, needles);
+  };
+  let bits0 = avx2::movemask(eq_any_mask_avx2(avx2, set, avx2::load_chunk(first)));
+  if bits0 != !0u32 {
+    return (!bits0).trailing_zeros() as usize;
+  }
+  let len = input.len();
+  if len == 32 {
+    return 32;
+  }
+  let bits1 = avx2::movemask(eq_any_mask_avx2(avx2, set, avx2::load_chunk(last)));
+  if bits1 != !0u32 {
+    len.wrapping_sub(32) + (!bits1).trailing_zeros() as usize
+  } else {
+    len
+  }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn avx2_skip_ascii_inline(input: &[u8]) -> usize {
+  const MAX_INLINE: usize = 512;
+  if crate::skip::CLASS_PROBE_OVERRIDE != 0 {
+    return cold_avx2_skip_ascii(input);
+  }
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<32>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 32)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = avx2::movemask(avx2::load_chunk(b));
+    if bits != 0 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+    }
+  }
+  if chunks.len() > MAX_INLINE / 32 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      return cold_avx2_skip_ascii(input);
+    };
+    return MAX_INLINE + cold_avx2_skip_ascii(rest);
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<32>() else {
+      return cold_avx2_skip_ascii(input);
+    };
+    let bits = avx2::movemask(avx2::load_chunk(last));
+    if bits != 0 {
+      return len.wrapping_sub(32) + bits.trailing_zeros() as usize;
+    }
+  }
+  len
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn v3_skip_while_class_16_31<C: ClassSpec>(input: &[u8]) -> usize {
+  if crate::skip::TABLE_MIN_OVERRIDE.is_some()
+    || crate::skip::TABLE_PROBE_OVERRIDE.is_some()
+    || crate::skip::CLASS_PROBE_OVERRIDE != 0
+  {
+    return cold_v3_skip_while_class::<C>(input);
+  }
+  let (Some(first), Some(last)) = (input.first_chunk::<16>(), input.last_chunk::<16>()) else {
+    return cold_v3_skip_while_class::<C>(input);
+  };
+  let len = input.len();
+  if C::TABLE.use_table(C::COST, 5, 7) {
+    let bits0 = _mm_movemask_epi8(sse2::table_non_match_mask_v3::<C>(load_chunk_16(first))) as u32;
+    if bits0 != 0 {
+      return bits0.trailing_zeros() as usize;
+    }
+    if len == 16 {
+      return 16;
+    }
+    let bits1 = _mm_movemask_epi8(sse2::table_non_match_mask_v3::<C>(load_chunk_16(last))) as u32;
+    if bits1 != 0 {
+      len.wrapping_sub(16) + bits1.trailing_zeros() as usize
+    } else {
+      len
+    }
+  } else {
+    let bits0 = _mm_movemask_epi8(sse2_class_mask::<C>(load_chunk_16(first))) as u32;
+    if bits0 != 0xFFFF {
+      return ((!bits0) & 0xFFFF).trailing_zeros() as usize;
+    }
+    if len == 16 {
+      return 16;
+    }
+    let bits1 = _mm_movemask_epi8(sse2_class_mask::<C>(load_chunk_16(last))) as u32;
+    if bits1 != 0xFFFF {
+      len.wrapping_sub(16) + ((!bits1) & 0xFFFF).trailing_zeros() as usize
+    } else {
+      len
+    }
+  }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn v3_skip_until_class_16_31<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  if crate::skip::TABLE_MIN_OVERRIDE.is_some()
+    || crate::skip::TABLE_PROBE_OVERRIDE.is_some()
+    || crate::skip::CLASS_PROBE_OVERRIDE != 0
+  {
+    return cold_v3_skip_until_class::<C>(input);
+  }
+  let (Some(first), Some(last)) = (input.first_chunk::<16>(), input.last_chunk::<16>()) else {
+    return cold_v3_skip_until_class::<C>(input);
+  };
+  let len = input.len();
+  if C::TABLE.use_table(C::COST, 5, 7) {
+    let bits0 = _mm_movemask_epi8(sse2::table_non_match_mask_v3::<C>(load_chunk_16(first))) as u32;
+    if bits0 != 0xFFFF {
+      return Some(((!bits0) & 0xFFFF).trailing_zeros() as usize);
+    }
+    if len == 16 {
+      return None;
+    }
+    let bits1 = _mm_movemask_epi8(sse2::table_non_match_mask_v3::<C>(load_chunk_16(last))) as u32;
+    (bits1 != 0xFFFF).then(|| len.wrapping_sub(16) + ((!bits1) & 0xFFFF).trailing_zeros() as usize)
+  } else {
+    let bits0 = _mm_movemask_epi8(sse2_class_mask::<C>(load_chunk_16(first))) as u32;
+    if bits0 != 0 {
+      return Some(bits0.trailing_zeros() as usize);
+    }
+    if len == 16 {
+      return None;
+    }
+    let bits1 = _mm_movemask_epi8(sse2_class_mask::<C>(load_chunk_16(last))) as u32;
+    (bits1 != 0).then(|| len.wrapping_sub(16) + bits1.trailing_zeros() as usize)
+  }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn avx2_skip_while_class_32_63<C: ClassSpec>(input: &[u8]) -> usize {
+  if crate::skip::TABLE_MIN_OVERRIDE.is_some()
+    || crate::skip::TABLE_PROBE_OVERRIDE.is_some()
+    || crate::skip::CLASS_PROBE_OVERRIDE != 0
+  {
+    return cold_avx2_skip_while_class::<C>(input);
+  }
+  let (Some(first), Some(last)) = (input.first_chunk::<32>(), input.last_chunk::<32>()) else {
+    return cold_avx2_skip_while_class::<C>(input);
+  };
+  let len = input.len();
+  if C::TABLE.use_table(C::COST, 5, 7) {
+    let bits0 = avx2::movemask(avx2::table_non_match_mask::<C>(avx2::load_chunk(first)));
+    if bits0 != 0 {
+      return bits0.trailing_zeros() as usize;
+    }
+    if len == 32 {
+      return 32;
+    }
+    let bits1 = avx2::movemask(avx2::table_non_match_mask::<C>(avx2::load_chunk(last)));
+    if bits1 != 0 {
+      len.wrapping_sub(32) + bits1.trailing_zeros() as usize
+    } else {
+      len
+    }
+  } else {
+    let bits0 = avx2::movemask(avx2::class_mask::<C>(avx2::load_chunk(first)));
+    if bits0 != !0u32 {
+      return (!bits0).trailing_zeros() as usize;
+    }
+    if len == 32 {
+      return 32;
+    }
+    let bits1 = avx2::movemask(avx2::class_mask::<C>(avx2::load_chunk(last)));
+    if bits1 != !0u32 {
+      len.wrapping_sub(32) + (!bits1).trailing_zeros() as usize
+    } else {
+      len
+    }
+  }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn avx2_skip_until_class_32_63<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  if crate::skip::TABLE_MIN_OVERRIDE.is_some()
+    || crate::skip::TABLE_PROBE_OVERRIDE.is_some()
+    || crate::skip::CLASS_PROBE_OVERRIDE != 0
+  {
+    return cold_avx2_skip_until_class::<C>(input);
+  }
+  let (Some(first), Some(last)) = (input.first_chunk::<32>(), input.last_chunk::<32>()) else {
+    return cold_avx2_skip_until_class::<C>(input);
+  };
+  let len = input.len();
+  if C::TABLE.use_table(C::COST, 5, 7) {
+    let bits0 = avx2::movemask(avx2::table_non_match_mask::<C>(avx2::load_chunk(first)));
+    if bits0 != !0u32 {
+      return Some((!bits0).trailing_zeros() as usize);
+    }
+    if len == 32 {
+      return None;
+    }
+    let bits1 = avx2::movemask(avx2::table_non_match_mask::<C>(avx2::load_chunk(last)));
+    (bits1 != !0u32).then(|| len.wrapping_sub(32) + (!bits1).trailing_zeros() as usize)
+  } else {
+    let bits0 = avx2::movemask(avx2::class_mask::<C>(avx2::load_chunk(first)));
+    if bits0 != 0 {
+      return Some(bits0.trailing_zeros() as usize);
+    }
+    if len == 32 {
+      return None;
+    }
+    let bits1 = avx2::movemask(avx2::class_mask::<C>(avx2::load_chunk(last)));
+    (bits1 != 0).then(|| len.wrapping_sub(32) + bits1.trailing_zeros() as usize)
+  }
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn avx2_skip_while_class_inline<C: ClassSpec>(input: &[u8]) -> usize {
+  const MAX_INLINE: usize = 512;
+  if crate::skip::TABLE_MIN_OVERRIDE.is_some()
+    || crate::skip::TABLE_PROBE_OVERRIDE.is_some()
+    || crate::skip::CLASS_PROBE_OVERRIDE != 0
+  {
+    return cold_avx2_skip_while_class::<C>(input);
+  }
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<32>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 32)).unwrap_or(chunks);
+  if C::TABLE.use_table(C::COST, 5, 7) {
+    for b in fast_chunks {
+      let bits = avx2::movemask(avx2::table_non_match_mask::<C>(avx2::load_chunk(b)));
+      if bits != 0 {
+        return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+      }
+    }
+    if chunks.len() > MAX_INLINE / 32 {
+      let Some(rest) = input.get(MAX_INLINE..) else {
+        return cold_avx2_skip_while_class::<C>(input);
+      };
+      return MAX_INLINE + cold_avx2_skip_while_class::<C>(rest);
+    }
+    if !tail.is_empty() {
+      let Some(last) = input.last_chunk::<32>() else {
+        return cold_avx2_skip_while_class::<C>(input);
+      };
+      let bits = avx2::movemask(avx2::table_non_match_mask::<C>(avx2::load_chunk(last)));
+      if bits != 0 {
+        return len.wrapping_sub(32) + bits.trailing_zeros() as usize;
+      }
+    }
+  } else {
+    for b in fast_chunks {
+      let bits = avx2::movemask(avx2::class_mask::<C>(avx2::load_chunk(b)));
+      if bits != !0u32 {
+        return b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
+      }
+    }
+    if chunks.len() > MAX_INLINE / 32 {
+      let Some(rest) = input.get(MAX_INLINE..) else {
+        return cold_avx2_skip_while_class::<C>(input);
+      };
+      return MAX_INLINE + cold_avx2_skip_while_class::<C>(rest);
+    }
+    if !tail.is_empty() {
+      let Some(last) = input.last_chunk::<32>() else {
+        return cold_avx2_skip_while_class::<C>(input);
+      };
+      let bits = avx2::movemask(avx2::class_mask::<C>(avx2::load_chunk(last)));
+      if bits != !0u32 {
+        return len.wrapping_sub(32) + (!bits).trailing_zeros() as usize;
+      }
+    }
+  }
+  len
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+fn avx2_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  const MAX_INLINE: usize = 512;
+  if crate::skip::TABLE_MIN_OVERRIDE.is_some()
+    || crate::skip::TABLE_PROBE_OVERRIDE.is_some()
+    || crate::skip::CLASS_PROBE_OVERRIDE != 0
+  {
+    return cold_avx2_skip_until_class::<C>(input);
+  }
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<32>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 32)).unwrap_or(chunks);
+  if C::TABLE.use_table(C::COST, 5, 7) {
+    for b in fast_chunks {
+      let bits = avx2::movemask(avx2::table_non_match_mask::<C>(avx2::load_chunk(b)));
+      if bits != !0u32 {
+        return Some(b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize);
+      }
+    }
+    if chunks.len() > MAX_INLINE / 32 {
+      let Some(rest) = input.get(MAX_INLINE..) else {
+        return cold_avx2_skip_until_class::<C>(input);
+      };
+      return cold_avx2_skip_until_class::<C>(rest).map(|pos| MAX_INLINE + pos);
+    }
+    if !tail.is_empty() {
+      let Some(last) = input.last_chunk::<32>() else {
+        return cold_avx2_skip_until_class::<C>(input);
+      };
+      let bits = avx2::movemask(avx2::table_non_match_mask::<C>(avx2::load_chunk(last)));
+      if bits != !0u32 {
+        return Some(len.wrapping_sub(32) + (!bits).trailing_zeros() as usize);
+      }
+    }
+  } else {
+    for b in fast_chunks {
+      let bits = avx2::movemask(avx2::class_mask::<C>(avx2::load_chunk(b)));
+      if bits != 0 {
+        return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+      }
+    }
+    if chunks.len() > MAX_INLINE / 32 {
+      let Some(rest) = input.get(MAX_INLINE..) else {
+        return cold_avx2_skip_until_class::<C>(input);
+      };
+      return cold_avx2_skip_until_class::<C>(rest).map(|pos| MAX_INLINE + pos);
+    }
+    if !tail.is_empty() {
+      let Some(last) = input.last_chunk::<32>() else {
+        return cold_avx2_skip_until_class::<C>(input);
+      };
+      let bits = avx2::movemask(avx2::class_mask::<C>(avx2::load_chunk(last)));
+      if bits != 0 {
+        return Some(len.wrapping_sub(32) + bits.trailing_zeros() as usize);
+      }
+    }
+  }
+  None
+}
+
+// ── Ice Lake (AVX-512) compact inline fast paths ─────────────────────────────
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn cold_avx512_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+  avx512::skip_until(input, needles)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn cold_avx512_skip_while<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
+  avx512::skip_while(input, needles)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn cold_avx512_skip_ascii(input: &[u8]) -> usize {
+  avx512::skip_ascii(input)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn cold_avx512_skip_while_class<C: ClassSpec>(input: &[u8]) -> usize {
+  avx512::skip_while_class::<C>(input)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[cold]
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn cold_avx512_skip_until_class<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  avx512::skip_until_class::<C>(input)
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn avx512_skip_until_inline<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
+  const MAX_INLINE: usize = 1024;
+  let set = NeedleSet::of(&needles);
+  if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some()
+    || !crate::needles::fixed_count(&needles)
+    || set.bytes().len() > 8
+  {
+    return cold_avx512_skip_until(input, needles);
+  }
+  let avx512 = Avx512::new();
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<64>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 64)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = eq_any_mask_avx512(avx512, set, avx512::load_chunk(b));
+    if bits != 0 {
+      return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+    }
+  }
+  if chunks.len() > MAX_INLINE / 64 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      return cold_avx512_skip_until(input, needles);
+    };
+    return cold_avx512_skip_until(rest, needles).map(|pos| MAX_INLINE + pos);
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<64>() else {
+      return cold_avx512_skip_until(input, needles);
+    };
+    let bits = eq_any_mask_avx512(avx512, set, avx512::load_chunk(last));
+    if bits != 0 {
+      return Some(len.wrapping_sub(64) + bits.trailing_zeros() as usize);
+    }
+  }
+  None
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn avx512_skip_while_inline<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
+  const MAX_INLINE: usize = 1024;
+  let set = NeedleSet::of(&needles);
+  if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some()
+    || !crate::needles::fixed_count(&needles)
+    || set.bytes().len() > 8
+  {
+    return cold_avx512_skip_while(input, needles);
+  }
+  let avx512 = Avx512::new();
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<64>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 64)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = eq_any_mask_avx512(avx512, set, avx512::load_chunk(b));
+    if bits != !0u64 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
+    }
+  }
+  if chunks.len() > MAX_INLINE / 64 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      return cold_avx512_skip_while(input, needles);
+    };
+    return MAX_INLINE + cold_avx512_skip_while(rest, needles);
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<64>() else {
+      return cold_avx512_skip_while(input, needles);
+    };
+    let bits = eq_any_mask_avx512(avx512, set, avx512::load_chunk(last));
+    if bits != !0u64 {
+      return len.wrapping_sub(64) + (!bits).trailing_zeros() as usize;
+    }
+  }
+  len
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn avx512_skip_ascii_inline(input: &[u8]) -> usize {
+  const MAX_INLINE: usize = 1024;
+  if crate::skip::CLASS_PROBE_OVERRIDE != 0 {
+    return cold_avx512_skip_ascii(input);
+  }
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<64>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 64)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = _mm512_movepi8_mask(avx512::load_chunk(b));
+    if bits != 0 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize;
+    }
+  }
+  if chunks.len() > MAX_INLINE / 64 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      return cold_avx512_skip_ascii(input);
+    };
+    return MAX_INLINE + cold_avx512_skip_ascii(rest);
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<64>() else {
+      return cold_avx512_skip_ascii(input);
+    };
+    let bits = _mm512_movepi8_mask(avx512::load_chunk(last));
+    if bits != 0 {
+      return len.wrapping_sub(64) + bits.trailing_zeros() as usize;
+    }
+  }
+  len
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn avx512_skip_while_class_inline<C: ClassSpec>(input: &[u8]) -> usize {
+  const MAX_INLINE: usize = 1024;
+  if crate::skip::TABLE_MIN_OVERRIDE.is_some()
+    || crate::skip::TABLE_PROBE_OVERRIDE.is_some()
+    || crate::skip::CLASS_PROBE_OVERRIDE != 0
+  {
+    return cold_avx512_skip_while_class::<C>(input);
+  }
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<64>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 64)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = if C::TABLE.use_table(C::COST, 5, 7) {
+      avx512::table_match_mask::<C>(avx512::load_chunk(b))
+    } else {
+      avx512::class_mask::<C>(avx512::load_chunk(b))
+    };
+    if bits != !0u64 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + (!bits).trailing_zeros() as usize;
+    }
+  }
+  if chunks.len() > MAX_INLINE / 64 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      return cold_avx512_skip_while_class::<C>(input);
+    };
+    return MAX_INLINE + cold_avx512_skip_while_class::<C>(rest);
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<64>() else {
+      return cold_avx512_skip_while_class::<C>(input);
+    };
+    let bits = if C::TABLE.use_table(C::COST, 5, 7) {
+      avx512::table_match_mask::<C>(avx512::load_chunk(last))
+    } else {
+      avx512::class_mask::<C>(avx512::load_chunk(last))
+    };
+    if bits != !0u64 {
+      return len.wrapping_sub(64) + (!bits).trailing_zeros() as usize;
+    }
+  }
+  len
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+#[inline]
+#[target_feature(
+  enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+)]
+fn avx512_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
+  const MAX_INLINE: usize = 1024;
+  if crate::skip::TABLE_MIN_OVERRIDE.is_some()
+    || crate::skip::TABLE_PROBE_OVERRIDE.is_some()
+    || crate::skip::CLASS_PROBE_OVERRIDE != 0
+  {
+    return cold_avx512_skip_until_class::<C>(input);
+  }
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<64>();
+  let fast_chunks = chunks.get(..(MAX_INLINE / 64)).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bits = if C::TABLE.use_table(C::COST, 5, 7) {
+      avx512::table_match_mask::<C>(avx512::load_chunk(b))
+    } else {
+      avx512::class_mask::<C>(avx512::load_chunk(b))
+    };
+    if bits != 0 {
+      return Some(b.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+    }
+  }
+  if chunks.len() > MAX_INLINE / 64 {
+    let Some(rest) = input.get(MAX_INLINE..) else {
+      return cold_avx512_skip_until_class::<C>(input);
+    };
+    return cold_avx512_skip_until_class::<C>(rest).map(|pos| MAX_INLINE + pos);
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<64>() else {
+      return cold_avx512_skip_until_class::<C>(input);
+    };
+    let bits = if C::TABLE.use_table(C::COST, 5, 7) {
+      avx512::table_match_mask::<C>(avx512::load_chunk(last))
+    } else {
+      avx512::class_mask::<C>(avx512::load_chunk(last))
+    };
+    if bits != 0 {
+      return Some(len.wrapping_sub(64) + bits.trailing_zeros() as usize);
+    }
+  }
+  None
+}
+
 // ── ScalarScanner ────────────────────────────────────────────────────────────
 
 macro_rules! scalar_builtin_classes {
@@ -490,10 +1786,7 @@ impl Scanner for tokens::Sse2Scanner {
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
-    // SAFETY: `Sse2Scanner` is only constructed inside `enter_sse2` after
-    // `Tier::dispatch` proves `Kind::Sse2` (and `target_feature = "sse2"`
-    // holds for the whole build); the callee carries `#[target_feature]`.
-    unsafe { sse2::skip_until(input, needles) }
+    sse2_skip_until_inline(input, needles)
   }
 
   #[inline(always)]
@@ -510,10 +1803,7 @@ impl Scanner for tokens::Sse2Scanner {
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
-    // SAFETY: `Sse2Scanner` is only constructed inside `enter_sse2` after
-    // `Tier::dispatch` proves `Kind::Sse2` (and `target_feature = "sse2"`
-    // holds for the whole build); the callee carries `#[target_feature]`.
-    unsafe { sse2::skip_while(input, needles) }
+    sse2_skip_while_inline(input, needles)
   }
 
   sse2_builtin_classes!(
@@ -558,10 +1848,7 @@ impl Scanner for tokens::Sse2Scanner {
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
-    // SAFETY: `Sse2Scanner` is only constructed inside `enter_sse2` after
-    // `Tier::dispatch` proves `Kind::Sse2` (and `target_feature = "sse2"`
-    // holds for the whole build); the callee carries `#[target_feature]`.
-    unsafe { sse2::skip_ascii(input) }
+    sse2_skip_ascii_inline(input)
   }
 
   #[inline(always)]
@@ -578,10 +1865,7 @@ impl Scanner for tokens::Sse2Scanner {
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
-    // SAFETY: `Sse2Scanner` is only constructed inside `enter_sse2` after
-    // `Tier::dispatch` proves `Kind::Sse2` (and `target_feature = "sse2"`
-    // holds for the whole build); the callee carries `#[target_feature]`.
-    unsafe { sse2::skip_while_class::<C>(input) }
+    sse2_skip_while_class_inline::<C>(input)
   }
 
   #[inline(always)]
@@ -598,10 +1882,7 @@ impl Scanner for tokens::Sse2Scanner {
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
-    // SAFETY: `Sse2Scanner` is only constructed inside `enter_sse2` after
-    // `Tier::dispatch` proves `Kind::Sse2` (and `target_feature = "sse2"`
-    // holds for the whole build); the callee carries `#[target_feature]`.
-    unsafe { sse2::skip_until_class::<C>(input) }
+    sse2_skip_until_class_inline::<C>(input)
   }
 
   #[inline(always)]
@@ -712,7 +1993,7 @@ impl Scanner for tokens::Avx2Scanner {
       // `Tier::dispatch` proves the x86-64-v3 set (`Tier`'s invariant); those
       // features hold for the process lifetime and the callee carries
       // `#[target_feature]` for them.
-      return unsafe { avx2::skip_until(input, needles) };
+      return unsafe { avx2_skip_until_inline(input, needles) };
     }
     if cfg!(memspan_disable_sse2) {
       #[cfg(memspan_tier_probe)]
@@ -721,17 +2002,7 @@ impl Scanner for tokens::Avx2Scanner {
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
-    if !crate::needles::fixed_count(&needles) {
-      return crate::skip::cold_run(|| {
-        // SAFETY: `Avx2Scanner` proves the x86-64-v3 set, which includes SSE2,
-        // `cold_run` invokes the closure synchronously, and the callee carries
-        // `#[target_feature(enable = "sse2")]`.
-        unsafe { sse2::skip_until(input, crate::needles::ColdNeedles(needles)) }
-      });
-    }
-    // SAFETY: `Avx2Scanner` proves the x86-64-v3 set, which includes SSE2, and
-    // the callee carries `#[target_feature(enable = "sse2")]`.
-    unsafe { sse2::skip_until(input, needles) }
+    sse2_skip_until_16_31(input, needles)
   }
 
   #[inline(always)]
@@ -748,7 +2019,7 @@ impl Scanner for tokens::Avx2Scanner {
       // `Tier::dispatch` proves the x86-64-v3 set (`Tier`'s invariant); those
       // features hold for the process lifetime and the callee carries
       // `#[target_feature]` for them.
-      return unsafe { avx2::skip_while(input, needles) };
+      return unsafe { avx2_skip_while_inline(input, needles) };
     }
     if cfg!(memspan_disable_sse2) {
       #[cfg(memspan_tier_probe)]
@@ -757,17 +2028,7 @@ impl Scanner for tokens::Avx2Scanner {
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
-    if !crate::needles::fixed_count(&needles) {
-      return crate::skip::cold_run(|| {
-        // SAFETY: `Avx2Scanner` proves the x86-64-v3 set, which includes SSE2,
-        // `cold_run` invokes the closure synchronously, and the callee carries
-        // `#[target_feature(enable = "sse2")]`.
-        unsafe { sse2::skip_while(input, crate::needles::ColdNeedles(needles)) }
-      });
-    }
-    // SAFETY: `Avx2Scanner` proves the x86-64-v3 set, which includes SSE2, and
-    // the callee carries `#[target_feature(enable = "sse2")]`.
-    unsafe { sse2::skip_while(input, needles) }
+    sse2_skip_while_16_31(input, needles)
   }
 
   avx2_builtin_classes!(
@@ -808,16 +2069,14 @@ impl Scanner for tokens::Avx2Scanner {
     if input.len() < 64 && !cfg!(memspan_disable_sse2) {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
-      // SAFETY: `Avx2Scanner` proves the x86-64-v3 set, which includes SSE2,
-      // and the callee carries `#[target_feature(enable = "sse2")]`.
-      return unsafe { sse2::skip_ascii(input) };
+      return sse2_skip_ascii_16_64(input);
     }
     if input.len() >= 32 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       // SAFETY: `Avx2Scanner` proves the x86-64-v3 set (`Tier`'s invariant),
       // and the callee carries `#[target_feature]` for it.
-      return unsafe { avx2::skip_ascii(input) };
+      return unsafe { avx2_skip_ascii_inline(input) };
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -836,11 +2095,11 @@ impl Scanner for tokens::Avx2Scanner {
     if input.len() >= 32 {
       // SAFETY: `Avx2Scanner` proves the x86-64-v3 set (`Tier`'s invariant),
       // and the callee carries `#[target_feature]` for it.
-      return unsafe { avx2::skip_while_class::<C>(input) };
+      return unsafe { avx2_skip_while_class_inline::<C>(input) };
     }
     // SAFETY: `Avx2Scanner` proves the x86-64-v3 set (`Tier`'s invariant),
-    // and this 128-bit x86-64-v3 kernel carries `#[target_feature]` for it.
-    unsafe { sse2::skip_while_class_v3::<C>(input) }
+    // and this 128-bit x86-64-v3 helper carries `#[target_feature]` for it.
+    unsafe { v3_skip_while_class_16_31::<C>(input) }
   }
 
   #[inline(always)]
@@ -855,11 +2114,11 @@ impl Scanner for tokens::Avx2Scanner {
     if input.len() >= 32 {
       // SAFETY: `Avx2Scanner` proves the x86-64-v3 set (`Tier`'s invariant),
       // and the callee carries `#[target_feature]` for it.
-      return unsafe { avx2::skip_until_class::<C>(input) };
+      return unsafe { avx2_skip_until_class_inline::<C>(input) };
     }
     // SAFETY: `Avx2Scanner` proves the x86-64-v3 set (`Tier`'s invariant),
-    // and this 128-bit x86-64-v3 kernel carries `#[target_feature]` for it.
-    unsafe { sse2::skip_until_class_v3::<C>(input) }
+    // and this 128-bit x86-64-v3 helper carries `#[target_feature]` for it.
+    unsafe { v3_skip_until_class_16_31::<C>(input) }
   }
 
   #[inline(always)]
@@ -966,14 +2225,14 @@ impl Scanner for tokens::Avx512Scanner {
       // `Tier::dispatch` proves the Ice Lake set (`Tier`'s invariant); those
       // features hold for the process lifetime and the callee carries
       // `#[target_feature]` for them.
-      return unsafe { avx512::skip_until(input, needles) };
+      return unsafe { avx512_skip_until_inline(input, needles) };
     }
     if input.len() >= 32 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       // SAFETY: `Avx512Scanner` proves the Ice Lake set, which is a superset of
       // x86-64-v3, and the callee carries `#[target_feature]` for x86-64-v3.
-      return unsafe { avx2::skip_until(input, needles) };
+      return unsafe { avx2_skip_until_32_63(input, needles) };
     }
     if cfg!(memspan_disable_sse2) {
       #[cfg(memspan_tier_probe)]
@@ -982,17 +2241,7 @@ impl Scanner for tokens::Avx512Scanner {
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
-    if !crate::needles::fixed_count(&needles) {
-      return crate::skip::cold_run(|| {
-        // SAFETY: `Avx512Scanner` proves the Ice Lake set, which includes SSE2,
-        // `cold_run` invokes the closure synchronously, and the callee carries
-        // `#[target_feature(enable = "sse2")]`.
-        unsafe { sse2::skip_until(input, crate::needles::ColdNeedles(needles)) }
-      });
-    }
-    // SAFETY: `Avx512Scanner` proves the Ice Lake set, which includes SSE2, and
-    // the callee carries `#[target_feature(enable = "sse2")]`.
-    unsafe { sse2::skip_until(input, needles) }
+    sse2_skip_until_16_31(input, needles)
   }
 
   #[inline(always)]
@@ -1009,14 +2258,14 @@ impl Scanner for tokens::Avx512Scanner {
       // `Tier::dispatch` proves the Ice Lake set (`Tier`'s invariant); those
       // features hold for the process lifetime and the callee carries
       // `#[target_feature]` for them.
-      return unsafe { avx512::skip_while(input, needles) };
+      return unsafe { avx512_skip_while_inline(input, needles) };
     }
     if input.len() >= 32 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       // SAFETY: `Avx512Scanner` proves the Ice Lake set, which is a superset of
       // x86-64-v3, and the callee carries `#[target_feature]` for x86-64-v3.
-      return unsafe { avx2::skip_while(input, needles) };
+      return unsafe { avx2_skip_while_32_63(input, needles) };
     }
     if cfg!(memspan_disable_sse2) {
       #[cfg(memspan_tier_probe)]
@@ -1025,17 +2274,7 @@ impl Scanner for tokens::Avx512Scanner {
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
-    if !crate::needles::fixed_count(&needles) {
-      return crate::skip::cold_run(|| {
-        // SAFETY: `Avx512Scanner` proves the Ice Lake set, which includes SSE2,
-        // `cold_run` invokes the closure synchronously, and the callee carries
-        // `#[target_feature(enable = "sse2")]`.
-        unsafe { sse2::skip_while(input, crate::needles::ColdNeedles(needles)) }
-      });
-    }
-    // SAFETY: `Avx512Scanner` proves the Ice Lake set, which includes SSE2, and
-    // the callee carries `#[target_feature(enable = "sse2")]`.
-    unsafe { sse2::skip_while(input, needles) }
+    sse2_skip_while_16_31(input, needles)
   }
 
   avx512_builtin_classes!(
@@ -1076,23 +2315,21 @@ impl Scanner for tokens::Avx512Scanner {
     if input.len() < 64 && !cfg!(memspan_disable_sse2) {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
-      // SAFETY: `Avx512Scanner` proves the Ice Lake set, which includes SSE2,
-      // and the callee carries `#[target_feature(enable = "sse2")]`.
-      return unsafe { sse2::skip_ascii(input) };
+      return sse2_skip_ascii_16_64(input);
     }
     if input.len() >= 64 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
       // SAFETY: `Avx512Scanner` proves the Ice Lake set (`Tier`'s invariant),
       // and the callee carries `#[target_feature]` for it.
-      return unsafe { avx512::skip_ascii(input) };
+      return unsafe { avx512_skip_ascii_inline(input) };
     }
     if input.len() >= 32 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
       // SAFETY: `Avx512Scanner` proves the Ice Lake set, which is a superset of
       // x86-64-v3, and the callee carries `#[target_feature]` for x86-64-v3.
-      return unsafe { avx2::skip_ascii(input) };
+      return unsafe { avx2_skip_ascii_inline(input) };
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1111,19 +2348,19 @@ impl Scanner for tokens::Avx512Scanner {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
       // SAFETY: `Avx512Scanner` proves the Ice Lake set (`Tier`'s invariant),
       // and the callee carries `#[target_feature]` for it.
-      return unsafe { avx512::skip_while_class::<C>(input) };
+      return unsafe { avx512_skip_while_class_inline::<C>(input) };
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
     if input.len() >= 32 {
       // SAFETY: `Avx512Scanner` proves the Ice Lake set, which is a superset of
       // x86-64-v3, and the callee carries `#[target_feature]` for x86-64-v3.
-      return unsafe { avx2::skip_while_class::<C>(input) };
+      return unsafe { avx2_skip_while_class_32_63::<C>(input) };
     }
     // SAFETY: `Avx512Scanner` proves the Ice Lake set, which is a superset of
-    // x86-64-v3, and this 128-bit x86-64-v3 kernel carries `#[target_feature]`
+    // x86-64-v3, and this 128-bit x86-64-v3 helper carries `#[target_feature]`
     // for x86-64-v3.
-    unsafe { sse2::skip_while_class_v3::<C>(input) }
+    unsafe { v3_skip_while_class_16_31::<C>(input) }
   }
 
   #[inline(always)]
@@ -1138,19 +2375,19 @@ impl Scanner for tokens::Avx512Scanner {
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
       // SAFETY: `Avx512Scanner` proves the Ice Lake set (`Tier`'s invariant),
       // and the callee carries `#[target_feature]` for it.
-      return unsafe { avx512::skip_until_class::<C>(input) };
+      return unsafe { avx512_skip_until_class_inline::<C>(input) };
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
     if input.len() >= 32 {
       // SAFETY: `Avx512Scanner` proves the Ice Lake set, which is a superset of
       // x86-64-v3, and the callee carries `#[target_feature]` for x86-64-v3.
-      return unsafe { avx2::skip_until_class::<C>(input) };
+      return unsafe { avx2_skip_until_class_32_63::<C>(input) };
     }
     // SAFETY: `Avx512Scanner` proves the Ice Lake set, which is a superset of
-    // x86-64-v3, and this 128-bit x86-64-v3 kernel carries `#[target_feature]`
+    // x86-64-v3, and this 128-bit x86-64-v3 helper carries `#[target_feature]`
     // for x86-64-v3.
-    unsafe { sse2::skip_until_class_v3::<C>(input) }
+    unsafe { v3_skip_until_class_16_31::<C>(input) }
   }
 
   #[inline(always)]
