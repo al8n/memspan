@@ -8,21 +8,35 @@
 //! build-wide one. The kernels stay `#[inline(always)]`, which a
 //! `#[target_feature]` function cannot be, and call these instead.
 
-use core::arch::aarch64::{self as arch, int8x16_t, uint8x8_t, uint8x16_t, uint16x8_t, uint64x1_t};
+use core::arch::aarch64::{
+  self as arch, int8x16_t, uint8x8_t, uint8x16_t, uint8x16x2_t, uint16x8_t, uint64x1_t,
+};
+
+/// Loads a bounds-proved 16-byte array with an unaligned NEON load.
+#[inline(always)]
+pub(crate) fn load_chunk(bytes: &[u8; 16]) -> uint8x16_t {
+  // SAFETY: `bytes` is 16 readable bytes, exactly what `vld1q_u8` reads, and
+  // it needs no alignment. NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vld1q_u8(bytes.as_ptr()) }
+}
+
+/// Loads a 16-byte nibble table into a NEON vector.
+#[inline(always)]
+pub(crate) fn load_table(table: &[u8; 16]) -> uint8x16_t {
+  load_chunk(table)
+}
 
 /// The 16 bytes of `input` from `at`, or `None` when fewer remain.
 ///
-/// Every vector load in the NEON kernels goes through this or [`load_last`], so
-/// each read is bounds-checked by construction. The kernels' loop conditions
-/// already prove the bound: the check folds into them, and each kernel's `else`
-/// arm is unreachable. That arm still returns the scalar answer, so it would be
-/// correct if it were reached.
+/// Every vector load in the NEON kernels goes through this, [`load_chunk`], or
+/// [`load_last`], so each read is bounds-checked by construction. The kernels'
+/// loop conditions already prove the bound: the check folds into them, and each
+/// kernel's `else` arm is unreachable. That arm still returns the scalar answer,
+/// so it would be correct if it were reached.
 #[inline(always)]
 pub(crate) fn load_at(input: &[u8], at: usize) -> Option<uint8x16_t> {
   let bytes: &[u8; 16] = input.get(at..)?.first_chunk()?;
-  // SAFETY: `bytes` is 16 readable bytes, exactly what `vld1q_u8` reads, and
-  // it needs no alignment. NEON is on for the whole build (this module's cfg).
-  Some(unsafe { arch::vld1q_u8(bytes.as_ptr()) })
+  Some(load_chunk(bytes))
 }
 
 /// The last 16 bytes of `input`, or `None` when it is shorter: the load the
@@ -30,9 +44,7 @@ pub(crate) fn load_at(input: &[u8], at: usize) -> Option<uint8x16_t> {
 #[inline(always)]
 pub(crate) fn load_last(input: &[u8]) -> Option<uint8x16_t> {
   let bytes: &[u8; 16] = input.last_chunk()?;
-  // SAFETY: as in `load_at`: 16 readable bytes, no alignment needed, and NEON
-  // is on for the whole build.
-  Some(unsafe { arch::vld1q_u8(bytes.as_ptr()) })
+  Some(load_chunk(bytes))
 }
 
 /// `vandq_u8`: lane-wise AND.
@@ -112,6 +124,36 @@ pub(crate) fn vshrn_n_u16<const N: i32>(a: uint16x8_t) -> uint8x8_t {
   // SAFETY: NEON is on for the whole build (this module's cfg). The intrinsic
   // checks `N` at compile time.
   unsafe { arch::vshrn_n_u16::<N>(a) }
+}
+
+/// `vqtbl1q_u8`: 16-byte table lookup; indices >= 16 produce 0.
+#[inline(always)]
+pub(crate) fn vqtbl1q_u8(t: uint8x16_t, idx: uint8x16_t) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vqtbl1q_u8(t, idx) }
+}
+
+/// `vqtbl2q_u8`: 32-byte table lookup across two vectors; indices >= 32 produce 0.
+#[inline(always)]
+pub(crate) fn vqtbl2q_u8(t: uint8x16x2_t, idx: uint8x16_t) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vqtbl2q_u8(t, idx) }
+}
+
+/// `vshrq_n_u8`: lane-wise unsigned right shift by compile-time `N`.
+#[inline(always)]
+pub(crate) fn vshrq_n_u8<const N: i32>(a: uint8x16_t) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg). The intrinsic
+  // checks `N` at compile time.
+  unsafe { arch::vshrq_n_u8::<N>(a) }
+}
+
+/// `vtstq_u8`: lane-wise `(a & b) != 0`, producing `0xFF` where non-zero and
+/// `0x00` where zero.
+#[inline(always)]
+pub(crate) fn vtstq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vtstq_u8(a, b) }
 }
 
 /// `vsubq_u8`: lane-wise wrapping subtraction.

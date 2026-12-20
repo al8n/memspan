@@ -2167,7 +2167,7 @@ pub fn skip_while_class_with<C: ClassSpec>(tier: Tier, input: &[u8]) -> usize {
 fn skip_while_class_from<C: ClassSpec>(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
   cfg_select! {
     all(target_arch = "aarch64", target_feature = "neon") => {
-      if input.len() < 32 {
+      if input.len() < 16 {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_class::<C>(input);
