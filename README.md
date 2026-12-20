@@ -41,7 +41,7 @@ available SIMD backend at runtime:
 
 | Architecture | Dispatch order |
 |---|---|
-| x86\_64 | AVX-512 (Ice Lake class) → AVX2 → SSE2 → scalar (scalar only without `sse2`, e.g. `x86_64-unknown-none`) |
+| x86\_64 | AVX-512 (Ice Lake set) → AVX2 (x86-64-v3) → SSE2 → scalar (see `Tier::assume_ice_lake` / `Tier::assume_x86_64_v3` for the feature lists; scalar only without `sse2`, e.g. `x86_64-unknown-none`) |
 | x86 | SSE2 → scalar (scalar only without `sse2` at compile time, e.g. i586) |
 | aarch64 | NEON → scalar (scalar only without `neon` at compile time, e.g. `aarch64-unknown-none-softfloat`) |
 | wasm32 | SIMD128 → scalar |
@@ -148,9 +148,11 @@ x86\_64 the `unsafe` `Tier::assume_x86_64_v3()` and `Tier::assume_ice_lake()` sk
 check: the caller promises that every CPU that runs the scans has the tier's
 features.
 
-The AVX-512 tier needs the Ice Lake set: AVX2, AVX-512F, AVX-512BW and
-AVX-512VBMI2. The earlier AVX-512 CPUs, which lower their clock under 512-bit
-work (Skylake-SP, Cascade Lake), run the AVX2 tier.
+The AVX2 tier requires the `x86-64-v3` feature set and the AVX-512 tier requires
+the full Ice Lake feature set; see `Tier::assume_x86_64_v3` and
+`Tier::assume_ice_lake` for the exact lists. Older x86\_64 CPUs lacking any
+`x86-64-v3` feature run the SSE2 tier, and earlier AVX-512 CPUs (Skylake-SP,
+Cascade Lake) run the AVX2 tier.
 
 ## Byte classes
 
@@ -158,7 +160,11 @@ A class is a type that implements `ClassSpec`. Its `CLASS` is a `Class`: some
 single bytes and some inclusive ranges, built by `Class::new`, which returns
 `None` for a range whose low end is above its high end, so the `match` below
 fails the build on one. Because the class is a type, each scan's kernels are
-compiled for it, and its compares become constants.
+compiled for it: small classes compile into constant-folded compares and range
+checks, while larger classes (such as `tchar` and `field_content`) compile into
+nibble-table lookup kernels on AVX-512, AVX2 (including 16–31 byte inputs via
+128-bit `x86-64-v3`), NEON, and WASM SIMD128, and a 256-bit bitmap in scalar
+and SSE2 paths.
 
 `skip_while_class::<C>` returns the length of the leading run of bytes in `C`,
 and `skip_until_class::<C>` the index of the first byte in `C`:

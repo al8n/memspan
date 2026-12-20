@@ -1019,8 +1019,9 @@ where
 ///
 /// This is [`skip_until`] with every non-ASCII byte added to the needle set,
 /// and it dispatches the same way: the same tiers, thresholds and loops. Each
-/// SIMD chunk costs one vector compare and one OR more than in [`skip_until`],
-/// or one mask extract (`vpmovb2m`) and one OR on AVX-512BW. At the scalar
+/// SIMD chunk costs at most one vector compare and one OR more than in
+/// [`skip_until`] (one OR on SSE2, AVX2, and SIMD128; one mask extract
+/// `vpmovb2m` and one OR on AVX-512BW). At the scalar
 /// tier, and on a target with no SIMD tier, an input of 16 bytes or more with
 /// at most three needles takes the word search, which tests the needles and
 /// the high bit in one pass. Anything else runs the needle search, then an
