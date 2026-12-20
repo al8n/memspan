@@ -1975,9 +1975,9 @@ fn skip_ascii_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u
       }
       if input.len() > 256
         && CLASS_PROBE_OVERRIDE == 0
-        && let Some(first8) = input.first_chunk::<8>()
+        && let Some(first16) = input.first_chunk::<16>()
       {
-        let hi = u64::from_le_bytes(*first8) & 0x8080_8080_8080_8080;
+        let hi = u128::from_le_bytes(*first16) & 0x8080_8080_8080_8080_8080_8080_8080_8080;
         if hi != 0 {
           #[cfg(memspan_tier_probe)]
           crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -2013,13 +2013,13 @@ fn skip_ascii_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u
         return unsafe { sse2::skip_ascii(input) };
       }
       // On long slices (e.g. lexer cursors over a whole document), reject a
-      // non-ASCII byte in the first 8 bytes before taking an out-of-line AVX2
+      // non-ASCII byte in the first 16 bytes before taking an out-of-line AVX2
       // or AVX-512 call and its `vzeroupper` transition.
       if input.len() > 256
         && CLASS_PROBE_OVERRIDE == 0
-        && let Some(first8) = input.first_chunk::<8>()
+        && let Some(first16) = input.first_chunk::<16>()
       {
-        let hi = u64::from_le_bytes(*first8) & 0x8080_8080_8080_8080;
+        let hi = u128::from_le_bytes(*first16) & 0x8080_8080_8080_8080_8080_8080_8080_8080;
         if hi != 0 {
           #[cfg(memspan_tier_probe)]
           crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);

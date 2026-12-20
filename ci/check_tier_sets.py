@@ -98,7 +98,7 @@ RUST_TO_CPUINFO: dict[str, str] = {
 EXPECTED_COUNTS: dict[str, tuple[dict[str, int], dict[str, int]]] = {
     "src/skip/avx2.rs": ({"v3": 28}, {}),
     "src/skip/avx512.rs": ({"il": 27}, {}),
-    "src/needles/arch/x86.rs": ({"sse2": 2, "v3": 4, "il": 5}, {}),
+    "src/needles/arch/x86.rs": ({"sse2": 1, "v3": 3, "il": 3}, {}),
     "src/skip/sse2.rs": ({"sse2": 26, "v3": 3}, {"sse2": 14}),
 }
 
