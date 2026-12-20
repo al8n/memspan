@@ -269,11 +269,17 @@ impl<C: ClassSpec> ClassTable for C {}
 /// Crate-wide scalar bitmap threshold. Classes with `class_cost >= SCALAR_TABLE_MIN`
 /// test membership via the 256-bit bitmap in [`class_contains`] instead of walking
 /// `Class::contains`'s branch list.
+///
+/// Confirmed at 5 across seven CPU models (Neoverse-N2, Apple M1, EPYC 7763,
+/// EPYC 9V74, EPYC 9V45, Xeon 8573C, Xeon 6975P-C; `.github/workflows/exit-test.yml`
+/// run `50629941239`): cost-3 and cost-4 classes (`boundary_3b`, `boundary_4b`)
+/// lose 1.10x–1.25x on the bitmap, while cost-5 `FieldContent` and cost-21
+/// `Tchar` (0.40x–0.50x at 16 B) win or hold parity.
 pub(crate) const SCALAR_TABLE_MIN: usize = crate::skip::table_min(5);
 
 const _: () = assert!(
   crate::skip::TABLE_MIN_OVERRIDE.is_some() || SCALAR_TABLE_MIN == 5,
-  "SCALAR_TABLE_MIN starts at 5 until Run 3 measures the threshold."
+  "SCALAR_TABLE_MIN is pinned at 5 by the measured threshold sweep (see doc comment)."
 );
 
 /// Single scalar membership function for every generic class scan (short inputs,

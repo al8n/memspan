@@ -201,9 +201,16 @@ impl<'a> NeedleSet<'a> {
   }
 }
 
-/// Whether `needles`' size is fixed by its type (`Sealed::fixed_count`). The
-/// x86_64 needle dispatchers run a slice set's SSE2 arm out of line on it.
-#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+/// Whether `needles`' size is fixed by its type (`Sealed::fixed_count`).
+/// Used by x86_64 dispatchers to outline dynamic slice SSE2 arms and by
+/// measured needle kernels to distinguish fixed-count sets from runtime slices.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+))]
 #[inline(always)]
 pub(crate) fn fixed_count<Nd: Needles + ?Sized>(needles: &Nd) -> bool {
   needles.fixed_count(sealed::SEAL)

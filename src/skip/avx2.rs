@@ -15,31 +15,68 @@ use crate::needles::arch::x86::{Avx2, eq_any_mask_avx2};
 
 const CHUNK: usize = 32;
 
-/// Scalar probe width before the needle vector loop (`skip_until`, `skip_while`).
-const NEEDLE_PROBE: usize = super::needle_probe(CHUNK, CHUNK);
+/// Scalar probe width before the needle vector loop for fixed-count sets
+/// (`u8`, `[u8; N]`) in `skip_until`.
+///
+/// Measured by `.github/workflows/exit-test.yml` (`needle_probes=0,8,16,32,64`,
+/// run `50624540053`) across EPYC 7763, EPYC 9V45, Xeon 8573C and Xeon 6975P-C:
+///
+/// | probe | EPYC 7763 max (gm) | EPYC 9V45 max (gm) | Xeon 8573C max (gm) | Xeon 6975P-C max (gm) |
+/// |-------|--------------------|--------------------|---------------------|-----------------------|
+/// | 32    | 3.39x (1.13x)      | 2.85x (1.03x)      | 4.44x (1.22x)       | 3.18x (1.10x)         |
+/// | 16    | 3.32x (1.05x)      | 2.87x (0.96x)      | 4.38x (1.08x)       | 3.06x (1.02x)         |
+/// | 8     | 2.68x (0.92x)      | 2.77x (0.89x)      | 3.08x (0.94x)       | 2.58x (0.91x)         |
+/// | **0** | **1.61x (0.88x)**  | **2.04x (0.92x)**  | **1.63x (0.89x)**   | **1.65x (0.89x)**     |
+const NEEDLE_PROBE: usize = super::needle_probe(0, CHUNK);
 
-const _: () = assert!(NEEDLE_PROBE <= CHUNK);
+/// Scalar probe width for dynamic `&[u8]` slice needles in `skip_until` and
+/// for `skip_while`.
+///
+/// On runtime slice sets (`graphql_ignored`, `quote_or_escape`) and short-run
+/// `skip_while` (`pretty_json`), width 0 regressed 1.35x–2.48x against width
+/// `CHUNK` in run `50624540053`, while width 8 held 0.80x–1.11x across all
+/// four x86 models. Overridden uniformly when `memspan_needle_probe` is set.
+const SHORT_NEEDLE_PROBE: usize = super::needle_probe(8, CHUNK);
+
+const _: () = assert!(NEEDLE_PROBE <= CHUNK && SHORT_NEEDLE_PROBE <= CHUNK);
 const _: () = assert!(
-  super::NEEDLE_PROBE_OVERRIDE.is_some() || NEEDLE_PROBE == CHUNK,
-  "AVX2 NEEDLE_PROBE starts at CHUNK until Run 2 measures it."
+  super::NEEDLE_PROBE_OVERRIDE.is_some() || (NEEDLE_PROBE == 0 && SHORT_NEEDLE_PROBE == 8),
+  "AVX2 pins NEEDLE_PROBE=0 and SHORT_NEEDLE_PROBE=8 (see doc comment)."
 );
 
 /// Minimum class cost (`bytes + 2 * ranges`) to select the nibble-table path
 /// for [`TableForm::Rectangles`].
+///
+/// Confirmed at (5, 7) across EPYC 7763, EPYC 9V74, EPYC 9V45, Xeon 8573C and
+/// Xeon 6975P-C (`.github/workflows/exit-test.yml` run `50629941239`): cost-3
+/// and cost-4 classes (`boundary_3b`, `boundary_4b`) lose 1.11x–1.52x with
+/// tables, while cost-5 `FieldContent`, cost-9 `Universal` (0.53x–0.63x at
+/// 64 KiB) and cost-21 `Tchar` (0.19x–0.26x) win.
 const TABLE_MIN: usize = super::table_min(5);
 /// Minimum class cost to select the nibble-table path for [`TableForm::Universal`].
 const TABLE_MIN_UNIVERSAL: usize = super::table_min(7);
 /// Scalar probe width before the nibble-table vector loop.
-const TABLE_PROBE: usize = super::table_probe(8, CHUNK);
+///
+/// Measured by `.github/workflows/exit-test.yml` (`table_probes=0,4,8,16,32,64`,
+/// run `50627341929`) across EPYC 7763, EPYC 9V45 and Xeon 6975P-C:
+///
+/// | probe | EPYC 7763 max (gm) | EPYC 9V45 max (gm) | Xeon 6975P-C max (gm) |
+/// |-------|--------------------|--------------------|-----------------------|
+/// | 32    | 5.46x (1.26x)      | 5.40x (1.10x)      | 4.00x (1.10x)         |
+/// | 16    | 3.42x (1.00x)      | 3.64x (0.89x)      | 2.88x (0.92x)         |
+/// | 8     | 2.41x (0.83x)      | 2.60x (0.83x)      | 2.33x (0.83x)         |
+/// | 4     | 1.87x (0.71x)      | 1.78x (0.63x)      | 1.69x (0.74x)         |
+/// | **0** | **1.40x (0.77x)**  | **1.31x (0.78x)**  | **1.36x (0.77x)**     |
+const TABLE_PROBE: usize = super::table_probe(0, CHUNK);
 
 const _: () = assert!(TABLE_PROBE <= CHUNK);
 const _: () = assert!(
   super::TABLE_MIN_OVERRIDE.is_some() || (TABLE_MIN == 5 && TABLE_MIN_UNIVERSAL == 7),
-  "AVX2 table cost bars start at (5, 7) until Run 3 measures them."
+  "AVX2 table cost bars are pinned at (5, 7) (see doc comment)."
 );
 const _: () = assert!(
-  super::TABLE_PROBE_OVERRIDE.is_some() || TABLE_PROBE == 8,
-  "AVX2 TABLE_PROBE starts at 8 until Run 3 measures it."
+  super::TABLE_PROBE_OVERRIDE.is_some() || TABLE_PROBE == 0,
+  "AVX2 TABLE_PROBE is pinned at 0 (see doc comment)."
 );
 
 /// Bytes classified scalar before the vector loop, narrower than one chunk.
@@ -328,7 +365,7 @@ macro_rules! skip_ascii_class {
         if len < CHUNK {
           return super::prefix_len_class::<C>(input);
         }
-        if TABLE_PROBE > 0 {
+        if TABLE_PROBE != 0 {
           let Some(head) = input.get(..TABLE_PROBE) else {
             return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
           };
@@ -420,7 +457,7 @@ macro_rules! skip_ascii_class {
         if len < CHUNK {
           return super::find_class::<C>(input);
         }
-        if TABLE_PROBE > 0 {
+        if TABLE_PROBE != 0 {
           let Some(head) = input.get(..TABLE_PROBE) else {
             return super::cold_find_with(input, super::find_class::<C>);
           };
@@ -920,8 +957,13 @@ where
   if len < CHUNK {
     return needles.tail_find(input);
   }
-  if NEEDLE_PROBE > 0 {
-    let Some(head) = input.get(..NEEDLE_PROBE) else {
+  let probe = if crate::needles::fixed_count(&needles) {
+    NEEDLE_PROBE
+  } else {
+    SHORT_NEEDLE_PROBE
+  };
+  if probe != 0 {
+    let Some(head) = input.get(..probe) else {
       return super::cold_tail_find(input, &needles);
     };
     if let Some(hit) = crate::needles::probe_find(&needles, head) {
@@ -929,7 +971,7 @@ where
     }
   }
 
-  let (mut cur, rem) = if NEEDLE_PROBE == CHUNK {
+  let (mut cur, rem) = if probe == CHUNK {
     let Some(r) = input.get(CHUNK..) else {
       return super::cold_tail_find(input, &needles);
     };
@@ -1017,17 +1059,17 @@ where
   if len < CHUNK {
     return needles.prefix_len(input);
   }
-  if NEEDLE_PROBE > 0 {
-    let Some(head) = input.get(..NEEDLE_PROBE) else {
+  if SHORT_NEEDLE_PROBE != 0 {
+    let Some(head) = input.get(..SHORT_NEEDLE_PROBE) else {
       return super::cold_prefix_len(input, &needles);
     };
     let first = needles.prefix_len(head);
-    if first != NEEDLE_PROBE {
+    if first != SHORT_NEEDLE_PROBE {
       return first;
     }
   }
 
-  let (mut cur, rem) = if NEEDLE_PROBE == CHUNK {
+  let (mut cur, rem) = if SHORT_NEEDLE_PROBE == CHUNK {
     let Some(r) = input.get(CHUNK..) else {
       return super::cold_prefix_len(input, &needles);
     };

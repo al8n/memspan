@@ -13,31 +13,67 @@ use crate::needles::arch::aarch64::eq_any_mask_neon;
 
 const NEON_CHUNK_SIZE: usize = 16;
 
-/// Scalar probe width before the needle vector loop (`skip_until`, `skip_while`).
-const NEEDLE_PROBE: usize = super::needle_probe(NEON_CHUNK_SIZE, NEON_CHUNK_SIZE);
+/// Scalar probe width before the needle vector loop for fixed-count sets
+/// (`u8`, `[u8; N]`) in `skip_until`.
+///
+/// Measured by `.github/workflows/exit-test.yml` (`needle_probes=0,8,16,32,64`,
+/// run `50624540053`) on Neoverse-N2 and Apple M1:
+///
+/// | probe | Neoverse-N2 max_fs (gm_fs) | Apple M1 max_fs (gm_fs) |
+/// |-------|----------------------------|-------------------------|
+/// | 16    | 2.66x (0.88x)              | 3.87x (1.02x)           |
+/// | 8     | 1.98x (0.86x)              | 3.03x (0.93x)           |
+/// | **0** | **1.25x (0.92x)**          | **1.50x (0.92x)**       |
+const NEEDLE_PROBE: usize = super::needle_probe(0, NEON_CHUNK_SIZE);
 
-const _: () = assert!(NEEDLE_PROBE <= NEON_CHUNK_SIZE);
+/// Scalar probe width for dynamic `&[u8]` slice needles in `skip_until` and
+/// for `skip_while`.
+///
+/// On runtime slice sets (`graphql_ignored`, `quote_or_escape`) and short-run
+/// `skip_while` (`pretty_json`), width 0 regressed 1.66x–4.13x against width
+/// `NEON_CHUNK_SIZE` in run `50624540053`, while width 8 held 0.82x–1.17x on
+/// both Neoverse-N2 and Apple M1. Overridden uniformly when
+/// `memspan_needle_probe` is set.
+const SHORT_NEEDLE_PROBE: usize = super::needle_probe(8, NEON_CHUNK_SIZE);
+
+const _: () = assert!(NEEDLE_PROBE <= NEON_CHUNK_SIZE && SHORT_NEEDLE_PROBE <= NEON_CHUNK_SIZE);
 const _: () = assert!(
-  super::NEEDLE_PROBE_OVERRIDE.is_some() || NEEDLE_PROBE == NEON_CHUNK_SIZE,
-  "NEON NEEDLE_PROBE starts at NEON_CHUNK_SIZE until Run 2 measures it."
+  super::NEEDLE_PROBE_OVERRIDE.is_some() || (NEEDLE_PROBE == 0 && SHORT_NEEDLE_PROBE == 8),
+  "NEON pins NEEDLE_PROBE=0 and SHORT_NEEDLE_PROBE=8 (see doc comment)."
 );
 
 /// Minimum class cost (`bytes + 2 * ranges`) to select the nibble-table path
 /// for [`TableForm::Rectangles`].
+///
+/// Confirmed at (5, 7) on Neoverse-N2 and Apple M1 (`.github/workflows/exit-test.yml`
+/// run `50629941239`): cost-3 classes lose 1.14x–1.28x with
+/// tables and `boundary_2r` loses 1.07x on M1, while cost-5 `FieldContent`
+/// (0.80x–0.96x), cost-9 `Universal` (0.49x–0.71x) and cost-21 `Tchar`
+/// (0.18x–0.34x) win across both ARM64 runners.
 const TABLE_MIN: usize = super::table_min(5);
 /// Minimum class cost to select the nibble-table path for [`TableForm::Universal`].
 const TABLE_MIN_UNIVERSAL: usize = super::table_min(7);
 /// Scalar probe width before the nibble-table vector loop.
-const TABLE_PROBE: usize = super::table_probe(8, NEON_CHUNK_SIZE);
+///
+/// Unanimously 0 on Neoverse-N2 and Apple M1 (`.github/workflows/exit-test.yml`
+/// run `50627341929`):
+///
+/// | probe | Neoverse-N2 max (gm_fs) | Apple M1 max (gm_fs) |
+/// |-------|-------------------------|----------------------|
+/// | 16    | 2.39x (0.95x)           | 2.80x (0.97x)        |
+/// | 8     | 1.76x (0.85x)           | 2.10x (0.85x)        |
+/// | 4     | 1.46x (0.79x)           | 1.63x (0.81x)        |
+/// | **0** | **1.15x (0.80x)**       | **1.22x (0.83x)**    |
+const TABLE_PROBE: usize = super::table_probe(0, NEON_CHUNK_SIZE);
 
 const _: () = assert!(TABLE_PROBE <= NEON_CHUNK_SIZE);
 const _: () = assert!(
   super::TABLE_MIN_OVERRIDE.is_some() || (TABLE_MIN == 5 && TABLE_MIN_UNIVERSAL == 7),
-  "NEON table cost bars start at (5, 7) until Run 3 measures them."
+  "NEON table cost bars are pinned at (5, 7) (see doc comment)."
 );
 const _: () = assert!(
-  super::TABLE_PROBE_OVERRIDE.is_some() || TABLE_PROBE == 8,
-  "NEON TABLE_PROBE starts at 8 until Run 3 measures it."
+  super::TABLE_PROBE_OVERRIDE.is_some() || TABLE_PROBE == 0,
+  "NEON TABLE_PROBE is pinned at 0 (see doc comment)."
 );
 
 /// Bytes the ASCII-class kernels classify scalar before entering the vector
@@ -353,7 +389,7 @@ macro_rules! skip_ascii_class {
         if len < NEON_CHUNK_SIZE {
           return super::prefix_len_class::<C>(input);
         }
-        if TABLE_PROBE > 0 {
+        if TABLE_PROBE != 0 {
           let Some(head) = input.get(..TABLE_PROBE) else {
             return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
           };
@@ -445,7 +481,7 @@ macro_rules! skip_ascii_class {
         if len < NEON_CHUNK_SIZE {
           return super::find_class::<C>(input);
         }
-        if TABLE_PROBE > 0 {
+        if TABLE_PROBE != 0 {
           let Some(head) = input.get(..TABLE_PROBE) else {
             return super::cold_find_with(input, super::find_class::<C>);
           };
@@ -921,8 +957,13 @@ where
   if len < NEON_CHUNK_SIZE {
     return needles.tail_find(input);
   }
-  if NEEDLE_PROBE > 0 {
-    let Some(head) = input.get(..NEEDLE_PROBE) else {
+  let probe = if crate::needles::fixed_count(&needles) {
+    NEEDLE_PROBE
+  } else {
+    SHORT_NEEDLE_PROBE
+  };
+  if probe != 0 {
+    let Some(head) = input.get(..probe) else {
       return super::cold_tail_find(input, &needles);
     };
     if let Some(hit) = crate::needles::probe_find(&needles, head) {
@@ -930,7 +971,7 @@ where
     }
   }
 
-  let (mut cur, rem) = if NEEDLE_PROBE == NEON_CHUNK_SIZE {
+  let (mut cur, rem) = if probe == NEON_CHUNK_SIZE {
     let Some(r) = input.get(NEON_CHUNK_SIZE..) else {
       return super::cold_tail_find(input, &needles);
     };
@@ -1021,17 +1062,17 @@ where
   if len < NEON_CHUNK_SIZE {
     return needles.prefix_len(input);
   }
-  if NEEDLE_PROBE > 0 {
-    let Some(head) = input.get(..NEEDLE_PROBE) else {
+  if SHORT_NEEDLE_PROBE != 0 {
+    let Some(head) = input.get(..SHORT_NEEDLE_PROBE) else {
       return super::cold_prefix_len(input, &needles);
     };
     let first_chunk_len = needles.prefix_len(head);
-    if first_chunk_len != NEEDLE_PROBE {
+    if first_chunk_len != SHORT_NEEDLE_PROBE {
       return first_chunk_len;
     }
   }
 
-  let (mut cur, rem) = if NEEDLE_PROBE == NEON_CHUNK_SIZE {
+  let (mut cur, rem) = if SHORT_NEEDLE_PROBE == NEON_CHUNK_SIZE {
     let Some(r) = input.get(NEON_CHUNK_SIZE..) else {
       return super::cold_prefix_len(input, &needles);
     };

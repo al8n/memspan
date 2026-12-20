@@ -19,57 +19,104 @@ use crate::needles::arch::x86::{Avx512, eq_any_mask_avx512};
 
 const CHUNK: usize = 64;
 
-/// Scalar probe width before the needle vector loop (`skip_until`, `skip_while`).
-const NEEDLE_PROBE: usize = super::needle_probe(CHUNK, CHUNK);
+/// Scalar probe width before the needle vector loop for fixed-count sets
+/// (`u8`, `[u8; N]`) in `skip_until`.
+///
+/// Measured by `.github/workflows/exit-test.yml` (`needle_probes=0,8,16,32,64`,
+/// run `50624540053`) across EPYC 9V45, Xeon 8573C and Xeon 6975P-C (max ratio vs
+/// `fearless_simd` drops from 3.76x–7.44x at 64 B and 1.67x–2.06x at 8 B to
+/// 1.03x–1.18x at 0 B; geomean 0.72x–0.75x):
+///
+/// | probe | EPYC 9V45 max_fs (gm_fs) | Xeon 8573C max_fs (gm_fs) | Xeon 6975P-C max_fs (gm_fs) |
+/// |-------|--------------------------|---------------------------|-----------------------------|
+/// | 64    | 3.76x (0.80x)            | 7.44x (1.12x)             | 5.29x (0.92x)               |
+/// | 32    | 2.44x (0.76x)            | 4.14x (1.01x)             | 3.10x (0.86x)               |
+/// | 16    | 2.10x (0.71x)            | 3.14x (0.88x)             | 2.21x (0.77x)               |
+/// | 8     | 1.67x (0.67x)            | 2.06x (0.76x)             | 1.79x (0.69x)               |
+/// | **0** | **1.10x (0.75x)**        | **1.18x (0.74x)**         | **1.03x (0.72x)**           |
+const NEEDLE_PROBE: usize = super::needle_probe(0, CHUNK);
 
-const _: () = assert!(NEEDLE_PROBE <= CHUNK);
+/// Scalar probe width for dynamic `&[u8]` slice needles in `skip_until` and
+/// for `skip_while`.
+///
+/// On runtime slice sets (`graphql_ignored`, `quote_or_escape`) and short-run
+/// `skip_while` (`pretty_json`), width 0 regressed 1.83x–2.94x against width
+/// `CHUNK` in run `50624540053`, while width 8 held 0.59x–1.13x across all
+/// measured AVX-512 models. Overridden uniformly when `memspan_needle_probe`
+/// is set.
+const SHORT_NEEDLE_PROBE: usize = super::needle_probe(8, CHUNK);
+
+const _: () = assert!(NEEDLE_PROBE <= CHUNK && SHORT_NEEDLE_PROBE <= CHUNK);
 const _: () = assert!(
-  super::NEEDLE_PROBE_OVERRIDE.is_some() || NEEDLE_PROBE == CHUNK,
-  "AVX-512 NEEDLE_PROBE starts at CHUNK until Run 2 measures it."
+  super::NEEDLE_PROBE_OVERRIDE.is_some() || (NEEDLE_PROBE == 0 && SHORT_NEEDLE_PROBE == 8),
+  "AVX-512 pins NEEDLE_PROBE=0 and SHORT_NEEDLE_PROBE=8 (see doc comment)."
 );
 
 /// Minimum class cost (`bytes + 2 * ranges`) to select the nibble-table path
 /// for [`TableForm::Rectangles`].
+///
+/// Confirmed at (5, 7) across EPYC 9V74 (Zen 4), EPYC 9V45 (Zen 5), Xeon 8573C
+/// and Xeon 6975P-C (`.github/workflows/exit-test.yml` run `50629941239`):
+/// cost-3 and cost-4 byte classes (`boundary_3b`, `boundary_4b`) lose
+/// 1.19x–1.45x with tables, while cost-5 `FieldContent` (0.57x–0.82x at
+/// 4–64 KiB), cost-9 `Universal` (0.29x–0.56x) and cost-21 `Tchar`
+/// (0.22x–0.28x) win decisively.
 const TABLE_MIN: usize = super::table_min(5);
 /// Minimum class cost to select the nibble-table path for [`TableForm::Universal`].
 const TABLE_MIN_UNIVERSAL: usize = super::table_min(7);
-/// Scalar probe width before the nibble-table vector loop (starts at `CLASS_PROBE`).
-const TABLE_PROBE: usize = super::table_probe(CHUNK, CHUNK);
+/// Scalar probe width before the nibble-table vector loop.
+///
+/// Measured by `.github/workflows/exit-test.yml` (`table_probes=0,4,8,16,32,64`,
+/// run `50627341929`):
+///
+/// | probe | EPYC 9V45 max (gm_fs) | Xeon 6975P-C max (gm_fs) |
+/// |-------|-----------------------|--------------------------|
+/// | 64    | 9.26x (0.96x)         | 10.39x (0.85x)           |
+/// | 32    | 4.99x (0.86x)         | 3.47x (0.73x)            |
+/// | 16    | 2.97x (0.67x)         | 2.22x (0.58x)            |
+/// | 8     | 1.90x (0.55x)         | 1.69x (0.54x)            |
+/// | 4     | 1.36x (0.49x)         | 1.44x (0.49x)            |
+/// | **0** | **1.06x (0.50x)**     | **1.17x (0.51x)**        |
+const TABLE_PROBE: usize = super::table_probe(0, CHUNK);
 
 const _: () = assert!(TABLE_PROBE <= CHUNK);
 const _: () = assert!(
   super::TABLE_MIN_OVERRIDE.is_some() || (TABLE_MIN == 5 && TABLE_MIN_UNIVERSAL == 7),
-  "AVX-512 table cost bars start at (5, 7) until Run 3 measures them."
+  "AVX-512 table cost bars are pinned at (5, 7) (see doc comment)."
 );
 const _: () = assert!(
-  super::TABLE_PROBE_OVERRIDE.is_some() || TABLE_PROBE == CHUNK,
-  "AVX-512 TABLE_PROBE starts at CHUNK until Run 3 measures it."
+  super::TABLE_PROBE_OVERRIDE.is_some() || TABLE_PROBE == 0,
+  "AVX-512 TABLE_PROBE is pinned at 0 (see doc comment)."
 );
 
-/// Bytes classified scalar before the vector loop, defaulting to one chunk.
+/// Bytes classified scalar before the vector loop, kept at one chunk (`64`).
 ///
-/// See [`crate::skip::class_probe`]. The NEON kernels ship a probe narrower
-/// than their chunk because a measured sweep on aarch64 showed the wider one
-/// costing a three-term predicate 1.9x a plain scalar loop; this backend keeps
-/// its chunk-width probe because nobody has timed the alternative on hardware
-/// that runs it. `.github/workflows/probe-sweep.yml` produces those numbers.
+/// See [`crate::skip::class_probe`]. Measured across all three AVX-512 model
+/// families by `.github/workflows/probe-sweep.yml` (run `50624543490`),
+/// as ratios to a plain scalar `position` loop on `max(skip_ident, skip_ident_start)`:
+///
+/// | probe | EPYC 9V74 (Zen 4) | EPYC 9V45 (Zen 5, 3 slots) | Xeon 8573C (EMR) | Xeon 6975P-C (GNR) |
+/// |-------|-------------------|----------------------------|------------------|--------------------|
+/// | 64    | 1.05              | 1.46–1.50                  | 1.04             | 1.05               |
+/// | 32    | **0.78**          | 1.15–1.18                  | **0.90**         | **0.76**           |
+/// | 16    | 1.12              | **1.10–1.12**              | 1.14             | 0.92               |
+/// | 8     | 1.10              | 1.14                       | 1.13             | 0.83               |
+///
+/// Zen 4 and both Intel Xeons select 32 while Zen 5 selects 16; because the
+/// measured AVX-512 model families do not agree on one narrower width, this
+/// backend keeps `CHUNK` (64).
 const CLASS_PROBE: usize = super::class_probe(CHUNK, CHUNK);
 
 // The safety bound holds in every build, sweep legs included: the kernels slice
 // `&input[..CLASS_PROBE]` behind a `len >= CHUNK` guard. The second assertion
-// pins the *abstention* -- this backend has never been measured, so it probes a
-// whole chunk, and it is written `CHUNK` rather than `64` so that adopting a
-// narrower probe here is an edit a reviewer sees rather than one integer
-// becoming another. A sweep leg deliberately changes the width; see
-// `super::CLASS_PROBE_OVERRIDE`.
+// pins the shipped width `CHUNK`; a sweep leg deliberately changes the width
+// via `super::CLASS_PROBE_OVERRIDE`.
 const _: () = assert!(CLASS_PROBE > 0 && CLASS_PROBE <= CHUNK);
 
 const _: () = assert!(
   super::CLASS_PROBE_OVERRIDE != 0 || CLASS_PROBE == CHUNK,
-  "AVX-512 probes a whole chunk because no runner has ever timed the \
-   alternative. Narrowing it means claiming a measurement this crate does not \
-   have, so it fails here until this line says otherwise -- run \
-   `.github/workflows/probe-sweep.yml` on hardware with the feature first."
+  "AVX-512 keeps CLASS_PROBE == CHUNK because Zen 4 / Intel (32) and Zen 5 \
+   (16) disagreed in probe-sweep run 50624543490 (probe-sweeps.md)."
 );
 
 /// Range check [lo, hi] for AVX-512BW (2 ops, same cost as NEON).
@@ -334,7 +381,7 @@ macro_rules! skip_ascii_class {
         if len < CHUNK {
           return super::prefix_len_class::<C>(input);
         }
-        if TABLE_PROBE > 0 {
+        if TABLE_PROBE != 0 {
           let Some(head) = input.get(..TABLE_PROBE) else {
             return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
           };
@@ -421,7 +468,7 @@ macro_rules! skip_ascii_class {
         if len < CHUNK {
           return super::find_class::<C>(input);
         }
-        if TABLE_PROBE > 0 {
+        if TABLE_PROBE != 0 {
           let Some(head) = input.get(..TABLE_PROBE) else {
             return super::cold_find_with(input, super::find_class::<C>);
           };
@@ -897,8 +944,13 @@ where
   if len < CHUNK {
     return needles.tail_find(input);
   }
-  if NEEDLE_PROBE > 0 {
-    let Some(head) = input.get(..NEEDLE_PROBE) else {
+  let probe = if crate::needles::fixed_count(&needles) {
+    NEEDLE_PROBE
+  } else {
+    SHORT_NEEDLE_PROBE
+  };
+  if probe != 0 {
+    let Some(head) = input.get(..probe) else {
       return super::cold_tail_find(input, &needles);
     };
     if let Some(hit) = crate::needles::probe_find(&needles, head) {
@@ -906,7 +958,7 @@ where
     }
   }
 
-  let (mut cur, rem) = if NEEDLE_PROBE == CHUNK {
+  let (mut cur, rem) = if probe == CHUNK {
     let Some(r) = input.get(CHUNK..) else {
       return super::cold_tail_find(input, &needles);
     };
@@ -988,17 +1040,17 @@ where
   if len < CHUNK {
     return needles.prefix_len(input);
   }
-  if NEEDLE_PROBE > 0 {
-    let Some(head) = input.get(..NEEDLE_PROBE) else {
+  if SHORT_NEEDLE_PROBE != 0 {
+    let Some(head) = input.get(..SHORT_NEEDLE_PROBE) else {
       return super::cold_prefix_len(input, &needles);
     };
     let first = needles.prefix_len(head);
-    if first != NEEDLE_PROBE {
+    if first != SHORT_NEEDLE_PROBE {
       return first;
     }
   }
 
-  let (mut cur, rem) = if NEEDLE_PROBE == CHUNK {
+  let (mut cur, rem) = if SHORT_NEEDLE_PROBE == CHUNK {
     let Some(r) = input.get(CHUNK..) else {
       return super::cold_prefix_len(input, &needles);
     };

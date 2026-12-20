@@ -20,30 +20,32 @@ use crate::needles::arch::wasm32::eq_any_mask_simd128;
 const CHUNK: usize = 16;
 
 /// Scalar probe width before the needle vector loop (`skip_until`, `skip_while`).
+/// Kept at `CHUNK` because no workflow benchmarks wasm SIMD128.
 const NEEDLE_PROBE: usize = super::needle_probe(CHUNK, CHUNK);
 
 const _: () = assert!(NEEDLE_PROBE <= CHUNK);
 const _: () = assert!(
   super::NEEDLE_PROBE_OVERRIDE.is_some() || NEEDLE_PROBE == CHUNK,
-  "wasm simd128 NEEDLE_PROBE starts at CHUNK until measured."
+  "wasm simd128 keeps NEEDLE_PROBE == CHUNK (no wasm timing workflow)."
 );
 
 /// Minimum class cost (`bytes + 2 * ranges`) to select the nibble-table path
-/// for [`TableForm::Rectangles`].
+/// for [`TableForm::Rectangles`]. Kept at `(5, 7)` (unmeasured on wasm).
 const TABLE_MIN: usize = super::table_min(5);
 /// Minimum class cost to select the nibble-table path for [`TableForm::Universal`].
 const TABLE_MIN_UNIVERSAL: usize = super::table_min(7);
-/// Scalar probe width before the nibble-table vector loop (starts at `CLASS_PROBE`).
+/// Scalar probe width before the nibble-table vector loop. Kept at `CHUNK`
+/// (unmeasured on wasm).
 const TABLE_PROBE: usize = super::table_probe(CHUNK, CHUNK);
 
 const _: () = assert!(TABLE_PROBE <= CHUNK);
 const _: () = assert!(
   super::TABLE_MIN_OVERRIDE.is_some() || (TABLE_MIN == 5 && TABLE_MIN_UNIVERSAL == 7),
-  "wasm simd128 table cost bars start at (5, 7) until measured."
+  "wasm simd128 keeps table cost bars at (5, 7) (no wasm timing workflow)."
 );
 const _: () = assert!(
   super::TABLE_PROBE_OVERRIDE.is_some() || TABLE_PROBE == CHUNK,
-  "wasm simd128 TABLE_PROBE starts at CHUNK until measured."
+  "wasm simd128 keeps TABLE_PROBE == CHUNK (no wasm timing workflow)."
 );
 
 /// Bytes classified scalar before the vector loop, defaulting to one chunk.

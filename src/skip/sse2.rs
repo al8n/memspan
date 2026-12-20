@@ -25,33 +25,67 @@ use crate::needles::arch::x86::eq_any_mask_sse2;
 
 const CHUNK: usize = 16;
 
-/// Scalar probe width before the needle vector loop (`skip_until`, `skip_while`).
-const NEEDLE_PROBE: usize = super::needle_probe(CHUNK, CHUNK);
+/// Scalar probe width before the needle vector loop for fixed-count sets
+/// (`u8`, `[u8; N]`) in `skip_until`.
+///
+/// Measured by `.github/workflows/exit-test.yml` (`needle_probes=0,8,16,32,64`,
+/// run `50624540053`) across EPYC 7763, EPYC 9V45, Xeon 8573C and Xeon 6975P-C:
+///
+/// | probe | EPYC 7763 max (gm) | EPYC 9V45 max (gm) | Xeon 8573C max (gm) | Xeon 6975P-C max (gm) |
+/// |-------|--------------------|--------------------|---------------------|-----------------------|
+/// | 16    | 4.39x (1.25x)      | 3.96x (1.13x)      | 4.73x (1.34x)       | 4.57x (1.28x)         |
+/// | 8     | 3.78x (1.14x)      | 3.33x (1.06x)      | 3.92x (1.21x)       | 3.80x (1.18x)         |
+/// | **0** | **2.40x (1.07x)**  | **1.90x (1.09x)**  | **1.88x (1.10x)**   | **2.03x (1.14x)**     |
+///
+/// Width 0 wins decisively on every model for fixed-count `skip_until`.
+const NEEDLE_PROBE: usize = super::needle_probe(0, CHUNK);
 
-const _: () = assert!(NEEDLE_PROBE <= CHUNK);
+/// Scalar probe width for dynamic `&[u8]` slice needles in `skip_until` and
+/// for `skip_while`.
+///
+/// On runtime slice sets (`graphql_ignored`, `quote_or_escape`) and short-run
+/// `skip_while` (`pretty_json`), width 0 regressed 1.16x–1.88x against width
+/// `CHUNK` in run `50624540053`, while width 8 held 0.86x–1.10x across all
+/// four x86 models. Overridden uniformly when `memspan_needle_probe` is set.
+const SHORT_NEEDLE_PROBE: usize = super::needle_probe(8, CHUNK);
+
+const _: () = assert!(NEEDLE_PROBE <= CHUNK && SHORT_NEEDLE_PROBE <= CHUNK);
 const _: () = assert!(
-  super::NEEDLE_PROBE_OVERRIDE.is_some() || NEEDLE_PROBE == CHUNK,
-  "SSE2 NEEDLE_PROBE starts at CHUNK until Run 2 measures it."
+  super::NEEDLE_PROBE_OVERRIDE.is_some() || (NEEDLE_PROBE == 0 && SHORT_NEEDLE_PROBE == 8),
+  "SSE2 pins NEEDLE_PROBE=0 and SHORT_NEEDLE_PROBE=8 (see doc comment)."
 );
 
+/// Minimum class cost (`bytes + 2 * ranges`) to select the nibble-table path
+/// for [`TableForm::Rectangles`] in the 128-bit x86-64-v3 class kernels.
+///
+/// Confirmed at (5, 7) across EPYC 7763, EPYC 9V74, EPYC 9V45, Xeon 8573C and
+/// Xeon 6975P-C (`.github/workflows/exit-test.yml` run `50629941239`): cost-3
+/// and cost-4 classes lose 1.06x–1.52x with tables, while cost-5 `FieldContent`
+/// and cost-21 `Tchar` win or hold parity.
 #[cfg(target_arch = "x86_64")]
 const TABLE_MIN_V3: usize = super::table_min(5);
+/// Minimum class cost for [`TableForm::Universal`] in the 128-bit x86-64-v3 kernels.
 #[cfg(target_arch = "x86_64")]
 const TABLE_MIN_UNIVERSAL_V3: usize = super::table_min(7);
+/// Scalar probe width before the 128-bit x86-64-v3 nibble-table loop.
+///
+/// Unanimously 0 across EPYC 7763, EPYC 9V45 and Xeon 6975P-C
+/// (`.github/workflows/exit-test.yml` run `50627341929`): worst-case ratio drops from
+/// 4.00x–5.49x at 32 B and 2.33x–2.60x at 8 B to 1.31x–1.41x at 0 B.
 #[cfg(target_arch = "x86_64")]
-const TABLE_PROBE_V3: usize = super::table_probe(8, CHUNK);
+const TABLE_PROBE_V3: usize = super::table_probe(0, CHUNK);
 
 #[cfg(target_arch = "x86_64")]
 const _: () = assert!(TABLE_PROBE_V3 <= CHUNK);
 #[cfg(target_arch = "x86_64")]
 const _: () = assert!(
   super::TABLE_MIN_OVERRIDE.is_some() || (TABLE_MIN_V3 == 5 && TABLE_MIN_UNIVERSAL_V3 == 7),
-  "128-bit v3 table cost bars start at (5, 7) until Run 3 measures them."
+  "128-bit v3 table cost bars are pinned at (5, 7) (see doc comment)."
 );
 #[cfg(target_arch = "x86_64")]
 const _: () = assert!(
-  super::TABLE_PROBE_OVERRIDE.is_some() || TABLE_PROBE_V3 == 8,
-  "128-bit v3 TABLE_PROBE starts at 8 until Run 3 measures it."
+  super::TABLE_PROBE_OVERRIDE.is_some() || TABLE_PROBE_V3 == 0,
+  "128-bit v3 TABLE_PROBE is pinned at 0 (see doc comment)."
 );
 
 /// Bytes classified scalar before the vector loop, narrower than one chunk.
@@ -594,7 +628,7 @@ pub(super) fn skip_while_class_v3<C: crate::ClassSpec>(input: &[u8]) -> usize {
     if len < CHUNK {
       return super::prefix_len_class::<C>(input);
     }
-    if TABLE_PROBE_V3 > 0 {
+    if TABLE_PROBE_V3 != 0 {
       let Some(head) = input.get(..TABLE_PROBE_V3) else {
         return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
       };
@@ -654,7 +688,7 @@ pub(super) fn skip_until_class_v3<C: crate::ClassSpec>(input: &[u8]) -> Option<u
     if len < CHUNK {
       return super::find_class::<C>(input);
     }
-    if TABLE_PROBE_V3 > 0 {
+    if TABLE_PROBE_V3 != 0 {
       let Some(head) = input.get(..TABLE_PROBE_V3) else {
         return super::cold_find_with(input, super::find_class::<C>);
       };
@@ -893,8 +927,13 @@ where
   if len < CHUNK {
     return needles.tail_find(input);
   }
-  if NEEDLE_PROBE > 0 {
-    let Some(head) = input.get(..NEEDLE_PROBE) else {
+  let probe = if crate::needles::fixed_count(&needles) {
+    NEEDLE_PROBE
+  } else {
+    SHORT_NEEDLE_PROBE
+  };
+  if probe != 0 {
+    let Some(head) = input.get(..probe) else {
       return super::cold_tail_find(input, &needles);
     };
     if let Some(hit) = crate::needles::probe_find(&needles, head) {
@@ -902,7 +941,7 @@ where
     }
   }
 
-  let (mut cur, rem) = if NEEDLE_PROBE == CHUNK {
+  let (mut cur, rem) = if probe == CHUNK {
     let Some(r) = input.get(CHUNK..) else {
       return super::cold_tail_find(input, &needles);
     };
@@ -985,17 +1024,17 @@ where
   if len < CHUNK {
     return needles.prefix_len(input);
   }
-  if NEEDLE_PROBE > 0 {
-    let Some(head) = input.get(..NEEDLE_PROBE) else {
+  if SHORT_NEEDLE_PROBE != 0 {
+    let Some(head) = input.get(..SHORT_NEEDLE_PROBE) else {
       return super::cold_prefix_len(input, &needles);
     };
     let first = needles.prefix_len(head);
-    if first != NEEDLE_PROBE {
+    if first != SHORT_NEEDLE_PROBE {
       return first;
     }
   }
 
-  let (mut cur, rem) = if NEEDLE_PROBE == CHUNK {
+  let (mut cur, rem) = if SHORT_NEEDLE_PROBE == CHUNK {
     let Some(r) = input.get(CHUNK..) else {
       return super::cold_prefix_len(input, &needles);
     };
