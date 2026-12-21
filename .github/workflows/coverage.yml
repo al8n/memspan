@@ -242,7 +242,7 @@ jobs:
         # `ci.yml` was fixed first and this copy was missed, so the coverage
         # leg stayed red after the CI leg went green. Two workflows install SDE;
         # a change to either belongs in both.
-        uses: petarpetrovt/setup-sde@v6.0
+        uses: petarpetrovt/setup-sde@v7.0
         with:
           environmentVariableName: SDE_PATH
 
