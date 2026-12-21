@@ -99,7 +99,7 @@ EXPECTED_COUNTS: dict[str, tuple[dict[str, int], dict[str, int]]] = {
     "src/skip/avx2.rs": ({"v3": 28}, {}),
     "src/skip/avx512.rs": ({"il": 27}, {}),
     "src/needles/arch/x86.rs": ({"sse2": 1, "v3": 3, "il": 3}, {}),
-    "src/scope.rs": ({"sse2": 7, "v3": 20, "il": 12}, {}),
+    "src/scope.rs": ({"sse2": 15, "v3": 20, "il": 12}, {}),
     "src/skip/sse2.rs": ({"sse2": 26, "v3": 3}, {"sse2": 14}),
 }
 

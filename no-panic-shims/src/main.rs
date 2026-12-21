@@ -103,6 +103,13 @@ macro_rules! shims {
       $(stringify!($prefix_shim),)*
       $(stringify!($class_shim),)*
       "shim_dispatch_http_header_loop",
+      "shim_dispatch_skip_ascii",
+      "shim_dispatch_skip_tchar",
+      "shim_dispatch_skip_field_content",
+      "shim_dispatch_skip_while_class_shim",
+      "shim_dispatch_skip_until_class_shim",
+      "shim_dispatch_skip_while_class_univ",
+      "shim_dispatch_skip_until_class_univ",
       "shim_dispatch_needles_fixed",
       "shim_dispatch_needles_slice",
       "shim_dispatch_classes_custom",
@@ -135,6 +142,34 @@ macro_rules! shims {
           )),
         )*
         Answer::code(shim_dispatch_http_header_loop(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_skip_ascii(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_skip_tchar(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_skip_field_content(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_skip_while_class_shim(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_skip_until_class_shim(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_skip_while_class_univ(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_skip_until_class_univ(
           ::std::hint::black_box(tier),
           ::std::hint::black_box(input),
         )),
@@ -310,6 +345,83 @@ impl WithTier for DispatchHttpHeaderLoop<'_> {
   }
 }
 
+struct DispatchSkipAscii<'a>(&'a [u8]);
+
+impl WithTier for DispatchSkipAscii<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    scan.skip_ascii(self.0)
+  }
+}
+
+struct DispatchSkipTchar<'a>(&'a [u8]);
+
+impl WithTier for DispatchSkipTchar<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    scan.skip_tchar(self.0)
+  }
+}
+
+struct DispatchSkipFieldContent<'a>(&'a [u8]);
+
+impl WithTier for DispatchSkipFieldContent<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    scan.skip_field_content(self.0)
+  }
+}
+
+struct DispatchSkipWhileClassShim<'a>(&'a [u8]);
+
+impl WithTier for DispatchSkipWhileClassShim<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    scan.skip_while_class::<ShimClass>(self.0)
+  }
+}
+
+struct DispatchSkipUntilClassShim<'a>(&'a [u8]);
+
+impl WithTier for DispatchSkipUntilClassShim<'_> {
+  type Output = Option<usize>;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> Option<usize> {
+    scan.skip_until_class::<ShimClass>(self.0)
+  }
+}
+
+struct DispatchSkipWhileClassUniv<'a>(&'a [u8]);
+
+impl WithTier for DispatchSkipWhileClassUniv<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    scan.skip_while_class::<UniversalClass>(self.0)
+  }
+}
+
+struct DispatchSkipUntilClassUniv<'a>(&'a [u8]);
+
+impl WithTier for DispatchSkipUntilClassUniv<'_> {
+  type Output = Option<usize>;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> Option<usize> {
+    scan.skip_until_class::<UniversalClass>(self.0)
+  }
+}
+
 struct DispatchNeedlesFixed<'a>(&'a [u8]);
 
 impl WithTier for DispatchNeedlesFixed<'_> {
@@ -424,6 +536,48 @@ impl WithTier for DispatchClassesAsciiExt<'_> {
 shim! {
   fn shim_dispatch_http_header_loop(tier: Tier, input: &[u8]) -> usize {
     tier.dispatch(DispatchHttpHeaderLoop(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_ascii(tier: Tier, input: &[u8]) -> usize {
+    tier.dispatch(DispatchSkipAscii(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_tchar(tier: Tier, input: &[u8]) -> usize {
+    tier.dispatch(DispatchSkipTchar(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_field_content(tier: Tier, input: &[u8]) -> usize {
+    tier.dispatch(DispatchSkipFieldContent(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_while_class_shim(tier: Tier, input: &[u8]) -> usize {
+    tier.dispatch(DispatchSkipWhileClassShim(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_until_class_shim(tier: Tier, input: &[u8]) -> Option<usize> {
+    tier.dispatch(DispatchSkipUntilClassShim(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_while_class_univ(tier: Tier, input: &[u8]) -> usize {
+    tier.dispatch(DispatchSkipWhileClassUniv(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_until_class_univ(tier: Tier, input: &[u8]) -> Option<usize> {
+    tier.dispatch(DispatchSkipUntilClassUniv(input))
   }
 }
 
