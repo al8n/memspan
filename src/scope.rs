@@ -529,12 +529,7 @@ fn sse2_skip_until_inline<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
 #[target_feature(enable = "sse2")]
 fn sse2_skip_until_16_31<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
   if !crate::needles::fixed_count(&needles) {
-    return crate::skip::cold_run(|| {
-      // SAFETY: `target_feature = "sse2"` holds for the entire build,
-      // `cold_run` invokes the closure synchronously, and `sse2::skip_until`
-      // carries `#[target_feature(enable = "sse2")]`.
-      unsafe { sse2::skip_until(input, crate::needles::ColdNeedles(needles)) }
-    });
+    return cold_sse2_skip_until(input, crate::needles::ColdNeedles(needles));
   }
   let set = NeedleSet::of(&needles);
   if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some() || set.bytes().len() > 8 {
@@ -604,12 +599,7 @@ fn sse2_skip_while_inline<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
 #[target_feature(enable = "sse2")]
 fn sse2_skip_while_16_31<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
   if !crate::needles::fixed_count(&needles) {
-    return crate::skip::cold_run(|| {
-      // SAFETY: `target_feature = "sse2"` holds for the entire build,
-      // `cold_run` invokes the closure synchronously, and `sse2::skip_while`
-      // carries `#[target_feature(enable = "sse2")]`.
-      unsafe { sse2::skip_while(input, crate::needles::ColdNeedles(needles)) }
-    });
+    return cold_sse2_skip_while(input, crate::needles::ColdNeedles(needles));
   }
   let set = NeedleSet::of(&needles);
   if crate::skip::NEEDLE_PROBE_OVERRIDE.is_some() || set.bytes().len() > 8 {
