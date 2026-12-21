@@ -2539,6 +2539,18 @@ impl Scanner for tokens::NeonScanner {
   }
 
   #[inline(always)]
+  fn skip_field_content(self, input: &[u8]) -> usize {
+    if input.len() < 16 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return crate::skip::prefix_len_field_content(input);
+    }
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+    neon::skip_field_content(input)
+  }
+
+  #[inline(always)]
   fn count_matches<Nd: Needles>(self, input: &[u8], needles: Nd) -> usize {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);

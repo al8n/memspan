@@ -1,6 +1,8 @@
+#[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+use crate::class::FieldContent;
 use crate::{
   ClassSpec, Needles, Tier,
-  class::{FieldContent, Tchar},
+  class::Tchar,
   needles::{NeedleSet, OrNonAscii},
   tier::Proven,
 };
@@ -210,6 +212,18 @@ pub(crate) fn prefix_len_ascii_graphic(input: &[u8]) -> usize {
 #[inline(always)]
 pub(crate) fn prefix_len_ascii_control(input: &[u8]) -> usize {
   prefix_len_by(input, is_ascii_control)
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn is_field_content(byte: u8) -> bool {
+  (byte >= 0x20 && byte != 0x7F) || byte == b'\t'
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+pub(crate) fn prefix_len_field_content(input: &[u8]) -> usize {
+  prefix_len_by(input, is_field_content)
 }
 
 // ── probe width ──────────────────────────────────────────────────────────────
@@ -2551,6 +2565,24 @@ pub fn skip_tchar_with(tier: Tier, input: &[u8]) -> usize {
   skip_while_class_with::<Tchar>(tier, input)
 }
 
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[inline(always)]
+fn skip_field_content_neon_from(tier: impl FnOnce() -> Proven, input: &[u8]) -> usize {
+  if input.len() < 16 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    return prefix_len_field_content(input);
+  }
+  if tier().neon() {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+    return neon::skip_field_content(input);
+  }
+  #[cfg(memspan_tier_probe)]
+  crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+  prefix_len_field_content(input)
+}
+
 /// Returns the length of the leading run of RFC 9110 section 5.5 field-content
 /// bytes: HTAB, SP, VCHAR and obs-text. The run ends at the first other
 /// control byte, CR and LF included.
@@ -2558,13 +2590,27 @@ pub fn skip_tchar_with(tier: Tier, input: &[u8]) -> usize {
 /// Runs at [`Tier::current`]; [`skip_field_content_with`] takes the tier.
 #[inline(always)]
 pub fn skip_field_content(input: &[u8]) -> usize {
-  skip_while_class::<FieldContent>(input)
+  #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+  {
+    skip_field_content_neon_from(Proven::current, input)
+  }
+  #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+  {
+    skip_while_class::<FieldContent>(input)
+  }
 }
 
 /// [`skip_field_content`] at an explicit [`Tier`].
 #[inline(always)]
 pub fn skip_field_content_with(tier: Tier, input: &[u8]) -> usize {
-  skip_while_class_with::<FieldContent>(tier, input)
+  #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+  {
+    skip_field_content_neon_from(move || tier.proven(), input)
+  }
+  #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+  {
+    skip_while_class_with::<FieldContent>(tier, input)
+  }
 }
 
 /// Returns the number of bytes in `input` that match any of `needles`.

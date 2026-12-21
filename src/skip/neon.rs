@@ -295,6 +295,124 @@ fn ascii_control_mask(chunk: uint8x16_t) -> uint8x16_t {
   vorrq_u8(ctrl, del)
 }
 
+/// Returns `0xFF` in lanes whose byte is NOT RFC 9110 §5.5 field-content
+/// (`0x00..=0x08`, `0x0A..=0x1F`, `0x7F`), and `0x00` in valid lanes
+/// (`0x09`, `0x20..=0x7E`, `0x80..=0xFF`).
+///
+/// Computes `(v < 0x20 & v != 0x09) | (v == 0x7F)` in five pure-ALU NEON
+/// instructions with depth 3 and zero table loads. Because `0x09 < 0x20`,
+/// `eq09` is a lane-wise subset of `lt20`, so `vsubq_u8(lt20, eq09)` clears
+/// HTAB identically to a bit-clear (`0xFF - 0xFF = 0x00`, `0xFF - 0x00 = 0xFF`,
+/// `0x00 - 0x00 = 0x00`).
+#[inline(always)]
+fn field_content_bad_mask(chunk: uint8x16_t) -> uint8x16_t {
+  let lt20 = vcltq_u8(chunk, vdupq_n_u8(0x20));
+  let eq09 = vceqq_u8(chunk, vdupq_n_u8(0x09));
+  let eq7f = vceqq_u8(chunk, vdupq_n_u8(0x7F));
+  let ctrl_no_tab = vsubq_u8(lt20, eq09);
+  vorrq_u8(ctrl_no_tab, eq7f)
+}
+
+/// Aligned 4×-unrolled NEON tail for [`skip_field_content`] once the first
+/// four 16-byte chunks (`0..64`) have all verified valid (`input.len() >= 80`).
+///
+/// Marked `#[cold] #[inline]` (not `#[inline(never)]`) so hot HTTP header
+/// loops keep the compact 4-chunk inline fast path without register spills
+/// while each codegen unit retains an internal copy for link-time `no_panic`
+/// proofs.
+#[cold]
+#[inline]
+#[cfg(target_feature = "neon")]
+fn skip_field_content_long(input: &[u8]) -> usize {
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  // Caller verified `input[..64]` has no bad bytes and `len >= 80`, so
+  // stepping back `base_addr & 15` (0..=15) from 64 lands 16-byte aligned
+  // at offset `49..=64` whose overlap with `0..64` is already verified valid.
+  let aligned_off = (4 * NEON_CHUNK_SIZE).wrapping_sub(base_addr & (NEON_CHUNK_SIZE - 1));
+  let Some(aligned) = input.get(aligned_off..) else {
+    return super::cold_prefix_len_with(input, super::prefix_len_field_content);
+  };
+  let (chunks, tail) = aligned.as_chunks::<NEON_CHUNK_SIZE>();
+  let (quads, rem) = chunks.as_chunks::<4>();
+  for [b0, b1, b2, b3] in quads {
+    let m0 = field_content_bad_mask(load_chunk(b0));
+    let m1 = field_content_bad_mask(load_chunk(b1));
+    let m2 = field_content_bad_mask(load_chunk(b2));
+    let m3 = field_content_bad_mask(load_chunk(b3));
+    if any_nonzero(vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3))) {
+      let k0 = nibble_mask(m0);
+      if k0 != 0 {
+        return b0.as_ptr().addr().wrapping_sub(base_addr) + (k0.trailing_zeros() >> 2) as usize;
+      }
+      let k1 = nibble_mask(m1);
+      if k1 != 0 {
+        return b1.as_ptr().addr().wrapping_sub(base_addr) + (k1.trailing_zeros() >> 2) as usize;
+      }
+      let k2 = nibble_mask(m2);
+      if k2 != 0 {
+        return b2.as_ptr().addr().wrapping_sub(base_addr) + (k2.trailing_zeros() >> 2) as usize;
+      }
+      let k3 = nibble_mask(m3);
+      return b3.as_ptr().addr().wrapping_sub(base_addr) + (k3.trailing_zeros() >> 2) as usize;
+    }
+  }
+  for b in rem {
+    let bad = nibble_mask(field_content_bad_mask(load_chunk(b)));
+    if bad != 0 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + (bad.trailing_zeros() >> 2) as usize;
+    }
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_field_content);
+    };
+    let bad = nibble_mask(field_content_bad_mask(load_chunk(last)));
+    if bad != 0 {
+      return len.wrapping_sub(NEON_CHUNK_SIZE) + (bad.trailing_zeros() >> 2) as usize;
+    }
+  }
+  len
+}
+
+/// Dedicated 5-op NEON arithmetic scanner for RFC 9110 §5.5 field-content
+/// (`0x09 | 0x20..=0x7E | 0x80..=0xFF`).
+///
+/// Scans up to four 16-byte chunks inline (`0..64`) with a safe overlapping
+/// 16-byte tail for `16..80` bytes, avoiding speculative 4× quad over-work
+/// on typical HTTP header values while handing runs past 64 bytes to the
+/// aligned 4×-unrolled [`skip_field_content_long`] tail.
+#[inline(always)]
+#[cfg(target_feature = "neon")]
+pub(crate) fn skip_field_content(input: &[u8]) -> usize {
+  let len = input.len();
+  if len < NEON_CHUNK_SIZE {
+    return super::prefix_len_field_content(input);
+  }
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<NEON_CHUNK_SIZE>();
+  let fast_chunks = chunks.get(..4).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bad = nibble_mask(field_content_bad_mask(load_chunk(b)));
+    if bad != 0 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + (bad.trailing_zeros() >> 2) as usize;
+    }
+  }
+  if chunks.len() > 4 {
+    return skip_field_content_long(input);
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_field_content);
+    };
+    let bad = nibble_mask(field_content_bad_mask(load_chunk(last)));
+    if bad != 0 {
+      return len.wrapping_sub(NEON_CHUNK_SIZE) + (bad.trailing_zeros() >> 2) as usize;
+    }
+  }
+  len
+}
+
 #[inline(always)]
 fn first_non_ascii_lane(c: uint8x16_t) -> usize {
   (nibble_mask(non_ascii_mask(c)).trailing_zeros() / 4) as usize
@@ -1439,5 +1557,28 @@ mod tests {
     assert_eq!(r, 3);
     let r = skip_while(b"zzz", *b"ab");
     assert_eq!(r, 0);
+  }
+
+  #[test]
+  fn skip_field_content_short_input_defensive() {
+    assert_eq!(skip_field_content(b""), 0);
+    assert_eq!(skip_field_content(b"a\t ~\x80\xff"), 6);
+    assert_eq!(skip_field_content(b"ok\r\n"), 2);
+    assert_eq!(skip_field_content(b"ok\x7f!"), 2);
+    assert_eq!(skip_field_content(b"\x00ok"), 0);
+  }
+
+  #[test]
+  fn field_content_bad_mask_all_256_bytes() {
+    let is_valid = |b: u8| matches!(b, b'\t' | 0x20..=0x7E | 0x80..=0xFF);
+    for block in 0..16usize {
+      let chunk: [u8; 16] = core::array::from_fn(|lane| (block * 16 + lane) as u8);
+      let mask = nibble_mask(field_content_bad_mask(load_chunk(&chunk)));
+      for (lane, &b) in chunk.iter().enumerate() {
+        let nibble = (mask >> (lane * 4)) & 0xF;
+        let expected = if is_valid(b) { 0x0 } else { 0xF };
+        assert_eq!(nibble, expected, "byte 0x{b:02x} in lane {lane}");
+      }
+    }
   }
 }
