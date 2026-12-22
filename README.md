@@ -17,8 +17,6 @@ SIMD-accelerated byte-class scanning for lexers and parsers.
 
 [<img alt="Discord" src="https://img.shields.io/discord/835936528140206122?style=for-the-badge&logo=discord&logoColor=white&label=Discord&color=7289da" height="22">][discord]
 
-English | [简体中文][zh-cn-url]
-
 </div>
 
 ## Quick start
@@ -43,7 +41,7 @@ available SIMD backend at runtime:
 
 | Architecture | Dispatch order |
 |---|---|
-| x86\_64 | AVX-512 (Ice Lake class) → AVX2 → SSE2 → scalar (scalar only without `sse2`, e.g. `x86_64-unknown-none`) |
+| x86\_64 | AVX-512 (Ice Lake set) → AVX2 (x86-64-v3) → SSE2 → scalar (see `Tier::assume_ice_lake` / `Tier::assume_x86_64_v3` for the feature lists; scalar only without `sse2`, e.g. `x86_64-unknown-none`) |
 | x86 | SSE2 → scalar (scalar only without `sse2` at compile time, e.g. i586) |
 | aarch64 | NEON → scalar (scalar only without `neon` at compile time, e.g. `aarch64-unknown-none-softfloat`) |
 | wasm32 | SIMD128 → scalar |
@@ -53,14 +51,14 @@ available SIMD backend at runtime:
 
 ```toml
 [dependencies]
-memspan = "0.1"
+memspan = "0.2"
 ```
 
 For `no_std` without an allocator:
 
 ```toml
 [dependencies]
-memspan = { version = "0.1", default-features = false }
+memspan = { version = "0.2", default-features = false }
 ```
 
 ## Built-in classes
@@ -92,7 +90,9 @@ All class functions return the byte length of the longest matching prefix.
 `skip_while`, `skip_until`, `skip_until_or_non_ascii`, `count_matches`, and
 `find_last` accept any [`Needles`] value — a single `u8`, a fixed-size array
 `[u8; N]`, or a `&[u8]` slice. `skip_until_or_non_ascii` also stops at the
-first non-ASCII byte, for a lexer that validates UTF-8 where the scan stops:
+first non-ASCII byte, for a lexer that validates UTF-8 where the scan stops.
+`skip_until_pair` finds the first place where two given bytes stand side by
+side, such as a CRLF:
 
 ```rust
 // Skip while any of several bytes match.
@@ -106,6 +106,10 @@ assert_eq!(pos, Some(5));
 // Stop at a needle or at the first non-ASCII byte, whichever comes first.
 let stop = memspan::skip_until_or_non_ascii("ab\u{e9}\"".as_bytes(), *b"\"\\");
 assert_eq!(stop, Some(2));
+
+// Find the first CRLF.
+let crlf = memspan::skip_until_pair(b"Host: a\r\n\r\n", b'\r', b'\n');
+assert_eq!(crlf, Some(7));
 
 // Count every newline in a buffer.
 let lines = memspan::count_matches(b"a\nb\nc\n", b'\n');
@@ -146,13 +150,55 @@ assert_eq!(skip_until_with(Tier::scalar(), b"Host: example.com", b':'), Some(4))
 The other safe constructors are `Tier::scalar()`, which runs on every target,
 `Tier::baseline()`, the highest tier the compile-time target features prove,
 and, under `std`, `Tier::detect()`, which asks the CPU on every call. On
-x86\_64 the `unsafe` `Tier::assume_avx2()` and `Tier::assume_avx512()` skip the
-check: the caller promises that every CPU that runs the scans has the tier's
-features.
+x86\_64 the `unsafe` `Tier::assume_x86_64_v3()` and `Tier::assume_ice_lake()` skip the
+check: the caller promises that the tier's features are there on every CPU that
+runs a scan at that tier, a `Tier::dispatch` on it, or a `Scanner` it handed out.
 
-The AVX-512 tier needs the Ice Lake set: AVX2, AVX-512F, AVX-512BW and
-AVX-512VBMI2. The earlier AVX-512 CPUs, which lower their clock under 512-bit
-work (Skylake-SP, Cascade Lake), run the AVX2 tier.
+The AVX2 tier requires the `x86-64-v3` feature set and the AVX-512 tier requires
+the full Ice Lake feature set; see `Tier::assume_x86_64_v3` and
+`Tier::assume_ice_lake` for the exact lists. Older x86\_64 CPUs lacking any
+`x86-64-v3` feature run the SSE2 tier, and earlier AVX-512 CPUs (Skylake-SP,
+Cascade Lake) run the AVX2 tier.
+
+### Enter-once SIMD dispatch
+
+Multi-call parser loops (such as scanning every header line in an HTTP request)
+can enter the active tier's `#[target_feature]` region **once** through
+`Tier::dispatch` (or `memspan::dispatch`) and `WithTier`, without any `unsafe`
+in caller code. Mark `WithTier::call` (and hot inner scan helpers)
+`#[inline(always)]` so LLVM compiles the entire loop inside one SIMD region,
+with one tier check. The common scans then run without a call, which the docs of
+`Scanner` list, and LLVM can keep constant tables in registers across them:
+
+```rust
+use memspan::{Scanner, Tier, WithTier};
+
+struct HeaderCounter<'a>(&'a [u8]);
+
+impl WithTier for HeaderCounter<'_> {
+    type Output = usize;
+
+    #[inline(always)]
+    fn call<S: Scanner>(self, scan: S) -> usize {
+        let mut rest = self.0;
+        let mut lines = 0;
+        while !rest.is_empty() {
+            let name = scan.skip_tchar(rest);
+            let Some(after_name) = rest.get(name..) else { break };
+            let Some(after_colon) = after_name.strip_prefix(b":") else { break };
+            let val = scan.skip_field_content(after_colon);
+            lines += 1;
+            let Some(tail) = after_colon.get(val..) else { break };
+            let nl = scan.skip_until_newline(tail);
+            rest = tail.get(nl.saturating_add(1)..).unwrap_or(&[]);
+        }
+        lines
+    }
+}
+
+let head = b"Host: example.com\r\nAccept: */*\r\n";
+assert_eq!(Tier::current().dispatch(HeaderCounter(head)), 2);
+```
 
 ## Byte classes
 
@@ -160,7 +206,11 @@ A class is a type that implements `ClassSpec`. Its `CLASS` is a `Class`: some
 single bytes and some inclusive ranges, built by `Class::new`, which returns
 `None` for a range whose low end is above its high end, so the `match` below
 fails the build on one. Because the class is a type, each scan's kernels are
-compiled for it, and its compares become constants.
+compiled for it: small classes compile into constant-folded compares and range
+checks, while larger classes (such as `tchar` and `field_content`) compile into
+nibble-table lookup kernels on AVX-512, AVX2 (including 16–31 byte inputs via
+128-bit `x86-64-v3`), NEON, and WASM SIMD128, and a 256-bit bitmap in scalar
+and SSE2 paths.
 
 `skip_while_class::<C>` returns the length of the leading run of bytes in `C`,
 and `skip_until_class::<C>` the index of the first byte in `C`:
@@ -334,5 +384,4 @@ Copyright (c) 2026 Al Liu.
 [doc-url]: https://docs.rs/memspan
 [crates-url]: https://crates.io/crates/memspan
 [codecov-url]: https://app.codecov.io/gh/al8n/memspan/
-[zh-cn-url]: https://github.com/al8n/memspan/tree/main/README-zh_CN.md
 [discord]: https://discord.gg/PwzU6zVzy5

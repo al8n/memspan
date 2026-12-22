@@ -1,6 +1,6 @@
 [package]
 name = "memspan"
-version = "0.1.3"
+version = "0.2.0"
 edition = "2024"
 repository = "https://github.com/al8n/memspan"
 homepage = "https://github.com/al8n/memspan"
@@ -102,19 +102,22 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   # Test-only defect: a one-byte read past the end of `skip_until`'s input,
   # which CI's memory gates must each report. Unset in every shipped build.
   'cfg(memspan_canary_overread)',
-  # Measurement hook for `.github/workflows/probe-sweep.yml`: overrides each
-  # backend's scalar-probe width so the workflow can time a sweep. Unset in
-  # every shipped build.
+  # Measurement hooks for sweeps: override probe widths and table cost bars.
+  # Unset in every shipped build (`ci/check_probe_override.py` enforces this).
   'cfg(memspan_class_probe, values("4", "8", "16", "32", "64"))',
+  'cfg(memspan_needle_probe, values("0", "4", "8", "16", "32", "64"))',
+  'cfg(memspan_table_probe, values("0", "4", "8", "16", "32", "64"))',
+  'cfg(memspan_table_min, values("0", "3", "4", "5", "6", "7", "8", "255"))',
 ] }
 
 [lints.clippy]
 undocumented_unsafe_blocks = "deny"
 
-# `no-panic-shims/` is unpublished: the `#[no_panic]` shims CI's `no-panic` job
-# links in release. A member, so `cargo fmt --all` formats it and it shares the
-# lock file and target directory. A command at the root without `-p` or
-# `--workspace` still selects memspan alone, and `cargo package` leaves the
-# member's directory out of memspan's archive.
+# `no-panic-shims/` and `exit-test/` are unpublished: the `#[no_panic]` shims
+# CI's `no-panic` job links in release, and the exit-test timing harness.
+# Members, so `cargo fmt --all` formats them and they share the lock file and
+# target directory. They are never built by a root command without `-p` or
+# `--workspace`, `cargo package` leaves their directories out of memspan's
+# archive.
 [workspace]
-members = ["no-panic-shims"]
+members = ["no-panic-shims", "exit-test"]
