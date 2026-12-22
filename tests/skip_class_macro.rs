@@ -20,6 +20,14 @@ memspan::skip_class! {
   );
 }
 
+memspan::skip_class! {
+  /// Nine distinct high-nibble rows (including high-bit 0x88) — exercises the
+  /// `TableForm::Universal` nibble-table path across every SIMD tier.
+  pub fn skip_nine_rows(
+    bytes = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+  );
+}
+
 fn assert_byte_table<F, P>(skip_fn: F, pred: P, name: &str)
 where
   F: Fn(&[u8]) -> usize,
@@ -198,6 +206,36 @@ fn generated_whitespace_matches_builtin() {
         memspan::skip::skip_whitespace(&input),
         "len={len}, offset={offset}"
       );
+    }
+  }
+}
+
+#[test]
+fn nine_rows_universal_byte_table_and_boundaries() {
+  const MEMBERS: [u8; 9] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+  assert_byte_table(skip_nine_rows, |b| MEMBERS.contains(&b), "skip_nine_rows");
+
+  let lens: &[usize] = if cfg!(miri) {
+    &[0, 1, 15, 16, 17, 31, 32, 33, 64, 65, 129, 260]
+  } else {
+    &[
+      0, 1, 15, 16, 17, 24, 31, 32, 33, 63, 64, 65, 128, 129, 256, 260, 325,
+    ]
+  };
+  for &len in lens {
+    let mut input: Vec<u8> = (0..len).map(|i| MEMBERS[i % MEMBERS.len()]).collect();
+    assert_eq!(skip_nine_rows(&input), len, "all-match len={len}");
+    for miss_pos in [0usize, len / 2, len.saturating_sub(1)] {
+      if miss_pos < len {
+        let saved = input[miss_pos];
+        input[miss_pos] = 0x89;
+        assert_eq!(
+          skip_nine_rows(&input),
+          miss_pos,
+          "len={len}, miss_pos={miss_pos}"
+        );
+        input[miss_pos] = saved;
+      }
     }
   }
 }

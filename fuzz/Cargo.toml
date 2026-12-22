@@ -50,5 +50,12 @@ test = false
 doc = false
 bench = false
 
+[[bin]]
+name = "skip_until_pair"
+path = "fuzz_targets/skip_until_pair.rs"
+test = false
+doc = false
+bench = false
+
 # Standalone: a workspace of its own, so no build of memspan compiles it.
 [workspace]

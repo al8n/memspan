@@ -18,9 +18,21 @@ memspan::skip_class! {
   );
 }
 
+memspan::skip_class! {
+  /// Nine distinct high-nibble rows (`TableForm::Universal`).
+  fn skip_nine_rows(
+    bytes = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88],
+  );
+}
+
 /// `tchar`, spelt out independently of the class above.
 fn is_tchar(byte: u8) -> bool {
   byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&byte)
+}
+
+/// The `NineRows` class, spelt out independently.
+fn is_nine_rows(byte: u8) -> bool {
+  matches!(byte, 0x00 | 0x11 | 0x22 | 0x33 | 0x44 | 0x55 | 0x66 | 0x77 | 0x88)
 }
 
 /// The definition, as a plain scan.
@@ -31,8 +43,16 @@ fn oracle(haystack: &[u8]) -> usize {
     .unwrap_or(haystack.len())
 }
 
+fn oracle_nine_rows(haystack: &[u8]) -> usize {
+  haystack
+    .iter()
+    .position(|&byte| !is_nine_rows(byte))
+    .unwrap_or(haystack.len())
+}
+
 fuzz_target!(|data: &[u8]| {
   let haystack: Box<[u8]> = data.to_vec().into_boxed_slice();
 
   assert_eq!(skip_tchar(&haystack), oracle(&haystack));
+  assert_eq!(skip_nine_rows(&haystack), oracle_nine_rows(&haystack));
 });
