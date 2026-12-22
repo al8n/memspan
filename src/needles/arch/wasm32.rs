@@ -50,20 +50,13 @@ pub(in crate::needles) fn eq_any_mask_const_simd128<const N: usize>(
   }
 }
 
-/// Returns a `v128` where each byte lane is `0xFF` if the byte in `chunk` is not
-/// ASCII (`0x80..=0xFF`), or `0x00` otherwise.
+/// The SIMD128 mask of `needles` over `chunk`: bit 7 of each byte lane is `1`
+/// if that byte is a needle (or is non-ASCII when `set.non_ascii()` holds), and
+/// `0` otherwise.
 ///
-/// The non-ASCII bytes are exactly the lanes that are negative as `i8`, so one
-/// signed compare against zero (`i8x16.lt_s`) is the whole test.
-#[inline(always)]
-pub(in crate::needles) fn high_bit_mask(chunk: v128) -> v128 {
-  i8x16_lt(chunk, i8x16_splat(0))
-}
-
-/// The SIMD128 mask of `needles` over `chunk`: `0xFF` in each lane whose byte
-/// is a needle, and in each non-ASCII lane when the set says so; `0x00`
-/// elsewhere.
-///
+/// Callers combine masks only with bitwise operations and extract them via
+/// `i8x16_bitmask`, which reads bit 7 of each byte lane; ORing `chunk` directly
+/// avoids a signed compare against zero when `set.non_ascii()` holds.
 /// `#[inline(always)]` so that it inlines into the kernel that calls it once
 /// per chunk, leaving no call in the vector loop.
 #[inline(always)]
@@ -81,7 +74,7 @@ pub(crate) fn eq_any_mask_simd128(set: NeedleSet<'_>, chunk: v128) -> v128 {
     many => eq_any_mask_dynamic_simd128(chunk, many),
   };
   if set.non_ascii() {
-    v128_or(mask, high_bit_mask(chunk))
+    v128_or(mask, chunk)
   } else {
     mask
   }
