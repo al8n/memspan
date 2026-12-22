@@ -1147,3 +1147,103 @@ where
     len
   }
 }
+
+/// Finds the lowest index `i` with `i + 1 < input.len()` such that
+/// `input[i] == first && input[i + 1] == second`.
+#[inline(always)]
+pub(crate) fn skip_until_pair(input: &[u8], first: u8, second: u8) -> Option<usize> {
+  let len = input.len();
+  if len <= CHUNK {
+    return super::scalar_skip_until_pair(input, first, second);
+  }
+  let n = len - 1;
+  let (Some(a), Some(b)) = (input.get(..n), input.get(1..)) else {
+    return super::cold_find_pair(input, first, second);
+  };
+  let s0 = u8x16_splat(first);
+  let s1 = u8x16_splat(second);
+
+  let (Some(a_first), Some(b_first)) = (a.first_chunk::<CHUNK>(), b.first_chunk::<CHUNK>()) else {
+    return super::cold_find_pair(input, first, second);
+  };
+  let bits = bitmask(v128_and(
+    u8x16_eq(load_chunk(a_first), s0),
+    u8x16_eq(load_chunk(b_first), s1),
+  ));
+  if bits != 0 {
+    return Some(bits.trailing_zeros() as usize);
+  }
+  if n == CHUNK {
+    return None;
+  }
+  if n <= 2 * CHUNK {
+    let (Some(a_last), Some(b_last)) = (a.last_chunk::<CHUNK>(), b.last_chunk::<CHUNK>()) else {
+      return super::cold_find_pair(input, first, second);
+    };
+    let bits = bitmask(v128_and(
+      u8x16_eq(load_chunk(a_last), s0),
+      u8x16_eq(load_chunk(b_last), s1),
+    ));
+    return if bits != 0 {
+      Some((n - CHUNK) + bits.trailing_zeros() as usize)
+    } else {
+      None
+    };
+  }
+
+  let base_addr = input.as_ptr().addr();
+  let align_off = CHUNK - (base_addr & (CHUNK - 1));
+  let (Some(a_aligned), Some(b_aligned)) = (a.get(align_off..), b.get(align_off..)) else {
+    return super::cold_find_pair(input, first, second);
+  };
+  let (a_chunks, a_tail) = a_aligned.as_chunks::<CHUNK>();
+  let (b_chunks, _) = b_aligned.as_chunks::<CHUNK>();
+  let (a_quads, a_rem) = a_chunks.as_chunks::<4>();
+  let (b_quads, b_rem) = b_chunks.as_chunks::<4>();
+  for ([a0, a1, a2, a3], [b0, b1, b2, b3]) in a_quads.iter().zip(b_quads.iter()) {
+    let m0 = v128_and(u8x16_eq(load_chunk(a0), s0), u8x16_eq(load_chunk(b0), s1));
+    let m1 = v128_and(u8x16_eq(load_chunk(a1), s0), u8x16_eq(load_chunk(b1), s1));
+    let m2 = v128_and(u8x16_eq(load_chunk(a2), s0), u8x16_eq(load_chunk(b2), s1));
+    let m3 = v128_and(u8x16_eq(load_chunk(a3), s0), u8x16_eq(load_chunk(b3), s1));
+    if bitmask(v128_or(v128_or(m0, m1), v128_or(m2, m3))) != 0 {
+      let k0 = bitmask(m0);
+      if k0 != 0 {
+        return Some(a0.as_ptr().addr().wrapping_sub(base_addr) + k0.trailing_zeros() as usize);
+      }
+      let k1 = bitmask(m1);
+      if k1 != 0 {
+        return Some(a1.as_ptr().addr().wrapping_sub(base_addr) + k1.trailing_zeros() as usize);
+      }
+      let k2 = bitmask(m2);
+      if k2 != 0 {
+        return Some(a2.as_ptr().addr().wrapping_sub(base_addr) + k2.trailing_zeros() as usize);
+      }
+      let k3 = bitmask(m3);
+      return Some(a3.as_ptr().addr().wrapping_sub(base_addr) + k3.trailing_zeros() as usize);
+    }
+  }
+
+  for (ac, bc) in a_rem.iter().zip(b_rem.iter()) {
+    let bits = bitmask(v128_and(
+      u8x16_eq(load_chunk(ac), s0),
+      u8x16_eq(load_chunk(bc), s1),
+    ));
+    if bits != 0 {
+      return Some(ac.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+    }
+  }
+
+  if !a_tail.is_empty() {
+    let (Some(a_last), Some(b_last)) = (a.last_chunk::<CHUNK>(), b.last_chunk::<CHUNK>()) else {
+      return super::cold_find_pair(input, first, second);
+    };
+    let bits = bitmask(v128_and(
+      u8x16_eq(load_chunk(a_last), s0),
+      u8x16_eq(load_chunk(b_last), s1),
+    ));
+    if bits != 0 {
+      return Some((n - CHUNK) + bits.trailing_zeros() as usize);
+    }
+  }
+  None
+}

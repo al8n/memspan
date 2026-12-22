@@ -100,6 +100,15 @@ mod probe {
       },
     },
     Scan {
+      name: "skip_until_pair",
+      run: |len| {
+        assert_eq!(
+          memspan::skip_until_pair(&run_of(b'a', len), b'\r', b'\n'),
+          None
+        );
+      },
+    },
+    Scan {
       name: "skip_until_or_non_ascii",
       run: |len| {
         assert_eq!(
@@ -348,6 +357,7 @@ mod probe {
         assert_eq!(scan.skip_until(&run_of(b'a', len), b'z'), None);
         assert_eq!(scan.skip_until(&run_of(b'a', len), *b"wxyz"), None);
         assert_eq!(scan.skip_until(&run_of(b'a', len), needles), None);
+        assert_eq!(scan.skip_until_pair(&run_of(b'a', len), b'\r', b'\n'), None);
         assert_eq!(scan.skip_until_or_non_ascii(&run_of(b'a', len), b'"'), None);
         assert_eq!(scan.skip_until_newline(&run_of(b'a', len)), len);
         assert!(!scan.contains_any(&run_of(b'a', len), b'z'));

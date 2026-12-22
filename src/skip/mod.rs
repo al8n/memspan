@@ -501,7 +501,72 @@ pub(crate) fn scalar_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Optio
   needles.tail_find(input)
 }
 
+/// Scalar byte-pair loop: returns the lowest `i` with `i + 1 < input.len()`
+/// where `input[i] == first && input[i + 1] == second`, or `None`.
+#[inline(always)]
+pub(crate) fn find_pair_scalar(input: &[u8], first: u8, second: u8) -> Option<usize> {
+  let Some(next) = input.get(1..) else {
+    return None;
+  };
+  for (i, (&a, &b)) in input.iter().zip(next.iter()).enumerate() {
+    if a == first && b == second {
+      return Some(i);
+    }
+  }
+  None
+}
+
+/// `skip_until_pair`'s answer at the scalar tier, and on a target without a
+/// SIMD tier: 64-bit SWAR on inputs of at least 9 bytes, else a byte loop.
+#[inline(always)]
+pub(crate) fn scalar_skip_until_pair(input: &[u8], first: u8, second: u8) -> Option<usize> {
+  if input.len() >= swar::PAIR_MIN_LEN {
+    return swar::find_pair(input, first, second);
+  }
+  find_pair_scalar(input, first, second)
+}
+
 // ── x86/x86_64 dispatch helpers ──────────────────────────────────────────────
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+fn dispatch_skip_until_pair_x86(p: Proven, input: &[u8], first: u8, second: u8) -> Option<usize> {
+  #[cfg(target_arch = "x86_64")]
+  {
+    if p.avx512() && input.len() >= 65 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+      // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof (`Proven`),
+      // and that tier proves the Ice Lake set, the features this kernel is
+      // compiled with (`Tier`'s invariant).
+      return unsafe { avx512::skip_until_pair(input, first, second) };
+    }
+    if p.avx2() && input.len() >= 33 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+      // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's proof,
+      // and both prove the x86-64-v3 set, the features this kernel is compiled
+      // with (`Tier`'s invariant).
+      return unsafe { avx2::skip_until_pair(input, first, second) };
+    }
+  }
+  // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
+  // the tier, so inputs that would reach one run the scalar path instead.
+  if !p.sse2() || cfg!(memspan_disable_sse2) {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    return cold_run(|| scalar_skip_until_pair(input, first, second));
+  }
+  #[cfg(memspan_tier_probe)]
+  crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+  // SAFETY: `p.sse2()` holds here, since the scalar arm returned otherwise, and
+  // every tier with SSE2's bit proves SSE2, the feature this kernel is
+  // compiled with (`Tier`'s invariant).
+  unsafe { sse2::skip_until_pair(input, first, second) }
+}
 
 #[cfg(all(
   any(target_arch = "x86", target_arch = "x86_64"),
@@ -698,6 +763,21 @@ pub(crate) fn cold_find_with<F: Fn(&[u8]) -> Option<usize>>(
 #[inline]
 pub(crate) fn cold_tail_find<Nd: Needles>(input: &[u8], needles: &Nd) -> Option<usize> {
   needles.tail_find(input)
+}
+
+/// The `else` arm of a `skip_until_pair` kernel.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+  all(target_arch = "wasm32", target_feature = "simd128"),
+))]
+#[cold]
+#[inline]
+pub(crate) fn cold_find_pair(input: &[u8], first: u8, second: u8) -> Option<usize> {
+  find_pair_scalar(input, first, second)
 }
 
 /// The `else` arm of a `skip_while` kernel.
@@ -1024,6 +1104,117 @@ where
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
       scalar_skip_until(input, needles)
+    }
+  }
+}
+
+/// Returns the lowest index `i` with `i + 1 < input.len()` such that
+/// `input[i] == first && input[i + 1] == second`, or `None`.
+///
+/// Dispatches to AVX-512BW / AVX2 / SSE2 (x86_64), NEON (aarch64), or
+/// WASM SIMD128 (wasm32) depending on what the CPU supports at runtime,
+/// falling back to a 64-bit SWAR loop on inputs of at least 9 bytes and a
+/// byte loop below that.
+///
+/// # Examples
+///
+/// ```
+/// use memspan::skip_until_pair;
+///
+/// assert_eq!(skip_until_pair(b"Host: example.com\r\n", b'\r', b'\n'), Some(17));
+/// assert_eq!(skip_until_pair(b"\r\r\n", b'\r', b'\n'), Some(1));
+/// assert_eq!(skip_until_pair(b"aaa", b'a', b'a'), Some(0));
+/// assert_eq!(skip_until_pair(b"no crlf here\r", b'\r', b'\n'), None);
+/// assert_eq!(skip_until_pair(b"", b'\r', b'\n'), None);
+/// ```
+///
+/// Runs at [`Tier::current`]; [`skip_until_pair_with`] takes the tier.
+#[inline(always)]
+pub fn skip_until_pair(input: &[u8], first: u8, second: u8) -> Option<usize> {
+  skip_until_pair_from::<true, _>(Proven::current, input, first, second)
+}
+
+/// [`skip_until_pair`] at an explicit [`Tier`]: the same answer, from only the
+/// kernels `tier` proves. Take the tier once, with [`Tier::current`], to keep
+/// the CPU detection out of a hot loop.
+#[inline(always)]
+pub fn skip_until_pair_with(tier: Tier, input: &[u8], first: u8, second: u8) -> Option<usize> {
+  skip_until_pair_from::<false, _>(move || tier.proven(), input, first, second)
+}
+
+/// [`skip_until_pair_with`]'s body. It asks for the tier only where a kernel
+/// needs it, past the short-input exit, so [`skip_until_pair`] never consults
+/// [`Tier::current`] for an input that exit answers.
+#[inline(always)]
+fn skip_until_pair_from<const PLAIN: bool, T>(
+  tier: T,
+  input: &[u8],
+  first: u8,
+  second: u8,
+) -> Option<usize>
+where
+  T: FnOnce() -> Proven,
+{
+  cfg_select! {
+    all(target_arch = "aarch64", target_feature = "neon") => {
+      if input.len() < 17 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return scalar_skip_until_pair(input, first, second);
+      }
+      if tier().neon() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+        return neon::skip_until_pair(input, first, second);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      scalar_skip_until_pair(input, first, second)
+    }
+    all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
+      if input.len() < 17 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return scalar_skip_until_pair(input, first, second);
+      }
+      #[cfg(target_arch = "x86_64")]
+      if PLAIN
+        && input.len() < 33
+        && !cfg!(memspan_force_scalar)
+        && !cfg!(memspan_disable_sse2)
+      {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+        // SAFETY: `target_feature = "sse2"` is compile-time enabled on this
+        // target (`x86_64` baseline), and `Tier::current()` is always at least
+        // SSE2 when neither `memspan_force_scalar` nor `memspan_disable_sse2` is set.
+        return unsafe { sse2::skip_until_pair(input, first, second) };
+      }
+      dispatch_skip_until_pair_x86(tier(), input, first, second)
+    }
+    target_arch = "wasm32" => {
+      #[cfg(not(target_feature = "simd128"))]
+      let _ = tier;
+      if input.len() < 17 {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return scalar_skip_until_pair(input, first, second);
+      }
+      #[cfg(target_feature = "simd128")]
+      if tier().simd128() {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+        return simd128::skip_until_pair(input, first, second);
+      }
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      scalar_skip_until_pair(input, first, second)
+    }
+    _ => {
+      let _ = tier;
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      scalar_skip_until_pair(input, first, second)
     }
   }
 }

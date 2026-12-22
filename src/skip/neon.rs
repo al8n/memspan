@@ -1527,6 +1527,126 @@ where
   len
 }
 
+/// Finds the lowest index `i` with `i + 1 < input.len()` such that
+/// `input[i] == first && input[i + 1] == second`.
+#[inline(always)]
+#[cfg(target_feature = "neon")]
+pub(crate) fn skip_until_pair(input: &[u8], first: u8, second: u8) -> Option<usize> {
+  let len = input.len();
+  if len <= NEON_CHUNK_SIZE {
+    return super::scalar_skip_until_pair(input, first, second);
+  }
+  let n = len - 1;
+  let (Some(a), Some(b)) = (input.get(..n), input.get(1..)) else {
+    return super::cold_find_pair(input, first, second);
+  };
+  let s0 = vdupq_n_u8(first);
+  let s1 = vdupq_n_u8(second);
+
+  let (Some(a_first), Some(b_first)) = (
+    a.first_chunk::<NEON_CHUNK_SIZE>(),
+    b.first_chunk::<NEON_CHUNK_SIZE>(),
+  ) else {
+    return super::cold_find_pair(input, first, second);
+  };
+  let bits = nibble_mask(vandq_u8(
+    vceqq_u8(load_chunk(a_first), s0),
+    vceqq_u8(load_chunk(b_first), s1),
+  ));
+  if bits != 0 {
+    return Some((bits.trailing_zeros() >> 2) as usize);
+  }
+  if n == NEON_CHUNK_SIZE {
+    return None;
+  }
+  if n <= 2 * NEON_CHUNK_SIZE {
+    let (Some(a_last), Some(b_last)) = (
+      a.last_chunk::<NEON_CHUNK_SIZE>(),
+      b.last_chunk::<NEON_CHUNK_SIZE>(),
+    ) else {
+      return super::cold_find_pair(input, first, second);
+    };
+    let bits = nibble_mask(vandq_u8(
+      vceqq_u8(load_chunk(a_last), s0),
+      vceqq_u8(load_chunk(b_last), s1),
+    ));
+    return if bits != 0 {
+      Some((n - NEON_CHUNK_SIZE) + (bits.trailing_zeros() >> 2) as usize)
+    } else {
+      None
+    };
+  }
+
+  let base_addr = input.as_ptr().addr();
+  let align_off = NEON_CHUNK_SIZE - (base_addr & (NEON_CHUNK_SIZE - 1));
+  let (Some(a_aligned), Some(b_aligned)) = (a.get(align_off..), b.get(align_off..)) else {
+    return super::cold_find_pair(input, first, second);
+  };
+  let (a_chunks, a_tail) = a_aligned.as_chunks::<NEON_CHUNK_SIZE>();
+  let (b_chunks, _) = b_aligned.as_chunks::<NEON_CHUNK_SIZE>();
+  let (a_quads, a_rem) = a_chunks.as_chunks::<4>();
+  let (b_quads, b_rem) = b_chunks.as_chunks::<4>();
+  for ([a0, a1, a2, a3], [b0, b1, b2, b3]) in a_quads.iter().zip(b_quads.iter()) {
+    let m0 = vandq_u8(vceqq_u8(load_chunk(a0), s0), vceqq_u8(load_chunk(b0), s1));
+    let m1 = vandq_u8(vceqq_u8(load_chunk(a1), s0), vceqq_u8(load_chunk(b1), s1));
+    let m2 = vandq_u8(vceqq_u8(load_chunk(a2), s0), vceqq_u8(load_chunk(b2), s1));
+    let m3 = vandq_u8(vceqq_u8(load_chunk(a3), s0), vceqq_u8(load_chunk(b3), s1));
+    if any_nonzero(vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3))) {
+      let k0 = nibble_mask(m0);
+      if k0 != 0 {
+        return Some(
+          a0.as_ptr().addr().wrapping_sub(base_addr) + (k0.trailing_zeros() >> 2) as usize,
+        );
+      }
+      let k1 = nibble_mask(m1);
+      if k1 != 0 {
+        return Some(
+          a1.as_ptr().addr().wrapping_sub(base_addr) + (k1.trailing_zeros() >> 2) as usize,
+        );
+      }
+      let k2 = nibble_mask(m2);
+      if k2 != 0 {
+        return Some(
+          a2.as_ptr().addr().wrapping_sub(base_addr) + (k2.trailing_zeros() >> 2) as usize,
+        );
+      }
+      let k3 = nibble_mask(m3);
+      return Some(
+        a3.as_ptr().addr().wrapping_sub(base_addr) + (k3.trailing_zeros() >> 2) as usize,
+      );
+    }
+  }
+
+  for (ac, bc) in a_rem.iter().zip(b_rem.iter()) {
+    let bits = nibble_mask(vandq_u8(
+      vceqq_u8(load_chunk(ac), s0),
+      vceqq_u8(load_chunk(bc), s1),
+    ));
+    if bits != 0 {
+      return Some(
+        ac.as_ptr().addr().wrapping_sub(base_addr) + (bits.trailing_zeros() >> 2) as usize,
+      );
+    }
+  }
+
+  if !a_tail.is_empty() {
+    let (Some(a_last), Some(b_last)) = (
+      a.last_chunk::<NEON_CHUNK_SIZE>(),
+      b.last_chunk::<NEON_CHUNK_SIZE>(),
+    ) else {
+      return super::cold_find_pair(input, first, second);
+    };
+    let bits = nibble_mask(vandq_u8(
+      vceqq_u8(load_chunk(a_last), s0),
+      vceqq_u8(load_chunk(b_last), s1),
+    ));
+    if bits != 0 {
+      return Some((n - NEON_CHUNK_SIZE) + (bits.trailing_zeros() >> 2) as usize);
+    }
+  }
+  None
+}
+
 #[cfg(test)]
 #[cfg(target_feature = "neon")]
 mod tests {
@@ -1566,6 +1686,15 @@ mod tests {
     assert_eq!(skip_field_content(b"ok\r\n"), 2);
     assert_eq!(skip_field_content(b"ok\x7f!"), 2);
     assert_eq!(skip_field_content(b"\x00ok"), 0);
+  }
+
+  #[test]
+  fn skip_until_pair_short_input_defensive() {
+    assert_eq!(skip_until_pair(b"", b'\r', b'\n'), None);
+    assert_eq!(skip_until_pair(b"\r", b'\r', b'\n'), None);
+    assert_eq!(skip_until_pair(b"\r\n", b'\r', b'\n'), Some(0));
+    assert_eq!(skip_until_pair(b"0123456789\r\n", b'\r', b'\n'), Some(10));
+    assert_eq!(skip_until_pair(b"0123456789abcdef", b'\r', b'\n'), None);
   }
 
   #[test]

@@ -102,6 +102,8 @@ macro_rules! shims {
       $($(stringify!($needle_shim),)*)*
       $(stringify!($prefix_shim),)*
       $(stringify!($class_shim),)*
+      "shim_skip_until_pair",
+      "shim_dispatch_skip_until_pair",
       "shim_dispatch_http_header_loop",
       "shim_dispatch_skip_ascii",
       "shim_dispatch_skip_tchar",
@@ -141,6 +143,18 @@ macro_rules! shims {
             ::std::hint::black_box(input),
           )),
         )*
+        Answer::code(shim_skip_until_pair(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+          ::std::hint::black_box(b'0'),
+          ::std::hint::black_box(b'1'),
+        )),
+        Answer::code(shim_dispatch_skip_until_pair(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+          ::std::hint::black_box(b'0'),
+          ::std::hint::black_box(b'1'),
+        )),
         Answer::code(shim_dispatch_http_header_loop(
           ::std::hint::black_box(tier),
           ::std::hint::black_box(input),
@@ -530,6 +544,42 @@ impl WithTier for DispatchClassesAsciiExt<'_> {
       .wrapping_add(scan.skip_ascii_graphic(i))
       .wrapping_add(scan.skip_ascii_control(i))
       .wrapping_add(usize::from(scan.tier().kind() == scan.kind()))
+  }
+}
+
+struct DispatchSkipUntilPair<'a> {
+  input: &'a [u8],
+  first: u8,
+  second: u8,
+}
+
+impl WithTier for DispatchSkipUntilPair<'_> {
+  type Output = Option<usize>;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> Option<usize> {
+    scan.skip_until_pair(self.input, self.first, self.second)
+  }
+}
+
+shim! {
+  fn shim_skip_until_pair(tier: Tier, input: &[u8], first: u8, second: u8) -> Option<usize> {
+    memspan::skip_until_pair_with(tier, input, first, second)
+  }
+}
+
+shim! {
+  fn shim_dispatch_skip_until_pair(
+    tier: Tier,
+    input: &[u8],
+    first: u8,
+    second: u8,
+  ) -> Option<usize> {
+    tier.dispatch(DispatchSkipUntilPair {
+      input,
+      first,
+      second,
+    })
   }
 }
 

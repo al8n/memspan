@@ -1319,3 +1319,100 @@ where
   }
   len
 }
+
+/// Finds the lowest index `i` with `i + 1 < input.len()` such that
+/// `input[i] == first && input[i + 1] == second`.
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+pub(crate) fn skip_until_pair(input: &[u8], first: u8, second: u8) -> Option<usize> {
+  let len = input.len();
+  if len <= CHUNK {
+    return super::scalar_skip_until_pair(input, first, second);
+  }
+  let n = len - 1;
+  let (Some(a), Some(b)) = (input.get(..n), input.get(1..)) else {
+    return super::cold_find_pair(input, first, second);
+  };
+  let s0 = _mm256_set1_epi8(first as i8);
+  let s1 = _mm256_set1_epi8(second as i8);
+
+  let (Some(a_first), Some(b_first)) = (a.first_chunk::<CHUNK>(), b.first_chunk::<CHUNK>()) else {
+    return super::cold_find_pair(input, first, second);
+  };
+  let bits = movemask(_mm256_and_si256(
+    _mm256_cmpeq_epi8(load_chunk(a_first), s0),
+    _mm256_cmpeq_epi8(load_chunk(b_first), s1),
+  ));
+  if bits != 0 {
+    return Some(bits.trailing_zeros() as usize);
+  }
+  if n == CHUNK {
+    return None;
+  }
+  if n <= 2 * CHUNK {
+    let (Some(a_last), Some(b_last)) = (a.last_chunk::<CHUNK>(), b.last_chunk::<CHUNK>()) else {
+      return super::cold_find_pair(input, first, second);
+    };
+    let bits = movemask(_mm256_and_si256(
+      _mm256_cmpeq_epi8(load_chunk(a_last), s0),
+      _mm256_cmpeq_epi8(load_chunk(b_last), s1),
+    ));
+    return if bits != 0 {
+      Some((n - CHUNK) + bits.trailing_zeros() as usize)
+    } else {
+      None
+    };
+  }
+
+  let base_addr = input.as_ptr().addr();
+  let align_off = CHUNK - (base_addr & (CHUNK - 1));
+  let (Some(a_aligned), Some(b_aligned)) = (a.get(align_off..), b.get(align_off..)) else {
+    return super::cold_find_pair(input, first, second);
+  };
+  let (a_chunks, a_tail) = a_aligned.as_chunks::<CHUNK>();
+  let (b_chunks, _) = b_aligned.as_chunks::<CHUNK>();
+  let (a_pairs, a_rem) = a_chunks.as_chunks::<2>();
+  let (b_pairs, b_rem) = b_chunks.as_chunks::<2>();
+  for ([a0, a1], [b0, b1]) in a_pairs.iter().zip(b_pairs.iter()) {
+    let m0 = _mm256_and_si256(
+      _mm256_cmpeq_epi8(load_chunk(a0), s0),
+      _mm256_cmpeq_epi8(load_chunk(b0), s1),
+    );
+    let m1 = _mm256_and_si256(
+      _mm256_cmpeq_epi8(load_chunk(a1), s0),
+      _mm256_cmpeq_epi8(load_chunk(b1), s1),
+    );
+    if movemask(_mm256_or_si256(m0, m1)) != 0 {
+      let k0 = movemask(m0);
+      if k0 != 0 {
+        return Some(a0.as_ptr().addr().wrapping_sub(base_addr) + k0.trailing_zeros() as usize);
+      }
+      let k1 = movemask(m1);
+      return Some(a1.as_ptr().addr().wrapping_sub(base_addr) + k1.trailing_zeros() as usize);
+    }
+  }
+
+  for (ac, bc) in a_rem.iter().zip(b_rem.iter()) {
+    let bits = movemask(_mm256_and_si256(
+      _mm256_cmpeq_epi8(load_chunk(ac), s0),
+      _mm256_cmpeq_epi8(load_chunk(bc), s1),
+    ));
+    if bits != 0 {
+      return Some(ac.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+    }
+  }
+
+  if !a_tail.is_empty() {
+    let (Some(a_last), Some(b_last)) = (a.last_chunk::<CHUNK>(), b.last_chunk::<CHUNK>()) else {
+      return super::cold_find_pair(input, first, second);
+    };
+    let bits = movemask(_mm256_and_si256(
+      _mm256_cmpeq_epi8(load_chunk(a_last), s0),
+      _mm256_cmpeq_epi8(load_chunk(b_last), s1),
+    ));
+    if bits != 0 {
+      return Some((n - CHUNK) + bits.trailing_zeros() as usize);
+    }
+  }
+  None
+}

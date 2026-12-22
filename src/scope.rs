@@ -130,6 +130,11 @@ pub trait Scanner: sealed::Sealed + Copy + Send + Sync + 'static {
   /// `needles`. See [`crate::skip_until`].
   fn skip_until<Nd: Needles>(self, input: &[u8], needles: Nd) -> Option<usize>;
 
+  /// Returns the lowest index `i` with `i + 1 < input.len()` such that
+  /// `input[i] == first && input[i + 1] == second`, or `None`. See
+  /// [`crate::skip_until_pair`].
+  fn skip_until_pair(self, input: &[u8], first: u8, second: u8) -> Option<usize>;
+
   /// Returns the index of the first byte in `input` that matches any of
   /// `needles` or is not ASCII (`0x80..=0xFF`). See
   /// [`crate::skip_until_or_non_ascii`].
@@ -1637,6 +1642,13 @@ impl Scanner for tokens::ScalarScanner {
   }
 
   #[inline(always)]
+  fn skip_until_pair(self, input: &[u8], first: u8, second: u8) -> Option<usize> {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    crate::skip::scalar_skip_until_pair(input, first, second)
+  }
+
+  #[inline(always)]
   fn skip_while<Nd: Needles>(self, input: &[u8], needles: Nd) -> usize {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1761,6 +1773,26 @@ impl Scanner for tokens::Sse2Scanner {
     // SAFETY: `Sse2Scanner` proves SSE2 (`target_feature = "sse2"` holds for
     // the entire build) and the callee carries `#[target_feature(enable = "sse2")]`.
     unsafe { sse2_skip_until_inline(input, needles) }
+  }
+
+  #[inline(always)]
+  fn skip_until_pair(self, input: &[u8], first: u8, second: u8) -> Option<usize> {
+    if input.len() < 17 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return crate::skip::scalar_skip_until_pair(input, first, second);
+    }
+    if cfg!(memspan_disable_sse2) {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return crate::skip::cold_run(|| crate::skip::scalar_skip_until_pair(input, first, second));
+    }
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+    // SAFETY: `Sse2Scanner` is only constructed inside `enter_sse2` after
+    // `Tier::dispatch` proves `Kind::Sse2` (and `target_feature = "sse2"`
+    // holds for the whole build); the callee carries `#[target_feature]`.
+    unsafe { sse2::skip_until_pair(input, first, second) }
   }
 
   #[inline(always)]
@@ -1987,6 +2019,34 @@ impl Scanner for tokens::Avx2Scanner {
     // SAFETY: `Avx2Scanner` proves the x86-64-v3 set, which includes SSE2,
     // and the callee carries `#[target_feature(enable = "sse2")]`.
     unsafe { sse2_skip_until_16_31(input, needles) }
+  }
+
+  #[inline(always)]
+  fn skip_until_pair(self, input: &[u8], first: u8, second: u8) -> Option<usize> {
+    if input.len() < 17 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return crate::skip::scalar_skip_until_pair(input, first, second);
+    }
+    if input.len() >= 33 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+      // SAFETY: `Avx2Scanner` is only constructed inside `enter_avx2` after
+      // `Tier::dispatch` proves the x86-64-v3 set (`Tier`'s invariant); those
+      // features hold for the process lifetime and the callee carries
+      // `#[target_feature]` for them.
+      return unsafe { avx2::skip_until_pair(input, first, second) };
+    }
+    if cfg!(memspan_disable_sse2) {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return crate::skip::cold_run(|| crate::skip::scalar_skip_until_pair(input, first, second));
+    }
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+    // SAFETY: `Avx2Scanner` proves the x86-64-v3 set, which includes SSE2,
+    // and the callee carries `#[target_feature(enable = "sse2")]`.
+    unsafe { sse2::skip_until_pair(input, first, second) }
   }
 
   #[inline(always)]
@@ -2235,6 +2295,41 @@ impl Scanner for tokens::Avx512Scanner {
   }
 
   #[inline(always)]
+  fn skip_until_pair(self, input: &[u8], first: u8, second: u8) -> Option<usize> {
+    if input.len() < 17 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return crate::skip::scalar_skip_until_pair(input, first, second);
+    }
+    if input.len() >= 65 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+      // SAFETY: `Avx512Scanner` is only constructed inside `enter_avx512` after
+      // `Tier::dispatch` proves the Ice Lake set (`Tier`'s invariant); those
+      // features hold for the process lifetime and the callee carries
+      // `#[target_feature]` for them.
+      return unsafe { avx512::skip_until_pair(input, first, second) };
+    }
+    if input.len() >= 33 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+      // SAFETY: `Avx512Scanner` proves the Ice Lake set, which is a superset of
+      // x86-64-v3, and the callee carries `#[target_feature]` for x86-64-v3.
+      return unsafe { avx2::skip_until_pair(input, first, second) };
+    }
+    if cfg!(memspan_disable_sse2) {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return crate::skip::cold_run(|| crate::skip::scalar_skip_until_pair(input, first, second));
+    }
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+    // SAFETY: `Avx512Scanner` proves the Ice Lake set, which includes SSE2,
+    // and the callee carries `#[target_feature(enable = "sse2")]`.
+    unsafe { sse2::skip_until_pair(input, first, second) }
+  }
+
+  #[inline(always)]
   fn skip_while<Nd: Needles>(self, input: &[u8], needles: Nd) -> usize {
     if needles.needle_count() <= 1 || input.len() < 16 {
       #[cfg(memspan_tier_probe)]
@@ -2463,6 +2558,18 @@ impl Scanner for tokens::NeonScanner {
   }
 
   #[inline(always)]
+  fn skip_until_pair(self, input: &[u8], first: u8, second: u8) -> Option<usize> {
+    if input.len() < 17 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return crate::skip::scalar_skip_until_pair(input, first, second);
+    }
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+    neon::skip_until_pair(input, first, second)
+  }
+
+  #[inline(always)]
   fn skip_while<Nd: Needles>(self, input: &[u8], needles: Nd) -> usize {
     if needles.needle_count() <= 1 || input.len() < 32 {
       #[cfg(memspan_tier_probe)]
@@ -2612,6 +2719,18 @@ impl Scanner for tokens::Simd128Scanner {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
     simd128::skip_until(input, needles)
+  }
+
+  #[inline(always)]
+  fn skip_until_pair(self, input: &[u8], first: u8, second: u8) -> Option<usize> {
+    if input.len() < 17 {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return crate::skip::scalar_skip_until_pair(input, first, second);
+    }
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+    simd128::skip_until_pair(input, first, second)
   }
 
   #[inline(always)]
