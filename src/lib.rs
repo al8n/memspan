@@ -12,13 +12,13 @@ pub use skip::*;
 /// SIMD-accelerated skipping utilities for lexing.
 pub mod skip;
 
-/// Utilities for SIMD-accelerated lexing, including CPU feature detection.
-pub mod utils;
-
 mod needles;
 
 mod tier;
 pub use tier::{Tier, TierKind};
+
+mod scope;
+pub use scope::{Scanner, WithTier, dispatch};
 
 mod class;
 pub use class::{Class, ClassSpec};
@@ -27,6 +27,9 @@ pub use class::{Class, ClassSpec};
 mod neon_safe;
 
 pub use needles::Needles;
+
+#[doc(hidden)]
+pub use core::primitive as __core_primitive;
 
 /// Test hook: counts, per dispatch tier, the kernels the dispatchers enter.
 ///
@@ -140,8 +143,11 @@ pub mod __tier_probe {
 /// high end fails the build where the function is defined, whether or not
 /// anything calls it. The expansion reserves two names inside the generated
 /// function: the item `__MEMSPAN_SKIP_CLASS`, which a byte expression must not
-/// name, and the parameter `input`, which conflicts with a caller's constant
-/// or static of that name in scope.
+/// name, and the parameter `input` — a constant, `static`, unit or tuple
+/// `struct`, or enum variant named `input` in scope at the definition turns
+/// the parameter into a pattern, and the definition fails to compile. The
+/// generated signature names `u8` and `usize` through `memspan`, so a
+/// caller's own types of those names do not reach it.
 ///
 /// ```compile_fail,E0015
 /// fn separator() -> u8 {
@@ -159,6 +165,30 @@ pub mod __tier_probe {
 /// memspan::skip_class! {
 ///     pub fn never_called(ranges = [b'z'..=b'a']);
 /// }
+/// ```
+///
+/// ```compile_fail
+/// #[allow(non_camel_case_types, dead_code)]
+/// struct input;
+///
+/// // `input` resolves as a unit-struct pattern in the generated signature.
+/// memspan::skip_class! {
+///     pub fn shadowed_input(bytes = [b'a']);
+/// }
+/// ```
+///
+/// ```
+/// #[allow(non_camel_case_types, dead_code)]
+/// mod shadowed_primitives {
+///     struct u8;
+///     struct usize;
+///
+///     memspan::skip_class! {
+///         pub fn skip_x(bytes = [b'a']);
+///     }
+/// }
+///
+/// assert_eq!(shadowed_primitives::skip_x(b"aa b"), 2);
 /// ```
 ///
 /// # Examples
@@ -224,7 +254,7 @@ macro_rules! skip_class {
   ) => {
     $(#[$attr])*
     #[inline(always)]
-    $vis fn $name(input: &[u8]) -> usize {
+    $vis fn $name(input: &[$crate::__core_primitive::u8]) -> $crate::__core_primitive::usize {
       // The caller's expressions are evaluated here, in a free constant, where
       // no type this macro generates is in scope. A free constant is evaluated
       // at compile time even inside a function nothing calls, so a range with
