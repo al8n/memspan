@@ -469,14 +469,36 @@ def check(repo_root: str) -> list[str]:
     sweep = matrix_include(sweep_text, SWEEP_WORKFLOW, "sweep")
 
     tiers = [entry["tier"] for entry in sweep]
-    duplicates = sorted({t for t in tiers if tiers.count(t) > 1})
-    if duplicates:
-        die(
-            "the sweep matrix lists "
-            + ", ".join(f"`{t}`" for t in duplicates)
-            + " more than once, so one entry's `default_probe` would be checked "
-            "and the other's would not."
-        )
+    by_tier: dict[str, list[dict]] = {}
+    for entry in sweep:
+        by_tier.setdefault(entry["tier"], []).append(entry)
+    for t, entries in sorted(by_tier.items()):
+        if len(entries) > 1:
+            slots = [e.get("slot") for e in entries]
+            if any(s is None for s in slots) or len(set(slots)) != len(slots):
+                die(
+                    f"the sweep matrix lists `{t}` more than once without distinct `slot` "
+                    "keys, so artifact names would collide or one entry's `default_probe` "
+                    "could be shadowed."
+                )
+            ref = (
+                entries[0].get("default_probe"),
+                entries[0].get("probes"),
+                entries[0].get("required_measurement"),
+                entries[0].get("isolate"),
+            )
+            for e in entries[1:]:
+                cur = (
+                    e.get("default_probe"),
+                    e.get("probes"),
+                    e.get("required_measurement"),
+                    e.get("isolate"),
+                )
+                if cur != ref:
+                    die(
+                        f"slotted entries for `{t}` in the sweep matrix disagree on "
+                        f"settings: {cur!r} vs {ref!r}."
+                    )
 
     unswept = sorted(set(X86_BACKENDS) - set(tiers))
     strangers = sorted(set(tiers) - set(X86_BACKENDS))
@@ -553,7 +575,7 @@ def check(repo_root: str) -> list[str]:
                 "A string `\"false\"` is truthy in YAML consumers that test it "
                 "loosely, which is the wrong direction to be wrong in."
             )
-        if flag:
+        if flag and tier not in required:
             required.append(tier)
 
     if not required:
@@ -897,6 +919,35 @@ def selftest() -> int:
             good_matrix, None,
             good_sources | {MANIFEST: '[package]\nname = "memspan"\n'},
             False, "declares no `cfg(memspan_disable_",
+        ),
+        (
+            "slotted AVX-512 legs with matching settings pass",
+            entry("sse2", 8, "16,8,4", ISO_SSE2, "true")
+            + entry("avx2", 8, "32,16,8,4", ISO_AVX2, "true")
+            + "          - tier: avx512\n            slot: 1\n            default_probe: 64\n"
+            + '            probes: "64,32,16,8"\n            required_measurement: false\n'
+            + f"            isolate: {ISO_AVX512}\n"
+            + "          - tier: avx512\n            slot: 2\n            default_probe: 64\n"
+            + '            probes: "64,32,16,8"\n            required_measurement: false\n'
+            + f"            isolate: {ISO_AVX512}\n",
+            None, good_sources, True, "",
+        ),
+        (
+            "duplicate tier entries without distinct slot keys fail",
+            good_matrix + entry("avx512", 64, "64,32,16,8", ISO_AVX512, "false"),
+            None, good_sources, False, "without distinct `slot` keys",
+        ),
+        (
+            "slotted entries with disagreeing probes fail",
+            entry("sse2", 8, "16,8,4", ISO_SSE2, "true")
+            + entry("avx2", 8, "32,16,8,4", ISO_AVX2, "true")
+            + "          - tier: avx512\n            slot: 1\n            default_probe: 64\n"
+            + '            probes: "64,32,16,8"\n            required_measurement: false\n'
+            + f"            isolate: {ISO_AVX512}\n"
+            + "          - tier: avx512\n            slot: 2\n            default_probe: 64\n"
+            + '            probes: "64,16"\n            required_measurement: false\n'
+            + f"            isolate: {ISO_AVX512}\n",
+            None, good_sources, False, "disagree on settings",
         ),
     ]
 
