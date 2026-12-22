@@ -1,5 +1,7 @@
 //! Byte classes as types: the sets the class scans test each byte against.
 
+pub(crate) mod table;
+
 /// A set of byte values: some single bytes and some inclusive ranges.
 ///
 /// A byte is in the class when it equals one of the bytes or falls in one of
@@ -7,32 +9,138 @@
 /// entry costs one compare per chunk in the SIMD kernels, so a redundant entry
 /// is a little slower and never wrong.
 ///
+/// Two classes are equal when they hold the same bytes, however they were
+/// written.
+///
 /// Built only by [`Class::new`], which refuses a range whose low end is above
 /// its high end: every `Class` value is valid, so [`ClassSpec`] needs no
 /// `unsafe` and no seal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub struct Class {
   bytes: &'static [u8],
   ranges: &'static [(u8, u8)],
+  /// 256-bit membership bitmap captured by value at construction time, so
+  /// compile-time table construction never rereads borrowed slices or rescans
+  /// repeated entries.
+  bits: [u8; 32],
+}
+
+impl PartialEq for Class {
+  #[inline]
+  fn eq(&self, other: &Self) -> bool {
+    self.bits == other.bits
+  }
+}
+
+impl Eq for Class {}
+
+impl core::fmt::Debug for Class {
+  fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+    f.debug_struct("Class")
+      .field("bytes", &self.bytes)
+      .field("ranges", &self.ranges)
+      .finish()
+  }
 }
 
 impl Class {
-  /// The class of `bytes` and the inclusive `ranges`, or `None` when a range
-  /// has `lo > hi`.
-  ///
-  /// Such a range would be empty as written, and the kernels' range test
-  /// (subtract the low end, then compare against the width) would match the
-  /// wrong bytes for it, so it is refused rather than kept.
-  pub const fn new(bytes: &'static [u8], ranges: &'static [(u8, u8)]) -> Option<Class> {
+  /// Validates `ranges` (`lo <= hi`) and builds the 256-bit membership bitmap
+  /// in a single linear pass over `bytes` and `ranges`.
+  pub(crate) const fn bits_from_parts(bytes: &[u8], ranges: &[(u8, u8)]) -> Option<[u8; 32]> {
+    let mut bits_lo = 0u128;
+    let mut bits_hi = 0u128;
+
+    let mut j = 0;
+    while j < bytes.len() {
+      let b = bytes[j];
+      if b < 128 {
+        bits_lo |= 1u128 << b;
+      } else {
+        bits_hi |= 1u128 << (b - 128);
+      }
+      j += 1;
+    }
+
     let mut i = 0;
     while i < ranges.len() {
       let (lo, hi) = ranges[i];
       if lo > hi {
         return None;
       }
+      if lo < 128 {
+        let l = lo as u32;
+        let h = if hi < 128 { hi as u32 } else { 127 };
+        let width = h - l + 1;
+        let mask = if width == 128 {
+          u128::MAX
+        } else {
+          ((1u128 << width) - 1) << l
+        };
+        bits_lo |= mask;
+      }
+      if hi >= 128 {
+        let l = if lo >= 128 { (lo - 128) as u32 } else { 0 };
+        let h = (hi - 128) as u32;
+        let width = h - l + 1;
+        let mask = if width == 128 {
+          u128::MAX
+        } else {
+          ((1u128 << width) - 1) << l
+        };
+        bits_hi |= mask;
+      }
       i += 1;
     }
-    Some(Class { bytes, ranges })
+
+    let lo_bytes = bits_lo.to_le_bytes();
+    let hi_bytes = bits_hi.to_le_bytes();
+    let mut bits = [0u8; 32];
+    let mut k = 0;
+    while k < 16 {
+      bits[k] = lo_bytes[k];
+      bits[k + 16] = hi_bytes[k];
+      k += 1;
+    }
+    Some(bits)
+  }
+
+  /// The class of `bytes` and the inclusive `ranges`, or `None` when a range
+  /// has `lo > hi`.
+  ///
+  /// Such a range would be empty as written, and the kernels' range test
+  /// (subtract the low end, then compare against the width) would match the
+  /// wrong bytes for it, so it is refused rather than kept.
+  ///
+  /// When evaluated in a `const` context (such as [`ClassSpec::CLASS`]), both
+  /// `bytes` and `ranges` must be readable at compile time: slices borrowed
+  /// from an interior-mutable or `extern` `static` are rejected here so that
+  /// table-backed scans cannot fail later at monomorphization.
+  ///
+  /// ```compile_fail
+  /// use core::sync::atomic::AtomicUsize;
+  /// use memspan::Class;
+  ///
+  /// static RULES: ([u8; 5], AtomicUsize) = (*b"abcde", AtomicUsize::new(0));
+  /// const _: Class = match Class::new(&RULES.0, &[]) {
+  ///   Some(class) => class,
+  ///   None => panic!("invalid range"),
+  /// };
+  /// ```
+  pub const fn new(bytes: &'static [u8], ranges: &'static [(u8, u8)]) -> Option<Class> {
+    let Some(bits) = Self::bits_from_parts(bytes, ranges) else {
+      return None;
+    };
+    Some(Class {
+      bytes,
+      ranges,
+      bits,
+    })
+  }
+
+  /// The 256-bit membership bitmap captured by value at construction time.
+  #[inline]
+  pub(crate) const fn bits(&self) -> &[u8; 32] {
+    &self.bits
   }
 
   /// The single bytes of the class.
@@ -79,7 +187,9 @@ impl Class {
 /// kernel, so a class passed as a value would be reloaded on every call, while
 /// a class type is a constant inside the kernel and its compares fold.
 ///
-/// Safe and unsealed: every [`Class`] is valid by construction.
+/// Safe and unsealed: every [`Class`] is valid by construction, and
+/// [`Class::new`] reads both `bytes` and `ranges` at compile time so every
+/// `const CLASS` can be compiled into nibble tables and a 256-bit bitmap.
 ///
 /// ```
 /// use memspan::{Class, ClassSpec, skip_until_class, skip_while_class};
@@ -142,6 +252,20 @@ mod tests {
       let expected = byte == b'_' || byte == b'-' || (b'a'..=b'e').contains(&byte) || byte >= 200;
       assert_eq!(class.contains(byte), expected, "byte {byte}");
     }
+  }
+
+  #[test]
+  fn equality_is_by_the_bytes_held_not_the_spelling() {
+    let class =
+      |bytes: &'static [u8], ranges: &'static [(u8, u8)]| Class::new(bytes, ranges).unwrap();
+    // Another order, and a repeated byte.
+    assert_eq!(class(b"ab", &[]), class(b"ba", &[]));
+    assert_eq!(class(b"ab", &[]), class(b"abab", &[]));
+    // A range, and the same bytes spelled out.
+    assert_eq!(class(b"", &[(b'a', b'c')]), class(b"abc", &[]));
+    // One byte more or less is another class.
+    assert_ne!(class(b"ab", &[]), class(b"abc", &[]));
+    assert_ne!(class(b"", &[(b'a', b'c')]), class(b"ab", &[]));
   }
 
   #[test]
