@@ -6,16 +6,23 @@ BREAKING
    `eq_any_mask_avx512` and `eq_any_mask_simd128`; this fixes a soundness bug
    - They were safe methods that ran SIMD instructions without checking the CPU: AVX2 and
      AVX-512BW on any x86\_64, and SSE2 on i586. Safe code could reach undefined behaviour,
-     so 0.1.0 through 0.1.3 are affected.
-2. The 128-bit x86 tier targets SSE2, not SSE4.2
-   - `utils::sse42_available` becomes `sse2_available`, and the cfg `memspan_disable_sse42`
-     becomes `memspan_disable_sse2`. Under that cfg no SSE2 kernel runs at any tier.
-3. The AVX-512 tier needs the Ice Lake set: AVX2, AVX-512F, AVX-512BW and AVX-512VBMI2
-   - Skylake-SP and Cascade Lake now run the AVX2 tier.
+     so 0.1.0 through 0.1.3 are affected. Those releases stay published (not yanked);
+     users should upgrade to 0.2.0.
+2. The AVX2 tier needs x86-64-v3 and the AVX-512 tier the Ice Lake set; their unsafe
+   constructors are `Tier::assume_x86_64_v3` and `Tier::assume_ice_lake`
+   - x86\_64 CPUs lacking any `x86-64-v3` feature (pre-Haswell, or CPUs without BMI1/BMI2/LZCNT/POPCNT/FMA/MOVBE) now run the SSE2 tier.
+   - Earlier AVX-512 CPUs (Skylake-SP, Cascade Lake) now run the AVX2 tier.
+   - A `no_std` build with `-C target-feature=+avx2` alone now gets the SSE2 baseline unless the full `x86-64-v3` set is enabled at compile time.
+3. The 128-bit x86 tier targets SSE2, not SSE4.2
+   - The cfg `memspan_disable_sse42` becomes `memspan_disable_sse2`. Under that cfg no SSE2
+     kernel runs at any tier.
 4. `skip_class!` byte expressions must be constant expressions
    - The class is built at compile time so every tier compiles its kernels for it, and the
      expansion holds no `unsafe`. A range written high-to-low now fails where the function is
      defined, whether or not it is called.
+5. Remove the `utils` module
+   - Its `*_available` functions each asked for one CPU feature, which is not what selects a
+     kernel now. `Tier::current().kind()` says which kernels run.
 
 PLATFORMS
 
@@ -30,19 +37,53 @@ FEATURES
 
 1. Add `Tier` and `TierKind`: a dispatch tier proves the CPU features of its kernels
    - Safe constructors: `scalar`, `baseline` (compile time), `detect` (`std`) and `current`;
-     `unsafe` constructors: `assume_avx2` and `assume_avx512`. `at_most` lowers a tier.
+     `unsafe` constructors: `assume_x86_64_v3` and `assume_ice_lake`. `at_most` lowers a tier.
    - Every scan gains a `*_with(tier, ...)` twin; the original runs at `Tier::current()`.
 2. Add byte classes as types: `Class`, `ClassSpec`, `skip_while_class` and `skip_until_class`,
    with SIMD kernels on every backend
+   - Two `Class` values are equal when they hold the same bytes, however they were written.
 3. Add `skip_tchar` and `skip_field_content`, for RFC 9110's `tchar` and field-content
+4. Add `Tier::dispatch`, `dispatch`, `WithTier` and `Scanner`: a loop of several scans enters a
+   tier's `#[target_feature]` region once, with no `unsafe` in the caller
+5. Add `skip_until_pair`, the first place where two given bytes stand side by side
+
+BUG FIXES
+
+1. Fix a quadratic walk in `skip_until_or_non_ascii`, present since 0.1.3, on targets with no
+   SIMD tier (wasm32 without `simd128`, riscv64, thumb and others)
+   - It searched the whole rest of the input for a needle before it looked for a non-ASCII
+     byte in front of it, so a caller that stops at each non-ASCII run and resumes read the
+     rest of the text again every time. It now searches 64 bytes at a time, with the same
+     answers.
+2. A debug build for aarch64 or wasm32 no longer puts a whole kernel in its caller's stack
+   frame at every scan call, which took tens of KiB each
 
 PERFORMANCE
 
 1. Test large needle sets (more than 8) a word at a time in the scalar paths
 2. At the scalar tier, `skip_until` and its family search a word at a time for one to three
    needles on inputs of 16 bytes or more
-3. `Tier::current()` is a compile-time constant off x86_64, and the plain scans ask for it only
-   after their early exits
+3. `Tier::current()` is a compile-time constant off x86\_64, and the plain scans defer it past
+   their early exits (including 16–31 byte baseline SSE2 inputs on x86\_64)
+4. Compile-time nibble-table class kernels (`Rectangles` and `Universal` forms) across AVX-512
+   (`_mm512_test_epi8_mask`), AVX2 (including 128-bit `x86-64-v3` on 16–31 byte inputs), NEON
+   (`vtstq_u8`), and WASM SIMD128, plus 256-bit scalar bitmaps; shipped cost thresholds are
+   `(5, 7, 5)` and nibble-table probe width is `0` on x86 and NEON
+5. Narrow needle scalar probes to `0` for fixed-count `skip_until` up to 8 bytes (`u8`,
+   `[u8; N]`) and `8` for small runtime slices (`&[u8]`) and `skip_while` on SSE2, AVX2,
+   AVX-512, and NEON, while keeping the full-chunk word-at-a-time probe and chunk-by-chunk
+   scan for sets above 8 underlying needle bytes; AVX-512 `CLASS_PROBE` stays at `64` where
+   Zen 4/Intel (32) and Zen 5 (16) disagree
+6. Sign-bit ASCII masks and 4× OR-combined `skip_ascii`: direct `movemask`/`vpmovb2m`, NEON
+   `vmaxvq_u8`, inline SSE2 for `<= 64` bytes on x86\_64 (avoiding `vzeroupper`), an 8-byte SWAR
+   early exit on long runs, and direct chunk OR for `skip_until_or_non_ascii` on SSE2, AVX2,
+   and SIMD128
+7. Aligned 4× unrolled vector loops without live offset induction variables, branchless 2- and
+   4-chunk overlap paths, and long-input tails moved out of line
+8. `x86-64-v3` and Ice Lake level sets enable `POPCNT`, `BMI1`/`BMI2`, and `LZCNT` in the
+   AVX2- and AVX-512-tier kernels (default `x86-64` tuning carries neither false-dependency
+   flag in LLVM 22 `X86_64V1Tuning`), and dynamic `&[u8]` slice SSE2 arms stay out of line via
+   `ColdNeedles`
 
 INTERNAL
 
