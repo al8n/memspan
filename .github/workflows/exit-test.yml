@@ -1,0 +1,444 @@
+name: exit-test
+
+on:
+  pull_request:
+    paths:
+      - 'exit-test/**'
+      - 'src/**'
+      - 'ci/exit_test.py'
+      - '.github/workflows/exit-test.yml'
+  workflow_dispatch:
+    inputs:
+      rounds:
+        description: 'Measurement rounds per contender (or alternating sweep rounds)'
+        required: false
+        default: '7'
+        type: string
+      needle_probes:
+        description: 'Optional comma-separated memspan_needle_probe sweep values (e.g. 0,8,16,32,64)'
+        required: false
+        default: ''
+        type: string
+      table_probes:
+        description: 'Optional comma-separated memspan_table_probe sweep values (e.g. 0,4,8,16,32,64)'
+        required: false
+        default: ''
+        type: string
+      table_min:
+        description: 'Optional comma-separated memspan_table_min sweep values (e.g. 0,255)'
+        required: false
+        default: ''
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+permissions:
+  contents: read
+
+concurrency:
+  # A new run on a branch cancels the old one; every commit on a trunk keeps its own verdict.
+  #
+  # Both halves are load-bearing. The sha enters the group key ONLY on a trunk, so each
+  # trunk commit gets its own group; `cancel-in-progress: false` alone would not protect
+  # it, because a run queued into a group that already holds one in progress cancels
+  # whichever run was PENDING there regardless of that setting.
+  #
+  # The predicate names both `main` and `dev`: the trunk is `main` here, `dev` in pql and
+  # painty. One identical block across every workflow in every repo -- the recorded failure
+  # mode is a fix landing in one file and dying there. The unused name costs nothing.
+  #
+  # It keys on the REF, not on `github.event_name`. An event-keyed predicate leaves direct
+  # pushes uncancelled, which is how these repositories accumulated a seventy-deep queue.
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
+  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+
+jobs:
+  exit-test-check:
+    name: exit-test-check (${{ matrix.os }})
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-latest
+          - ubuntu-24.04-arm
+          - macos-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Check all exit-test contenders agree with Tier::scalar
+        run: cargo run --release -p exit-test -- --check
+      - name: List exit-test rows
+        run: cargo run --release -p exit-test -- --list
+      - name: Selftest exit-test report
+        run: python3 ci/exit_test.py --selftest
+
+  measure-x86_64:
+    name: measure-x86_64 (${{ matrix.slot }})
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        slot: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Print CPU info, best tier and sweep mode
+        shell: bash
+        env:
+          NEEDLE_PROBES: ${{ inputs.needle_probes }}
+          TABLE_PROBES: ${{ inputs.table_probes }}
+          TABLE_MIN: ${{ inputs.table_min }}
+        run: |
+          set -euo pipefail
+          lscpu || true
+          grep -m1 '^flags' /proc/cpuinfo || true
+          best="$(bash ci/cpu_tier.sh best)"
+          echo "best=$best"
+          echo "EXIT_TEST_BEST=$best" >> "$GITHUB_ENV"
+
+          active=0
+          sweep_cfg=""
+          sweep_values=""
+          sweep_workloads=""
+          if [ -n "$NEEDLE_PROBES" ]; then
+            active=$((active + 1))
+            sweep_cfg="memspan_needle_probe"
+            sweep_values="$NEEDLE_PROBES"
+            sweep_workloads="delim_1,delim_2,delim_3,delim_4,delim_5,delim_6,delim_7,delim_8,until_or_non_ascii,graphql_ignored,quote_or_escape,comment_newline,spaces,pretty_json"
+          fi
+          if [ -n "$TABLE_PROBES" ]; then
+            active=$((active + 1))
+            sweep_cfg="memspan_table_probe"
+            sweep_values="$TABLE_PROBES"
+            sweep_workloads="tchar,field_content,boundary_3b,boundary_4b,boundary_2r,boundary_1b1r,boundary_univ9"
+          fi
+          if [ -n "$TABLE_MIN" ]; then
+            active=$((active + 1))
+            sweep_cfg="memspan_table_min"
+            sweep_values="$TABLE_MIN"
+            sweep_workloads="tchar,field_content,boundary_3b,boundary_4b,boundary_2r,boundary_1b1r,boundary_univ9"
+          fi
+          if [ "$active" -gt 1 ]; then
+            echo "::error::set at most one of needle_probes, table_probes, or table_min"
+            exit 1
+          fi
+          if [ "$active" -eq 1 ]; then
+            echo "SWEEP_MODE=true" >> "$GITHUB_ENV"
+            echo "SWEEP_CFG=$sweep_cfg" >> "$GITHUB_ENV"
+            echo "SWEEP_VALUES=$sweep_values" >> "$GITHUB_ENV"
+            echo "SWEEP_WORKLOADS=$sweep_workloads" >> "$GITHUB_ENV"
+          else
+            echo "SWEEP_MODE=false" >> "$GITHUB_ENV"
+          fi
+      - name: Check all exit-test contenders agree with Tier::scalar
+        if: env.SWEEP_MODE != 'true'
+        run: cargo run --release -p exit-test -- --check --tiers sse2,avx2,native
+      - name: Time exit-test rows
+        if: env.SWEEP_MODE != 'true'
+        shell: bash
+        run: |
+          mkdir -p out-json
+          cargo run --release -p exit-test -- \
+            --rounds "${{ inputs.rounds || '7' }}" \
+            --tiers sse2,avx2,native \
+            --best "$EXIT_TEST_BEST" \
+            --json "out-json/exit-test-x86_64-${{ matrix.slot }}.json"
+      - name: Write job summary
+        if: env.SWEEP_MODE != 'true'
+        shell: bash
+        run: |
+          {
+            if [ "$EXIT_TEST_BEST" = avx512 ]; then
+              echo "AVX-512 measured on this runner (best=avx512)."
+            else
+              echo "AVX-512 NOT measured on this runner (best=$EXIT_TEST_BEST)."
+            fi
+            echo ""
+            python3 ci/exit_test.py --full --json "out-json/exit-test-x86_64-${{ matrix.slot }}.json"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build, test, and sweep cfg values
+        if: env.SWEEP_MODE == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out-json
+          IFS=',' read -r -a vals <<< "$SWEEP_VALUES"
+          tag="x86_64-${{ matrix.slot }}"
+          rounds="${{ inputs.rounds || '7' }}"
+          for val in "${vals[@]}"; do
+            if ! [[ "$val" =~ ^[0-9]+$ ]]; then
+              echo "::error::invalid sweep value '$val'"
+              exit 1
+            fi
+            echo "::group::build + test ${SWEEP_CFG}=${val}"
+            CARGO_TARGET_DIR="$PWD/target-sweep-$val" \
+            RUSTFLAGS="--cfg ${SWEEP_CFG}=\"${val}\"" \
+              cargo build --release -p exit-test
+            CARGO_TARGET_DIR="$PWD/target-sweep-$val" \
+            RUSTFLAGS="--cfg ${SWEEP_CFG}=\"${val}\"" \
+              cargo test --all-features --test coverage_gaps --test skip_until_or_non_ascii --test short_run_differential --test alignment_differential
+            "$PWD/target-sweep-$val/release/exit-test" --check \
+              --tiers sse2,avx2,native --workloads "$SWEEP_WORKLOADS"
+            echo "::endgroup::"
+          done
+
+          for r in $(seq 1 "$rounds"); do
+            if [ $((r % 2)) -eq 1 ]; then
+              order=("${vals[@]}")
+            else
+              order=()
+              for (( idx=${#vals[@]}-1 ; idx>=0 ; idx-- )); do
+                order+=("${vals[idx]}")
+              done
+            fi
+            for val in "${order[@]}"; do
+              echo "::group::round $r/${rounds}: ${SWEEP_CFG}=${val}"
+              "$PWD/target-sweep-$val/release/exit-test" \
+                --rounds 1 \
+                --tiers sse2,avx2,native \
+                --workloads "$SWEEP_WORKLOADS" \
+                --best "$EXIT_TEST_BEST" \
+                --json "sweep-raw-${tag}__v${val}-r${r}.json"
+              echo "::endgroup::"
+            done
+          done
+
+          sweep_args=()
+          for val in "${vals[@]}"; do
+            raw_files=()
+            for r in $(seq 1 "$rounds"); do
+              raw_files+=("sweep-raw-${tag}__v${val}-r${r}.json")
+            done
+            out_json="out-json/sweep-${tag}__v${val}.json"
+            python3 ci/exit_test.py --combine-out "$out_json" --json "${raw_files[@]}"
+            sweep_args+=(--sweep-item "${val}=${out_json}")
+          done
+          python3 ci/exit_test.py --sweep-cfg "$SWEEP_CFG" "${sweep_args[@]}" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload exit-test JSON
+        uses: actions/upload-artifact@v7
+        with:
+          name: exit-test-x86_64-${{ matrix.slot }}
+          path: out-json/
+          if-no-files-found: error
+          retention-days: 30
+
+  measure-aarch64:
+    name: measure-aarch64 (${{ matrix.label }})
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04-arm
+            label: linux-aarch64
+          - os: macos-latest
+            label: macos-aarch64
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable
+      - name: Print CPU info and sweep mode
+        shell: bash
+        env:
+          NEEDLE_PROBES: ${{ inputs.needle_probes }}
+          TABLE_PROBES: ${{ inputs.table_probes }}
+          TABLE_MIN: ${{ inputs.table_min }}
+        run: |
+          set -euo pipefail
+          if [ "${{ runner.os }}" = Linux ]; then
+            lscpu || true
+          else
+            sysctl machdep.cpu || true
+            sysctl hw.model || true
+          fi
+
+          active=0
+          sweep_cfg=""
+          sweep_values=""
+          sweep_workloads=""
+          if [ -n "$NEEDLE_PROBES" ]; then
+            active=$((active + 1))
+            sweep_cfg="memspan_needle_probe"
+            sweep_values="$NEEDLE_PROBES"
+            sweep_workloads="delim_1,delim_2,delim_3,delim_4,delim_5,delim_6,delim_7,delim_8,until_or_non_ascii,graphql_ignored,quote_or_escape,comment_newline,spaces,pretty_json"
+          fi
+          if [ -n "$TABLE_PROBES" ]; then
+            active=$((active + 1))
+            sweep_cfg="memspan_table_probe"
+            sweep_values="$TABLE_PROBES"
+            sweep_workloads="tchar,field_content,boundary_3b,boundary_4b,boundary_2r,boundary_1b1r,boundary_univ9"
+          fi
+          if [ -n "$TABLE_MIN" ]; then
+            active=$((active + 1))
+            sweep_cfg="memspan_table_min"
+            sweep_values="$TABLE_MIN"
+            sweep_workloads="tchar,field_content,boundary_3b,boundary_4b,boundary_2r,boundary_1b1r,boundary_univ9"
+          fi
+          if [ "$active" -gt 1 ]; then
+            echo "::error::set at most one of needle_probes, table_probes, or table_min"
+            exit 1
+          fi
+          if [ "$active" -eq 1 ]; then
+            echo "SWEEP_MODE=true" >> "$GITHUB_ENV"
+            echo "SWEEP_CFG=$sweep_cfg" >> "$GITHUB_ENV"
+            echo "SWEEP_VALUES=$sweep_values" >> "$GITHUB_ENV"
+            echo "SWEEP_WORKLOADS=$sweep_workloads" >> "$GITHUB_ENV"
+          else
+            echo "SWEEP_MODE=false" >> "$GITHUB_ENV"
+          fi
+      - name: Check all exit-test contenders agree with Tier::scalar
+        if: env.SWEEP_MODE != 'true'
+        run: cargo run --release -p exit-test -- --check --tiers neon
+      - name: Time exit-test rows
+        if: env.SWEEP_MODE != 'true'
+        shell: bash
+        run: |
+          mkdir -p out-json
+          cargo run --release -p exit-test -- \
+            --rounds "${{ inputs.rounds || '7' }}" \
+            --tiers neon \
+            --best neon \
+            --json "out-json/exit-test-aarch64-${{ matrix.label }}.json"
+      - name: Write job summary
+        if: env.SWEEP_MODE != 'true'
+        shell: bash
+        run: |
+          python3 ci/exit_test.py --full --json "out-json/exit-test-aarch64-${{ matrix.label }}.json" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Build, test, and sweep cfg values
+        if: env.SWEEP_MODE == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p out-json
+          IFS=',' read -r -a vals <<< "$SWEEP_VALUES"
+          tag="aarch64-${{ matrix.label }}"
+          rounds="${{ inputs.rounds || '7' }}"
+          for val in "${vals[@]}"; do
+            if ! [[ "$val" =~ ^[0-9]+$ ]]; then
+              echo "::error::invalid sweep value '$val'"
+              exit 1
+            fi
+            echo "::group::build + test ${SWEEP_CFG}=${val}"
+            CARGO_TARGET_DIR="$PWD/target-sweep-$val" \
+            RUSTFLAGS="--cfg ${SWEEP_CFG}=\"${val}\"" \
+              cargo build --release -p exit-test
+            CARGO_TARGET_DIR="$PWD/target-sweep-$val" \
+            RUSTFLAGS="--cfg ${SWEEP_CFG}=\"${val}\"" \
+              cargo test --all-features --test coverage_gaps --test skip_until_or_non_ascii --test short_run_differential --test alignment_differential
+            "$PWD/target-sweep-$val/release/exit-test" --check \
+              --tiers neon --workloads "$SWEEP_WORKLOADS"
+            echo "::endgroup::"
+          done
+
+          for r in $(seq 1 "$rounds"); do
+            if [ $((r % 2)) -eq 1 ]; then
+              order=("${vals[@]}")
+            else
+              order=()
+              for (( idx=${#vals[@]}-1 ; idx>=0 ; idx-- )); do
+                order+=("${vals[idx]}")
+              done
+            fi
+            for val in "${order[@]}"; do
+              echo "::group::round $r/${rounds}: ${SWEEP_CFG}=${val}"
+              "$PWD/target-sweep-$val/release/exit-test" \
+                --rounds 1 \
+                --tiers neon \
+                --workloads "$SWEEP_WORKLOADS" \
+                --best neon \
+                --json "sweep-raw-${tag}__v${val}-r${r}.json"
+              echo "::endgroup::"
+            done
+          done
+
+          sweep_args=()
+          for val in "${vals[@]}"; do
+            raw_files=()
+            for r in $(seq 1 "$rounds"); do
+              raw_files+=("sweep-raw-${tag}__v${val}-r${r}.json")
+            done
+            out_json="out-json/sweep-${tag}__v${val}.json"
+            python3 ci/exit_test.py --combine-out "$out_json" --json "${raw_files[@]}"
+            sweep_args+=(--sweep-item "${val}=${out_json}")
+          done
+          python3 ci/exit_test.py --sweep-cfg "$SWEEP_CFG" "${sweep_args[@]}" \
+            | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Upload exit-test JSON
+        uses: actions/upload-artifact@v7
+        with:
+          name: exit-test-aarch64-${{ matrix.label }}
+          path: out-json/
+          if-no-files-found: error
+          retention-days: 30
+
+  merge:
+    name: exit-test merge
+    if: github.event_name == 'workflow_dispatch'
+    needs: [measure-x86_64, measure-aarch64]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Download all exit-test JSONs
+        uses: actions/download-artifact@v7
+        with:
+          path: exit-test-results
+          pattern: exit-test-*
+          merge-multiple: true
+      - name: Render per-model verdict or sweep table
+        shell: bash
+        env:
+          NEEDLE_PROBES: ${{ inputs.needle_probes }}
+          TABLE_PROBES: ${{ inputs.table_probes }}
+          TABLE_MIN: ${{ inputs.table_min }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          sweep_cfg=""
+          sweep_values=""
+          if [ -n "$NEEDLE_PROBES" ]; then
+            sweep_cfg="memspan_needle_probe"
+            sweep_values="$NEEDLE_PROBES"
+          elif [ -n "$TABLE_PROBES" ]; then
+            sweep_cfg="memspan_table_probe"
+            sweep_values="$TABLE_PROBES"
+          elif [ -n "$TABLE_MIN" ]; then
+            sweep_cfg="memspan_table_min"
+            sweep_values="$TABLE_MIN"
+          fi
+
+          if [ -n "$sweep_cfg" ]; then
+            IFS=',' read -r -a vals <<< "$sweep_values"
+            sweep_args=()
+            for val in "${vals[@]}"; do
+              for f in exit-test-results/sweep-*__v"${val}".json; do
+                sweep_args+=(--sweep-item "${val}=${f}")
+              done
+            done
+            if [ "${#sweep_args[@]}" -eq 0 ]; then
+              echo "::error::no sweep JSON files found"
+              exit 1
+            fi
+            python3 ci/exit_test.py --sweep-cfg "$sweep_cfg" "${sweep_args[@]}" \
+              | tee -a "$GITHUB_STEP_SUMMARY"
+          else
+            files=(exit-test-results/exit-test-*.json)
+            if [ "${#files[@]}" -eq 0 ]; then
+              echo "::error::no exit-test JSON files found"
+              exit 1
+            fi
+            python3 ci/exit_test.py --full --json "${files[@]}" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi

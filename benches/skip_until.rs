@@ -14,6 +14,31 @@ const WORKLOAD_LENGTHS: [usize; 2] = [8 * 1024, 128 * 1024];
 /// the per-call constant dominates.
 const DENSITY_GAPS: [usize; 5] = [4, 16, 64, 256, 1024];
 
+/// Sizes for the pair benches, each with its one CRLF at the end.
+const PAIR_LENGTHS: [usize; 5] = [16, 64, 256, 4 * 1024, 64 * 1024];
+
+/// Twenty header lines, each ended by a CRLF.
+const HEADER_BLOCK: &[u8] = b"Host: example.com\r\n\
+User-Agent: Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0\r\n\
+Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n\
+Accept-Language: en-US,en;q=0.5\r\n\
+Accept-Encoding: gzip, deflate, br, zstd\r\n\
+Connection: keep-alive\r\n\
+Cookie: session=0123456789abcdef0123456789abcdef; theme=dark; consent=yes\r\n\
+Upgrade-Insecure-Requests: 1\r\n\
+Sec-Fetch-Dest: document\r\n\
+Sec-Fetch-Mode: navigate\r\n\
+Sec-Fetch-Site: same-origin\r\n\
+Sec-Fetch-User: ?1\r\n\
+Cache-Control: max-age=0\r\n\
+Referer: https://example.com/catalogue/index.html?page=2\r\n\
+Origin: https://example.com\r\n\
+If-None-Match: \"33a64df551425fcc55e4d42a148795d9f25f89d4\"\r\n\
+If-Modified-Since: Wed, 21 Oct 2026 07:28:00 GMT\r\n\
+DNT: 1\r\n\
+Priority: u=0, i\r\n\
+TE: trailers\r\n";
+
 fn input_with_match_at_end(len: usize, fill: u8, needle: u8) -> Vec<u8> {
   let mut input = vec![fill; len];
 
@@ -488,6 +513,110 @@ fn bench_or_non_ascii(c: &mut Criterion) {
   group.finish();
 }
 
+/// `skip_until_pair`'s answer without it: `skip_until` on the first byte, then
+/// a look at the byte after each hit.
+fn pair_by_first_byte(input: &[u8], first: u8, second: u8) -> Option<usize> {
+  let mut pos = 0;
+  while let Some(hit) = skip::skip_until(&input[pos..], first) {
+    let at = pos + hit;
+    if input.get(at + 1) == Some(&second) {
+      return Some(at);
+    }
+    pos = at + 1;
+  }
+  None
+}
+
+/// Walks `block` a line at a time, with `find` giving the next CRLF, and sums
+/// where the lines end.
+fn walk_lines(block: &[u8], find: impl Fn(&[u8]) -> Option<usize>) -> usize {
+  let mut pos = 0;
+  let mut checksum = 0usize;
+  while let Some(hit) = find(&block[pos..]) {
+    pos += hit + 2;
+    checksum = checksum.wrapping_add(pos);
+  }
+  checksum
+}
+
+/// `skip_until_pair` for a CRLF, against `skip_until` on the CR and a look at
+/// the next byte, and against `memchr::memmem` with its finder built once: one
+/// search to a CRLF at the end of the buffer, and a walk over a header block.
+fn bench_pair(c: &mut Criterion) {
+  let finder = memchr::memmem::Finder::new(b"\r\n");
+
+  let mut group = c.benchmark_group("skip_until/pair/end_match");
+
+  for len in PAIR_LENGTHS {
+    let mut input = vec![b'a'; len];
+    input[len - 2..].copy_from_slice(b"\r\n");
+    group.throughput(Throughput::Bytes(len as u64));
+
+    group.bench_with_input(
+      BenchmarkId::new("skip_until_pair", len),
+      &input,
+      |b, input| {
+        b.iter(|| {
+          black_box(skip::skip_until_pair(
+            black_box(input.as_slice()),
+            black_box(b'\r'),
+            black_box(b'\n'),
+          ))
+        })
+      },
+    );
+
+    group.bench_with_input(
+      BenchmarkId::new("skip_until_then_next", len),
+      &input,
+      |b, input| {
+        b.iter(|| {
+          black_box(pair_by_first_byte(
+            black_box(input.as_slice()),
+            black_box(b'\r'),
+            black_box(b'\n'),
+          ))
+        })
+      },
+    );
+
+    group.bench_with_input(BenchmarkId::new("memmem", len), &input, |b, input| {
+      b.iter(|| black_box(finder.find(black_box(input.as_slice()))))
+    });
+  }
+
+  group.finish();
+
+  let mut group = c.benchmark_group("skip_until/pair/header_block");
+  group.throughput(Throughput::Bytes(HEADER_BLOCK.len() as u64));
+
+  group.bench_function("skip_until_pair", |b| {
+    b.iter(|| {
+      black_box(walk_lines(black_box(HEADER_BLOCK), |rest| {
+        skip::skip_until_pair(rest, black_box(b'\r'), black_box(b'\n'))
+      }))
+    })
+  });
+
+  group.bench_function("skip_until_then_next", |b| {
+    b.iter(|| {
+      black_box(walk_lines(black_box(HEADER_BLOCK), |rest| {
+        pair_by_first_byte(rest, black_box(b'\r'), black_box(b'\n'))
+      }))
+    })
+  });
+
+  group.bench_function("memmem", |b| {
+    b.iter(|| {
+      black_box(walk_lines(black_box(HEADER_BLOCK), |rest| {
+        finder.find(rest)
+      }))
+    })
+  });
+
+  group.finish();
+}
+
 criterion_group!(
   benches,
   bench_micro_end_match,
@@ -495,6 +624,7 @@ criterion_group!(
   bench_graphql_ignored_workload,
   bench_quote_or_escape_workload,
   bench_comment_newline_workload,
-  bench_or_non_ascii
+  bench_or_non_ascii,
+  bench_pair
 );
 criterion_main!(benches);

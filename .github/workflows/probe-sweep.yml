@@ -71,10 +71,12 @@ name: probe-sweep
 # widened probe is not in that category: it fails a build rather than a check,
 # and there is no green tick to merge past.
 #
-# **Nothing at all covers AVX-512 or wasm `simd128`, and that is a statement
-# rather than an omission.** No hosted runner has AVX-512, no workflow times
-# `simd128`, and no threshold can be applied to a measurement that does not
-# exist. Those two backends are guarded by review.
+# **Nothing covers wasm `simd128` here, and AVX-512 depends on runner pool
+# allocation.** Hosted `ubuntu-latest` frequently provides Ice Lake-class
+# AVX-512 (28 of 40 sampled Benchmarks jobs: AMD EPYC 9V45/9V74 and Intel Xeon
+# 6975P-C/6973P-C/8573C; 12 of 40 lacked it, mostly AMD EPYC 7763 plus one
+# AVX-512-masked 9V74 VM), but the pool cannot be pinned to a CPU model. No
+# workflow times `simd128`.
 #
 # This job does fail, loudly, on anything structural: a swept scanner that the
 # backend does not generate with `skip_ascii_class!` and so cannot respond to
@@ -93,13 +95,14 @@ name: probe-sweep
 #
 # # Why AVX-512 is optional, and why SDE is not used to time it
 #
-# GitHub-hosted x86 runners are a mix of Intel Xeon (AVX-512 on some
-# generations) and AMD EPYC (none), so the AVX-512 leg times its sweep only
-# when the runner has every flag of the tier's Ice Lake set: AVX2, AVX-512F,
-# AVX-512BW and AVX-512VBMI2 (`ci/cpu_tier.sh`). AVX-512BW alone is not
-# enough. A Skylake-SP or Cascade Lake Xeon has it and lacks VBMI2, so the
-# dispatcher runs AVX2 there, and a leg that checked AVX-512BW alone would
-# publish AVX2 timings under the AVX-512 name.
+# GitHub-hosted `ubuntu-latest` x86 runners are a mix of Ice Lake-class AVX-512
+# CPUs (28 of 40 sampled Benchmarks jobs: EPYC 9V45/9V74, Xeon
+# 6975P-C/6973P-C/8573C) and AVX2-only runners (12 of 40: EPYC 7763 and one
+# masked 9V74 VM). The AVX-512 leg times its sweep only when the runner holds
+# every flag of the Ice Lake set (`ci/cpu_tier.sh`, 34 features). A Skylake-SP
+# or Cascade Lake Xeon lacks Ice Lake extensions, so the dispatcher runs AVX2
+# there, and checking `ci/cpu_tier.sh` prevents publishing AVX2 timings under
+# the AVX-512 name.
 #
 # It is the *only* leg allowed to finish without a measurement, and it says so
 # in its own name. Every other tier carries `required_measurement: true` and
@@ -131,8 +134,9 @@ on:
     inputs:
       runner:
         description: >-
-          Runner label. GitHub's shared x86 pool rarely offers AVX-512; point
-          this at a runner that has it to fill in that leg.
+          Runner label. Hosted `ubuntu-latest` allocates Ice Lake-class AVX-512
+          on most jobs (~70% in the 40-job sample) and AVX2-only runners on the
+          rest; override this to target a specific runner label.
         required: false
         default: ubuntu-latest
   schedule:
@@ -147,7 +151,7 @@ env:
 
 jobs:
   sweep:
-    name: sweep-${{ matrix.tier }}${{ matrix.required_measurement && ' (must measure)' || ' (optional, needs AVX-512 hardware)' }}
+    name: sweep-${{ matrix.tier }}${{ matrix.slot && format('-{0}', matrix.slot) || '' }}${{ matrix.required_measurement && ' (must measure)' || ' (optional, needs AVX-512 hardware)' }}
     runs-on: ${{ github.event.inputs.runner || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
@@ -165,8 +169,8 @@ jobs:
           # be a member of `probes`, or the reporter cannot find its baseline.
           #
           # `required_measurement` says whether this leg is allowed to finish
-          # having timed nothing. Only AVX-512 is, and only because no hosted
-          # runner has the hardware.
+          # having timed nothing. Only AVX-512 is, because the hosted pool
+          # mixes AVX-512 and AVX2-only runners and cannot pin a CPU model.
           #
           # None of these is enforced by being written here.
           # `ci/check_probe_matrix.py` holds `default_probe` against the
@@ -187,6 +191,37 @@ jobs:
             required_measurement: true
             isolate: --cfg memspan_disable_avx512
           - tier: avx512
+            slot: 1
+            default_probe: 64
+            probes: "64,32,16,8"
+            required_measurement: false
+            isolate: ""
+          - tier: avx512
+            slot: 2
+            default_probe: 64
+            probes: "64,32,16,8"
+            required_measurement: false
+            isolate: ""
+          - tier: avx512
+            slot: 3
+            default_probe: 64
+            probes: "64,32,16,8"
+            required_measurement: false
+            isolate: ""
+          - tier: avx512
+            slot: 4
+            default_probe: 64
+            probes: "64,32,16,8"
+            required_measurement: false
+            isolate: ""
+          - tier: avx512
+            slot: 5
+            default_probe: 64
+            probes: "64,32,16,8"
+            required_measurement: false
+            isolate: ""
+          - tier: avx512
+            slot: 6
             default_probe: 64
             probes: "64,32,16,8"
             required_measurement: false
@@ -264,12 +299,13 @@ jobs:
             echo "report \`${{ steps.cpu.outputs.missing }}\`, so it cannot run the"
             echo "\`${{ matrix.tier }}\` tier and there is nothing to time."
             echo
-            echo "This is expected for AVX-512 on GitHub's shared pool. The tier needs the"
-            echo "whole Ice Lake set (AVX2, AVX-512F, AVX-512BW and AVX-512VBMI2), so a"
+            echo "This can happen for AVX-512 on GitHub's shared pool (12 of 40 sampled"
+            echo "jobs across Benchmarks runs 48485165182..48789007114 lacked AVX-512)."
+            echo "The tier needs the whole Ice Lake set (\`ci/cpu_tier.sh\`), so a"
             echo "Skylake-SP or Cascade Lake Xeon does not have it either. Re-dispatch the"
-            echo "workflow with a runner that has it to fill this leg in. The sweep is"
-            echo "deliberately **not** run under Intel SDE: SDE is a functional emulator"
-            echo "and its wall-clock output measures the emulator, not the CPU."
+            echo "workflow to draw an AVX-512 runner. The sweep is deliberately **not**"
+            echo "run under Intel SDE: SDE is a functional emulator and its wall-clock"
+            echo "output measures the emulator, not the CPU."
           } >> "$GITHUB_STEP_SUMMARY"
 
       # Each width needs its own build, and they must coexist so the rounds can
@@ -297,7 +333,7 @@ jobs:
             echo "::group::test probe=$probe"
             CARGO_TARGET_DIR="$PWD/target-p$probe" \
             RUSTFLAGS="${{ matrix.isolate }} --cfg memspan_class_probe=\"$probe\"" \
-              cargo test --all-features --test short_run_differential
+              cargo test --all-features --test short_run_differential --test alignment_differential
             echo "::endgroup::"
           done
 
@@ -358,7 +394,7 @@ jobs:
         if: steps.cpu.outputs.available == 'true'
         uses: actions/upload-artifact@v7
         with:
-          name: probe-sweep-${{ matrix.tier }}
+          name: probe-sweep-${{ matrix.tier }}${{ matrix.slot && format('-slot{0}', matrix.slot) || '' }}
           path: ${{ github.workspace }}/criterion-sweep
           if-no-files-found: error
 
