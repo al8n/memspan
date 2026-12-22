@@ -298,7 +298,7 @@ fn first_equals_second_and_overlapping_triples() {
   let all_tiers = tiers();
 
   // `first == second` across several byte values including 0x00 and 0xFF.
-  let pairs: &[(u8, u8)] = &[(b'a', b'a'), (0x00, 0x00), (0xFF, 0xFF), (b'\r', b'\r')];
+  const SAME_BYTES: &[u8] = &[b'a', 0x00, 0xFF, b'\r'];
   const LEN: usize = 262;
   let offsets: Vec<usize> = if cfg!(miri) {
     vec![
@@ -308,7 +308,7 @@ fn first_equals_second_and_overlapping_triples() {
     (0..=260).collect()
   };
 
-  for &(byte, _) in pairs {
+  for &byte in SAME_BYTES {
     let fill = byte.wrapping_add(1);
     let mut buf = end_aligned(&[fill; LEN], 0);
     // Alternating `byte, fill, byte, fill, ...` has many `first` and `second`

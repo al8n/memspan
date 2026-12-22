@@ -505,9 +505,7 @@ pub(crate) fn scalar_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Optio
 /// where `input[i] == first && input[i + 1] == second`, or `None`.
 #[inline(always)]
 pub(crate) fn find_pair_scalar(input: &[u8], first: u8, second: u8) -> Option<usize> {
-  let Some(next) = input.get(1..) else {
-    return None;
-  };
+  let next = input.get(1..)?;
   for (i, (&a, &b)) in input.iter().zip(next.iter()).enumerate() {
     if a == first && b == second {
       return Some(i);
