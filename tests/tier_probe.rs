@@ -41,7 +41,7 @@ fn an_expectation_needs_the_probe() {
 mod probe {
   use memspan::{
     __tier_probe::{self, TIERS, Tier},
-    Class, ClassSpec,
+    Class, ClassSpec, Scanner, WithTier,
   };
 
   /// Under the narrowest vector gate of every tier (16 bytes), so each scan
@@ -97,6 +97,15 @@ mod probe {
       run: |len| {
         let needles: &[u8] = b"xyz";
         assert_eq!(memspan::skip_until(&run_of(b'a', len), needles), None);
+      },
+    },
+    Scan {
+      name: "skip_until_pair",
+      run: |len| {
+        assert_eq!(
+          memspan::skip_until_pair(&run_of(b'a', len), b'\r', b'\n'),
+          None
+        );
       },
     },
     Scan {
@@ -265,8 +274,10 @@ mod probe {
 
   /// The tiers an expectation admits: itself, and the tiers below it on its
   /// architecture. Every tier answers short inputs from a scalar arm, and the
-  /// AVX2 and AVX-512 tiers hand inputs too short for their own chunk to SSE2,
-  /// except under `memspan_disable_sse2`, where no SSE2 kernel runs at all.
+  /// AVX2 and AVX-512 tiers hand inputs too short for their own chunk to SSE2
+  /// (or to the 128-bit x86-64-v3 kernel, counted under `Tier::Avx2`, for
+  /// generic class scans at 16..32 bytes), except under `memspan_disable_sse2`,
+  /// where no SSE2 kernel runs at all.
   fn admitted(expected: Tier) -> &'static [Tier] {
     let no_sse2 = cfg!(memspan_disable_sse2);
     match expected {
@@ -334,9 +345,87 @@ mod probe {
       }
     }
 
+    struct DispatchAll(usize);
+
+    impl WithTier for DispatchAll {
+      type Output = ();
+
+      #[inline(always)]
+      fn call<S: Scanner>(self, scan: S) {
+        let len = self.0;
+        let needles: &[u8] = b"xyz";
+        assert_eq!(scan.skip_until(&run_of(b'a', len), b'z'), None);
+        assert_eq!(scan.skip_until(&run_of(b'a', len), *b"wxyz"), None);
+        assert_eq!(scan.skip_until(&run_of(b'a', len), needles), None);
+        assert_eq!(scan.skip_until_pair(&run_of(b'a', len), b'\r', b'\n'), None);
+        assert_eq!(scan.skip_until_or_non_ascii(&run_of(b'a', len), b'"'), None);
+        assert_eq!(scan.skip_until_newline(&run_of(b'a', len)), len);
+        assert!(!scan.contains_any(&run_of(b'a', len), b'z'));
+        assert_eq!(scan.skip_while(&run_of(b'a', len), *b"ab"), len);
+        assert_eq!(scan.count_matches(&run_of(b'a', len), b'a'), len);
+        assert_eq!(scan.find_last(&run_of(b'a', len), b'a'), len.checked_sub(1));
+        assert_eq!(scan.skip_binary(&run_of(b'1', len)), len);
+        assert_eq!(scan.skip_digits(&run_of(b'7', len)), len);
+        assert_eq!(scan.skip_hex_digits(&run_of(b'f', len)), len);
+        assert_eq!(scan.skip_octal_digits(&run_of(b'7', len)), len);
+        assert_eq!(scan.skip_whitespace(&run_of(b' ', len)), len);
+        assert_eq!(scan.skip_alpha(&run_of(b'q', len)), len);
+        assert_eq!(scan.skip_alphanumeric(&run_of(b'q', len)), len);
+        assert_eq!(scan.skip_ident_start(&run_of(b'_', len)), len);
+        assert_eq!(scan.skip_ident(&run_of(b'_', len)), len);
+        assert_eq!(scan.skip_lower(&run_of(b'q', len)), len);
+        assert_eq!(scan.skip_upper(&run_of(b'Q', len)), len);
+        assert_eq!(scan.skip_ascii(&run_of(b'~', len)), len);
+        assert_eq!(scan.skip_non_ascii(&run_of(0xFF, len)), len);
+        assert_eq!(scan.skip_ascii_graphic(&run_of(b'!', len)), len);
+        assert_eq!(scan.skip_ascii_control(&run_of(0x7F, len)), len);
+        assert_eq!(scan.skip_while_class::<Word>(&run_of(b'a', len)), len);
+        assert_eq!(scan.skip_until_class::<Word>(&run_of(b'.', len)), None);
+        assert_eq!(scan.skip_tchar(&run_of(b'a', len)), len);
+        assert_eq!(scan.skip_field_content(&run_of(b' ', len)), len);
+      }
+    }
+
+    let mut dispatch_total = [0usize; TIERS];
+    for len in [SHORT, LONG] {
+      __tier_probe::reset();
+      memspan::dispatch(DispatchAll(len));
+      let hits = __tier_probe::snapshot();
+      for (sum, count) in dispatch_total.iter_mut().zip(hits) {
+        *sum += count;
+      }
+      for tier in Tier::ALL {
+        let count = hits[tier as usize];
+        if count > 0 && !admits.contains(&tier) {
+          outside.push(format!(
+            "  dispatch, len {len}: ran {} {count} time(s)",
+            tier.name()
+          ));
+        }
+      }
+    }
+
+    __tier_probe::reset();
+    memspan::Tier::scalar().dispatch(DispatchAll(LONG));
+    let scalar_dispatch_hits = __tier_probe::snapshot();
+    for tier in Tier::ALL {
+      if tier != Tier::Scalar && scalar_dispatch_hits[tier as usize] > 0 {
+        outside.push(format!(
+          "  Tier::scalar().dispatch, len {LONG}: ran {} {} time(s)",
+          tier.name(),
+          scalar_dispatch_hits[tier as usize]
+        ));
+      }
+    }
+
     println!("kernels entered per tier, expecting {}:", expected.name());
     for tier in Tier::ALL {
-      println!("  {:>7}  {}", tier.name(), total[tier as usize]);
+      println!(
+        "  {:>7}  {} (dispatch: {})",
+        tier.name(),
+        total[tier as usize],
+        dispatch_total[tier as usize]
+      );
     }
 
     // A tier above the leg's is the more telling failure, so it is checked
@@ -353,6 +442,16 @@ mod probe {
       "no scan entered a {} kernel, so this build or this runner does not run the tier \
        MEMSPAN_EXPECT_TIER names",
       expected.name()
+    );
+    assert!(
+      dispatch_total[expected as usize] > 0,
+      "no dispatched scan entered a {} kernel, so `memspan::dispatch` did not run the tier \
+       MEMSPAN_EXPECT_TIER names",
+      expected.name()
+    );
+    assert!(
+      scalar_dispatch_hits[Tier::Scalar as usize] > 0,
+      "Tier::scalar().dispatch entered no scalar kernel"
     );
   }
 }

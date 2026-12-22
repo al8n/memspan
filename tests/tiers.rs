@@ -4,9 +4,14 @@
 //! the 26 `*_with` scans has to answer at every tier this host can hold exactly
 //! as it answers at `Tier::scalar()`. The tiers are the safe constructors,
 //! `scalar`, `baseline`, `current` and, under `std`, `detect`; on x86_64 also
-//! `assume_avx2` and `assume_avx512`, each taken only where
+//! `assume_x86_64_v3` and `assume_ice_lake`, each taken only where
 //! `is_x86_feature_detected!` confirms every feature its `# Safety` names; and
 //! each of those lowered by `at_most` to every `TierKind`.
+//!
+//! On x86_64 the two sets those `# Safety` sections name, 18 and 34 features,
+//! are written out by hand here rather than taken from `src/tier.rs`. They are
+//! the independent reading of the CPU that the assumed tiers rest on, and that
+//! `Tier::detect` is held to.
 //!
 //! The inputs are 0 to 130 bytes long, which reaches every tier's scalar
 //! answer, its 16-, 32- or 64-byte chunk, the 2x-unrolled loops of the 16- and
@@ -31,6 +36,9 @@
 //! The scalar tier's search for one to three needles is checked on its own: at
 //! every position of every length up to 70 and of 1000, and beside the bytes
 //! that a word-at-a-time search can misreport.
+//!
+//! A slice set's SSE2 arm, which on x86_64 runs out of line, is checked from a
+//! generic caller and from a plain one, on the 16 to 31 bytes that reach it.
 //!
 //! Under miri the lengths shrink to the boundaries; `lengths` says why.
 //!
@@ -105,32 +113,144 @@ fn detected() -> Option<Tier> {
   None
 }
 
-/// The tiers only an `unsafe` constructor makes: `assume_avx2` and
-/// `assume_avx512`, each where this CPU has every feature its `# Safety`
+/// The listed target features this CPU does not report, in the sense
+/// `is_x86_feature_detected!` checks. That macro takes literal tokens only, so
+/// each list is written out at its call.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+macro_rules! undetected {
+  ($($feature:tt),+ $(,)?) => {{
+    let mut missing: Vec<&'static str> = Vec::new();
+    $(
+      if !std::arch::is_x86_feature_detected!($feature) {
+        missing.push($feature);
+      }
+    )+
+    missing
+  }};
+}
+
+/// The features of x86-64-v3, the AVX2 tier's set, that this CPU lacks. The 18
+/// are written out by hand, as `rustc --print cfg -C target-cpu=x86-64-v3`
+/// lists them, and not read from `src/tier.rs`.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn missing_x86_64_v3() -> Vec<&'static str> {
+  undetected!(
+    "avx",
+    "avx2",
+    "bmi1",
+    "bmi2",
+    "cmpxchg16b",
+    "f16c",
+    "fma",
+    "fxsr",
+    "lzcnt",
+    "movbe",
+    "popcnt",
+    "sse",
+    "sse2",
+    "sse3",
+    "sse4.1",
+    "sse4.2",
+    "ssse3",
+    "xsave",
+  )
+}
+
+/// The features of the Ice Lake set, the AVX-512 tier's, that this CPU lacks.
+/// The 34 are written out by hand, and not read from `src/tier.rs`: the 18 of
+/// x86-64-v3, and the 16 Ice Lake features with a 512-bit vector form or
+/// implied by one.
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn missing_ice_lake() -> Vec<&'static str> {
+  undetected!(
+    "avx",
+    "avx2",
+    "bmi1",
+    "bmi2",
+    "cmpxchg16b",
+    "f16c",
+    "fma",
+    "fxsr",
+    "lzcnt",
+    "movbe",
+    "popcnt",
+    "sse",
+    "sse2",
+    "sse3",
+    "sse4.1",
+    "sse4.2",
+    "ssse3",
+    "xsave",
+    "aes",
+    "avx512bitalg",
+    "avx512bw",
+    "avx512cd",
+    "avx512dq",
+    "avx512f",
+    "avx512ifma",
+    "avx512vbmi",
+    "avx512vbmi2",
+    "avx512vl",
+    "avx512vnni",
+    "avx512vpopcntdq",
+    "gfni",
+    "pclmulqdq",
+    "vaes",
+    "vpclmulqdq",
+  )
+}
+
+/// The tiers only an `unsafe` constructor makes: `assume_x86_64_v3` and
+/// `assume_ice_lake`, each where this CPU has every feature its `# Safety`
 /// names. The highest comes last.
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 fn assumed() -> Vec<Tier> {
-  use std::arch::is_x86_feature_detected;
-
   let mut tiers = Vec::new();
-  if is_x86_feature_detected!("sse2") && is_x86_feature_detected!("avx2") {
-    // SAFETY: `assume_avx2`'s `# Safety` names AVX2 and SSE2, and
-    // `is_x86_feature_detected!` has just confirmed both on the CPU that runs
-    // this test, which is the CPU that runs every scan the tier is handed to.
-    tiers.push(unsafe { Tier::assume_avx2() });
+  if missing_x86_64_v3().is_empty() {
+    // SAFETY: `assume_x86_64_v3`'s `# Safety` names the 18 features of
+    // x86-64-v3. `is_x86_feature_detected!` has just confirmed each of them,
+    // from this file's own list (`missing_x86_64_v3`), which is written out by
+    // hand as the independent oracle rather than taken from the crate, on the
+    // CPU that runs this test: the CPU that runs every scan the tier is handed
+    // to.
+    tiers.push(unsafe { Tier::assume_x86_64_v3() });
   }
-  if is_x86_feature_detected!("avx2")
-    && is_x86_feature_detected!("avx512f")
-    && is_x86_feature_detected!("avx512bw")
-    && is_x86_feature_detected!("avx512vbmi2")
-  {
-    // SAFETY: `assume_avx512`'s `# Safety` names AVX2, AVX-512F, AVX-512BW and
-    // AVX-512VBMI2, and `is_x86_feature_detected!` has just confirmed all four
-    // on the CPU that runs this test, which is the CPU that runs every scan the
-    // tier is handed to.
-    tiers.push(unsafe { Tier::assume_avx512() });
+  if missing_ice_lake().is_empty() {
+    // SAFETY: `assume_ice_lake`'s `# Safety` names the 34 features of the Ice
+    // Lake set. `is_x86_feature_detected!` has just confirmed each of them,
+    // from this file's own list (`missing_ice_lake`), which is written out by
+    // hand as the independent oracle rather than taken from the crate, on the
+    // CPU that runs this test: the CPU that runs every scan the tier is handed
+    // to.
+    tiers.push(unsafe { Tier::assume_ice_lake() });
   }
   tiers
+}
+
+/// `Tier::detect` takes the tier this file's own reading of the CPU names: the
+/// AVX-512 tier when the CPU reports all 34 features of the Ice Lake set, else
+/// the AVX2 tier when it reports all 18 of x86-64-v3, else SSE2, each lowered
+/// by CI's cfgs as `detect` lowers it. On the CPUs CI has, this shows that
+/// each set suffices; that each member is required is the static check's to
+/// show.
+#[cfg(all(feature = "std", target_arch = "x86_64", target_feature = "sse2"))]
+#[test]
+fn detect_matches_an_independent_reading_of_the_cpu() {
+  let (missing_v3, missing) = (missing_x86_64_v3(), missing_ice_lake());
+  let expected = if cfg!(memspan_force_scalar) {
+    TierKind::Scalar
+  } else if !cfg!(memspan_disable_avx512) && !cfg!(memspan_disable_avx2) && missing.is_empty() {
+    TierKind::Avx512
+  } else if !cfg!(memspan_disable_avx2) && missing_v3.is_empty() {
+    TierKind::Avx2
+  } else if cfg!(memspan_disable_sse2) {
+    // `detect` then falls back to the baseline lowered to SSE2, and under this
+    // knob a baseline without the x86-64-v3 set is scalar.
+    TierKind::Scalar
+  } else {
+    TierKind::Sse2
+  };
+  assert_eq!(Tier::detect().kind(), expected, "{missing:?}");
 }
 
 /// Off x86_64 no tier needs an `unsafe` constructor.
@@ -685,6 +805,13 @@ test_classes! {
   Empty = (b"", &[]);
   /// All 256 byte values, as one range.
   Every = (b"", &[(0x00, 0xFF)]);
+  /// Eight distinct non-empty high-nibble rows (incl. high bit set) — sits at
+  /// the exact `Rectangles` upper boundary with `ascii_only = false`.
+  EightRows = (b"\x00\x11\x22\x33\x44\x55\x66\x88", &[]);
+  /// Nine distinct non-empty high-nibble rows — crosses into `Universal`.
+  NineRows = (b"\x00\x11\x22\x33\x44\x55\x66\x77\x88", &[]);
+  /// Two single bytes (cost 2) — stays on the compare path below `TABLE_MIN`.
+  TwoEntries = (b"\r\n", &[]);
 }
 
 /// Whether `byte` is in `C`, read off the bytes and ranges `C` is built from.
@@ -786,6 +913,9 @@ fn every_class_scan_answers_as_a_plain_scan_at_every_tier() {
     check_class::<HighEnd>(&tiers, &lengths),
     check_class::<Empty>(&tiers, &lengths),
     check_class::<Every>(&tiers, &lengths),
+    check_class::<EightRows>(&tiers, &lengths),
+    check_class::<NineRows>(&tiers, &lengths),
+    check_class::<TwoEntries>(&tiers, &lengths),
   ];
   println!("inputs per class: {checked:?}, at {tiers:?}");
   assert!(
@@ -1066,6 +1196,189 @@ fn the_rfc_9110_classes_answer_as_their_rules_at_every_tier() {
   assert!(checked > 0, "the sweep checked nothing");
 }
 
+/// Every ordered pair of byte values `(a, b)` is classified identically at
+/// every tier for `Tchar` and `FieldContent`, planted at even+odd 16-bit lane
+/// positions past each backend's scalar probe (16..31B `_v3`, 32B AVX2, and
+/// 64B AVX-512), ruling out cross-lane `srli_epi16` carry interference in the
+/// nibble-table kernels.
+#[test]
+#[cfg_attr(
+  miri,
+  ignore = "65,536 byte-pair sweep; miri covers table paths via unit and boundary tests"
+)]
+fn every_byte_pair_is_classified_alike() {
+  let _guard = lock();
+  let tiers = tiers();
+  let mut buf24 = [b'a'; 24];
+  let mut buf48 = [b'a'; 48];
+  let mut buf96 = [b'a'; 96];
+  for built_in in &BUILT_INS {
+    let (name, with, rule) = (built_in.name, built_in.with, built_in.rule);
+    for a in 0u8..=255 {
+      for b in 0u8..=255 {
+        buf24[16] = a;
+        buf24[17] = b;
+        buf48[32] = a;
+        buf48[33] = b;
+        buf96[64] = a;
+        buf96[65] = b;
+        let want24 = if !rule(a) {
+          16
+        } else if !rule(b) {
+          17
+        } else {
+          24
+        };
+        let want48 = if !rule(a) {
+          32
+        } else if !rule(b) {
+          33
+        } else {
+          48
+        };
+        let want96 = if !rule(a) {
+          64
+        } else if !rule(b) {
+          65
+        } else {
+          96
+        };
+        for &tier in &tiers {
+          assert_eq!(
+            with(tier, &buf24),
+            want24,
+            "{name}_with len=24 pair=({a:#04x},{b:#04x}) at {tier:?}"
+          );
+          assert_eq!(
+            with(tier, &buf48),
+            want48,
+            "{name}_with len=48 pair=({a:#04x},{b:#04x}) at {tier:?}"
+          );
+          assert_eq!(
+            with(tier, &buf96),
+            want96,
+            "{name}_with len=96 pair=({a:#04x},{b:#04x}) at {tier:?}"
+          );
+        }
+      }
+    }
+  }
+}
+
+/// Every byte value `0x00..=0xFF` planted at SIMD and 4x-unrolled chunk
+/// boundaries produces the exact answer across all tiers for `skip_ascii`,
+/// `skip_non_ascii`, and empty-needle `skip_until_or_non_ascii`.
+#[test]
+fn ascii_sign_bit_scans_agree_on_every_byte_at_every_tier() {
+  let _guard = lock();
+  let tiers = tiers();
+  let values = planted_values();
+  let offsets: &[usize] = if cfg!(miri) {
+    &[0, 15, 16, 31, 64, 128]
+  } else {
+    &[
+      0, 1, 7, 8, 15, 16, 31, 32, 63, 64, 127, 128, 255, 256, 260, 320,
+    ]
+  };
+  let buf_len = if cfg!(miri) { 140 } else { 340 };
+  let mut ascii_buf = end_aligned(&vec![b'a'; buf_len], 0);
+  let mut non_ascii_buf = end_aligned(&vec![0xFFu8; buf_len], 0);
+
+  for &at in offsets {
+    for &byte in &values {
+      ascii_buf[at] = byte;
+      non_ascii_buf[at] = byte;
+      let want_ascii = if byte.is_ascii() { buf_len } else { at };
+      let want_until = if byte.is_ascii() { None } else { Some(at) };
+      let want_non_ascii = if byte.is_ascii() { at } else { buf_len };
+      for &tier in &tiers {
+        assert_eq!(
+          memspan::skip_ascii_with(tier, &ascii_buf),
+          want_ascii,
+          "skip_ascii_with {byte:#04x} at {at} tier {tier:?}"
+        );
+        assert_eq!(
+          memspan::skip_until_or_non_ascii_with(tier, &ascii_buf, []),
+          want_until,
+          "skip_until_or_non_ascii_with([]) {byte:#04x} at {at} tier {tier:?}"
+        );
+        assert_eq!(
+          memspan::skip_non_ascii_with(tier, &non_ascii_buf),
+          want_non_ascii,
+          "skip_non_ascii_with {byte:#04x} at {at} tier {tier:?}"
+        );
+      }
+      ascii_buf[at] = b'a';
+      non_ascii_buf[at] = 0xFF;
+    }
+  }
+}
+
+/// Large needle sets (> 8 underlying bytes, both fixed array and runtime slice)
+/// agree across all tiers at 1x, 2x+1, 3x and 4x+1 chunk boundaries for early
+/// hits, second-chunk hits, final-byte hits and complete misses.
+#[test]
+fn large_needle_sets_agree_across_chunk_boundaries() {
+  let _guard = lock();
+  let tiers = tiers();
+  let needles_arr: [u8; 63] = *b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+  let needles_slice: &[u8] = &needles_arr;
+  let lengths: &[usize] = if cfg!(miri) {
+    &[33, 65, 129]
+  } else {
+    &[16, 32, 33, 48, 64, 65, 96, 128, 129, 192, 256, 257]
+  };
+
+  for &len in lengths {
+    let positions: &[Option<usize>] = if cfg!(miri) {
+      &[None, Some(0), Some(len - 1)]
+    } else {
+      &[None, Some(0), Some(16), Some(32), Some(64), Some(len - 1)]
+    };
+    for &pos in positions {
+      if let Some(p) = pos
+        && p >= len
+      {
+        continue;
+      }
+      let mut until_buf = vec![b'!'; len];
+      let mut while_buf = vec![b'a'; len];
+      if let Some(p) = pos {
+        until_buf[p] = b'0';
+        while_buf[p] = b'!';
+      }
+      let want_while = pos.unwrap_or(len);
+      for &tier in &tiers {
+        assert_eq!(
+          memspan::skip_until_with(tier, &until_buf, needles_arr),
+          pos,
+          "skip_until_with [u8; 63] len={len} pos={pos:?} tier={tier:?}"
+        );
+        assert_eq!(
+          memspan::skip_until_with(tier, &until_buf, needles_slice),
+          pos,
+          "skip_until_with &[u8] len={len} pos={pos:?} tier={tier:?}"
+        );
+        assert_eq!(
+          memspan::skip_until_or_non_ascii_with(tier, &until_buf, needles_arr),
+          pos,
+          "skip_until_or_non_ascii_with [u8; 63] len={len} pos={pos:?} tier={tier:?}"
+        );
+        assert_eq!(
+          memspan::skip_while_with(tier, &while_buf, needles_arr),
+          want_while,
+          "skip_while_with [u8; 63] len={len} pos={pos:?} tier={tier:?}"
+        );
+        assert_eq!(
+          memspan::skip_while_with(tier, &while_buf, needles_slice),
+          want_while,
+          "skip_while_with &[u8] len={len} pos={pos:?} tier={tier:?}"
+        );
+      }
+    }
+  }
+}
+
 // ── the scalar tier over one to three needles ────────────────────────────────
 
 /// The lengths the scalar tier's needle search is checked at: every length from
@@ -1256,6 +1569,107 @@ fn a_byte_one_bit_from_a_needle_never_moves_the_answer() {
   assert!(search.inputs > 0, "the sweep checked nothing");
 }
 
+/// `skip_until` over `until` and `skip_while` over `run`, at `tier`, or without
+/// a tier for `None`, from a caller generic over the needle type.
+#[inline(never)]
+fn slice_scans_generic<Nd: Needles + Copy>(
+  tier: Option<Tier>,
+  until: &[u8],
+  run: &[u8],
+  needles: Nd,
+) -> (Option<usize>, usize) {
+  match tier {
+    Some(tier) => (
+      memspan::skip_until_with(tier, until, needles),
+      memspan::skip_while_with(tier, run, needles),
+    ),
+    None => (
+      memspan::skip_until(until, needles),
+      memspan::skip_while(run, needles),
+    ),
+  }
+}
+
+/// [`slice_scans_generic`], from a caller that names `&[u8]`.
+#[inline(never)]
+fn slice_scans_plain(
+  tier: Option<Tier>,
+  until: &[u8],
+  run: &[u8],
+  needles: &[u8],
+) -> (Option<usize>, usize) {
+  match tier {
+    Some(tier) => (
+      memspan::skip_until_with(tier, until, needles),
+      memspan::skip_while_with(tier, run, needles),
+    ),
+    None => (
+      memspan::skip_until(until, needles),
+      memspan::skip_while(run, needles),
+    ),
+  }
+}
+
+/// A slice set's SSE2 arm answers as the scalar tier does, from a caller
+/// generic over the needle type and from one that names `&[u8]`. On x86_64
+/// that arm runs out of line, on a needle type of its own. The inputs are 16
+/// to 31 bytes long, which reach the SSE2 kernel at every x86 tier above
+/// scalar, and the sets hold one to nine needles, every count the kernel
+/// treats apart. A needle, or in a run of needles a byte outside the set, sits
+/// at the first, the middle or the last byte, or nowhere.
+#[test]
+fn a_slice_sets_sse2_arm_answers_from_generic_and_plain_callers() {
+  const SET: &[u8] = b"\n,;:|#@!?";
+  let _guard = lock();
+  let tiers: Vec<Option<Tier>> = std::iter::once(None)
+    .chain(tiers().into_iter().map(Some))
+    .collect();
+  let lengths: Vec<usize> = if cfg!(miri) {
+    vec![16, 17, 31]
+  } else {
+    (16..32).collect()
+  };
+  let mut inputs = 0usize;
+  for n in 1..=SET.len() {
+    let set = &SET[..n];
+    for &len in &lengths {
+      for at in positions(len) {
+        let mut until = vec![FILLER; len];
+        let mut run: Vec<u8> = (0..len).map(|i| set[i % n]).collect();
+        if let Some(at) = at {
+          until[at] = set[at % n];
+          run[at] = FILLER;
+        }
+        let (until, run) = (end_aligned(&until, 0), end_aligned(&run, 0));
+        let scalar = (
+          memspan::skip_until_with(Tier::scalar(), &until, set),
+          memspan::skip_while_with(Tier::scalar(), &run, set),
+        );
+        assert_eq!(
+          scalar,
+          (at, at.unwrap_or(len)),
+          "{n} needles at Tier::scalar(), len {len}, at {at:?}"
+        );
+        for &tier in &tiers {
+          assert_eq!(
+            slice_scans_generic(tier, &until, &run, set),
+            scalar,
+            "{n} needles from a generic caller at {tier:?}, len {len}, at {at:?}"
+          );
+          assert_eq!(
+            slice_scans_plain(tier, &until, &run, set),
+            scalar,
+            "{n} needles from a plain caller at {tier:?}, len {len}, at {at:?}"
+          );
+        }
+        inputs += 1;
+      }
+    }
+  }
+  println!("{inputs} inputs, without a tier and at {tiers:?}");
+  assert!(inputs > 0, "the sweep checked nothing");
+}
+
 /// Under `--cfg memspan_tier_probe`, which counts the kernels each dispatch
 /// tier enters: a scan enters the kernels of the tier it is handed. Modelled
 /// on `tests/tier_probe.rs`.
@@ -1439,6 +1853,7 @@ mod probe {
         entered[Counter::Scalar as usize] > 0,
         "{start:?} lowered to SSE2 under memspan_disable_sse2 entered no scalar arm"
       );
+      println!("memspan_disable_sse2: {start:?} lowered to SSE2 answered from the scalar path");
     } else {
       assert!(
         entered[Counter::Sse2 as usize] > 0,
@@ -1536,5 +1951,110 @@ mod probe {
     }
     println!("{checked} class scans, at {tiers:?}");
     assert!(checked > 0, "no class scan ran");
+  }
+
+  /// Asserts that `entered` counts only scalar kernels, and at least one.
+  fn only_scalar(entered: &[usize; TIERS], what: &str) {
+    assert!(
+      entered[Counter::Scalar as usize] > 0,
+      "{what} entered no scalar arm"
+    );
+    for counter in Counter::ALL {
+      if counter != Counter::Scalar {
+        let count = entered[counter as usize];
+        assert_eq!(
+          count,
+          0,
+          "{what} entered {count} {} kernel(s)",
+          counter.name()
+        );
+      }
+    }
+  }
+
+  /// The scans without a tier argument answer an input shorter than one SSE2
+  /// chunk from their scalar loops, with no kernel entered, and as they answer
+  /// at `Tier::scalar()`: the prefix scans, the four class scans, and on x86
+  /// `count_matches` and `find_last`, whose short-input exit is x86's alone.
+  /// Each scan runs under `kernels_entered`, which holds `LOCK`, the
+  /// `Tier::scalar()` answers too.
+  #[test]
+  fn the_plain_scans_answer_short_inputs_without_a_kernel() {
+    let mut checked = 0usize;
+    for len in 0..16 {
+      for scan in &PREFIX_SCANS {
+        let name = scan.name;
+        let input = prefix_input(scan, len, None);
+        let (mut answer, mut scalar) = (0, 0);
+        let entered = kernels_entered(|| answer = black_box((scan.original)(&input)));
+        only_scalar(&entered, &format!("{name} over {len} bytes"));
+        kernels_entered(|| scalar = (scan.with)(Tier::scalar(), &input));
+        assert_eq!(answer, scalar, "{name} over {len} bytes");
+        checked += 1;
+      }
+      for scan in &CLASS_SCANS {
+        let name = scan.name;
+        let input = end_aligned(&vec![scan.fill; len], 0);
+        let (mut answer, mut scalar) = (0, 0);
+        let entered = kernels_entered(|| answer = black_box((scan.original)(&input)));
+        only_scalar(&entered, &format!("{name} over {len} bytes"));
+        kernels_entered(|| scalar = (scan.with)(Tier::scalar(), &input));
+        assert_eq!(answer, scalar, "{name} over {len} bytes");
+        checked += 1;
+      }
+      #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+      {
+        let needles = *b"\"\\";
+        let input = end_aligned(&[b'"'; 16][..len], 0);
+        let (mut counted, mut scalar) = (0, 0);
+        let entered =
+          kernels_entered(|| counted = black_box(memspan::count_matches(&input, needles)));
+        only_scalar(&entered, &format!("count_matches over {len} bytes"));
+        kernels_entered(|| scalar = memspan::count_matches_with(Tier::scalar(), &input, needles));
+        assert_eq!(counted, scalar, "count_matches over {len} bytes");
+        let (mut last, mut scalar) = (None, None);
+        let entered = kernels_entered(|| last = black_box(memspan::find_last(&input, needles)));
+        only_scalar(&entered, &format!("find_last over {len} bytes"));
+        kernels_entered(|| scalar = memspan::find_last_with(Tier::scalar(), &input, needles));
+        assert_eq!(last, scalar, "find_last over {len} bytes");
+        checked += 2;
+      }
+    }
+    println!("{checked} short scans");
+  }
+
+  /// On x86_64, generic class scans on 16..32-byte inputs enter the 128-bit
+  /// x86-64-v3 kernel (`Counter::Avx2`) at both AVX2 and AVX-512 tiers, even
+  /// under `memspan_disable_sse2`, and fall back to SSE2 (or scalar under
+  /// `memspan_disable_sse2`) at `TierKind::Sse2`.
+  #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+  #[test]
+  fn generic_classes_at_16_to_31_bytes_enter_v3_kernel_at_avx2_and_avx512() {
+    let tiers = super::tiers();
+    for &tier in &tiers {
+      let expected = match tier.kind() {
+        TierKind::Avx2 | TierKind::Avx512 => Counter::Avx2,
+        other => counter_of(other),
+      };
+      for len in [16usize, 24, 31] {
+        for scan in &CLASS_SCANS {
+          let input = end_aligned(&vec![scan.fill; len], 0);
+          let entered = kernels_entered(|| {
+            black_box((scan.with)(tier, &input));
+          });
+          for counter in Counter::ALL {
+            let count = entered[counter as usize];
+            assert_eq!(
+              count,
+              usize::from(counter == expected),
+              "{} len={len} at {tier:?} entered {count} {} kernel(s) (expected {})",
+              scan.name,
+              counter.name(),
+              expected.name()
+            );
+          }
+        }
+      }
+    }
   }
 }
