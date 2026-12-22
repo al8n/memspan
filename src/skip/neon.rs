@@ -1,15 +1,97 @@
-use core::arch::aarch64::uint8x16_t;
+use core::arch::aarch64::{uint8x16_t, uint8x16x2_t};
 
+use crate::class::table::{ClassTable, TableForm, UNIVERSAL_BIT_MASK};
 use crate::neon_safe::{
-  load_at, load_last, vandq_u8, vceqq_u8, vcltq_u8, vdupq_n_u8, vget_lane_u64, vorrq_u8,
-  vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16, vsubq_u8,
+  load_chunk, load_table, vandq_u8, vceqq_u8, vcltq_u8, vcltzq_s8, vdupq_n_u8, vget_lane_u64,
+  vgetq_lane_u64, vorrq_u8, vpmaxq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_u64_u8,
+  vreinterpretq_s8_u8, vreinterpretq_u16_u8, vreinterpretq_u64_u8, vshrn_n_u16, vshrq_n_u8,
+  vsubq_u8, vtstq_u8,
 };
 
 use crate::Needles;
 use crate::needles::NeedleSet;
 use crate::needles::arch::aarch64::eq_any_mask_neon;
 
+// The kernels below are forced inline only without debug assertions. A debug
+// build gives each inlined copy its own stack space, tens of KiB for one call
+// in the caller's frame, so there they stay functions of their own.
+
 const NEON_CHUNK_SIZE: usize = 16;
+
+/// Scalar probe width before the needle vector loop for fixed-count sets
+/// (`u8`, `[u8; N]`) in `skip_until`.
+///
+/// Measured by `.github/workflows/exit-test.yml` (`needle_probes=0,8,16,32,64`)
+/// on Neoverse-N2 and Apple M1:
+///
+/// | probe | Neoverse-N2 max_fs (gm_fs) | Apple M1 max_fs (gm_fs) |
+/// |-------|----------------------------|-------------------------|
+/// | 16    | 2.66x (0.88x)              | 3.87x (1.02x)           |
+/// | 8     | 1.98x (0.86x)              | 3.03x (0.93x)           |
+/// | **0** | **1.25x (0.92x)**          | **1.50x (0.92x)**       |
+const NEEDLE_PROBE: usize = super::needle_probe(0, NEON_CHUNK_SIZE);
+
+/// Scalar probe width for dynamic `&[u8]` slice needles (up to 8 bytes) in
+/// `skip_until` and for small-set `skip_while`.
+///
+/// On runtime slice sets (`graphql_ignored`, `quote_or_escape`) and short-run
+/// `skip_while` (`pretty_json`), width 0 runs at 1.66x–4.13x of width
+/// `NEON_CHUNK_SIZE`, while width 8 holds 0.82x–1.17x on both Neoverse-N2 and
+/// Apple M1. Overridden uniformly when `memspan_needle_probe` is set.
+const SHORT_NEEDLE_PROBE: usize = super::needle_probe(8, NEON_CHUNK_SIZE);
+
+/// Scalar probe width for needle sets with more than 8 underlying needle bytes.
+///
+/// Above 8 needles, the vector loop falls back to a linear per-needle compare
+/// chain while the scalar probe uses the word-at-a-time lookup table in
+/// `needles.rs`; keeping the full-chunk probe avoids linear-in-needles work on
+/// short hits and single-chunk inputs. Overridden uniformly when
+/// `memspan_needle_probe` is set.
+const LARGE_NEEDLE_PROBE: usize = super::needle_probe(NEON_CHUNK_SIZE, NEON_CHUNK_SIZE);
+
+const _: () = assert!(
+  NEON_CHUNK_SIZE.checked_sub(NEEDLE_PROBE).is_some()
+    && NEON_CHUNK_SIZE.checked_sub(SHORT_NEEDLE_PROBE).is_some()
+    && NEON_CHUNK_SIZE.checked_sub(LARGE_NEEDLE_PROBE).is_some()
+);
+const _: () = assert!(
+  super::NEEDLE_PROBE_OVERRIDE.is_some()
+    || (NEEDLE_PROBE == 0 && SHORT_NEEDLE_PROBE == 8 && LARGE_NEEDLE_PROBE == NEON_CHUNK_SIZE),
+  "NEON pins NEEDLE_PROBE=0, SHORT_NEEDLE_PROBE=8 and LARGE_NEEDLE_PROBE=NEON_CHUNK_SIZE (see doc comment)."
+);
+
+/// Minimum class cost (`bytes + 2 * ranges`) to select the nibble-table path
+/// for [`TableForm::Rectangles`].
+///
+/// The bars are (5, 7), measured on Neoverse-N2 and Apple M1
+/// (`.github/workflows/exit-test.yml`): cost-3 classes lose 1.14x–1.28x with
+/// tables and `boundary_2r` loses 1.07x on M1, while cost-5 `FieldContent`
+/// (0.80x–0.96x), cost-9 `Universal` (0.49x–0.71x) and cost-21 `Tchar`
+/// (0.18x–0.34x) win across both ARM64 runners.
+const TABLE_MIN: usize = super::table_min(5);
+/// Minimum class cost to select the nibble-table path for [`TableForm::Universal`].
+const TABLE_MIN_UNIVERSAL: usize = super::table_min(7);
+/// Scalar probe width before the nibble-table vector loop.
+///
+/// Unanimously 0 on Neoverse-N2 and Apple M1 (`.github/workflows/exit-test.yml`):
+///
+/// | probe | Neoverse-N2 max (gm_fs) | Apple M1 max (gm_fs) |
+/// |-------|-------------------------|----------------------|
+/// | 16    | 2.39x (0.95x)           | 2.80x (0.97x)        |
+/// | 8     | 1.76x (0.85x)           | 2.10x (0.85x)        |
+/// | 4     | 1.46x (0.79x)           | 1.63x (0.81x)        |
+/// | **0** | **1.15x (0.80x)**       | **1.22x (0.83x)**    |
+const TABLE_PROBE: usize = super::table_probe(0, NEON_CHUNK_SIZE);
+
+const _: () = assert!(NEON_CHUNK_SIZE.checked_sub(TABLE_PROBE).is_some());
+const _: () = assert!(
+  super::TABLE_MIN_OVERRIDE.is_some() || (TABLE_MIN == 5 && TABLE_MIN_UNIVERSAL == 7),
+  "NEON table cost bars are pinned at (5, 7) (see doc comment)."
+);
+const _: () = assert!(
+  super::TABLE_PROBE_OVERRIDE.is_some() || TABLE_PROBE == 0,
+  "NEON TABLE_PROBE is pinned at 0 (see doc comment)."
+);
 
 /// Bytes the ASCII-class kernels classify scalar before entering the vector
 /// loop.
@@ -199,13 +281,8 @@ fn upper_mask(chunk: uint8x16_t) -> uint8x16_t {
 }
 
 #[inline(always)]
-fn ascii_mask(chunk: uint8x16_t) -> uint8x16_t {
-  range_mask(chunk, 0x00, 0x7F)
-}
-
-#[inline(always)]
 fn non_ascii_mask(chunk: uint8x16_t) -> uint8x16_t {
-  range_mask(chunk, 0x80, 0xFF)
+  vcltzq_s8(vreinterpretq_s8_u8(chunk))
 }
 
 #[inline(always)]
@@ -220,29 +297,574 @@ fn ascii_control_mask(chunk: uint8x16_t) -> uint8x16_t {
   vorrq_u8(ctrl, del)
 }
 
+/// Returns `0xFF` in lanes whose byte is NOT RFC 9110 §5.5 field-content
+/// (`0x00..=0x08`, `0x0A..=0x1F`, `0x7F`), and `0x00` in valid lanes
+/// (`0x09`, `0x20..=0x7E`, `0x80..=0xFF`).
+///
+/// Computes `(v < 0x20 & v != 0x09) | (v == 0x7F)` in five pure-ALU NEON
+/// instructions with depth 3 and zero table loads. Because `0x09 < 0x20`,
+/// `eq09` is a lane-wise subset of `lt20`, so `vsubq_u8(lt20, eq09)` clears
+/// HTAB identically to a bit-clear (`0xFF - 0xFF = 0x00`, `0xFF - 0x00 = 0xFF`,
+/// `0x00 - 0x00 = 0x00`).
+#[inline(always)]
+fn field_content_bad_mask(chunk: uint8x16_t) -> uint8x16_t {
+  let lt20 = vcltq_u8(chunk, vdupq_n_u8(0x20));
+  let eq09 = vceqq_u8(chunk, vdupq_n_u8(0x09));
+  let eq7f = vceqq_u8(chunk, vdupq_n_u8(0x7F));
+  let ctrl_no_tab = vsubq_u8(lt20, eq09);
+  vorrq_u8(ctrl_no_tab, eq7f)
+}
+
+/// Aligned 4×-unrolled NEON tail for [`skip_field_content`] once the first
+/// four 16-byte chunks (`0..64`) have all verified valid (`input.len() >= 80`).
+///
+/// Marked `#[cold] #[inline]` (not `#[inline(never)]`) so hot HTTP header
+/// loops keep the compact 4-chunk inline fast path without register spills
+/// while each codegen unit retains an internal copy for link-time `no_panic`
+/// proofs.
+#[cold]
+#[inline]
+#[cfg(target_feature = "neon")]
+fn skip_field_content_long(input: &[u8]) -> usize {
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  // Caller verified `input[..64]` has no bad bytes and `len >= 80`, so
+  // stepping back `base_addr & 15` (0..=15) from 64 lands 16-byte aligned
+  // at offset `49..=64` whose overlap with `0..64` is already verified valid.
+  let aligned_off = (4 * NEON_CHUNK_SIZE).wrapping_sub(base_addr & (NEON_CHUNK_SIZE - 1));
+  let Some(aligned) = input.get(aligned_off..) else {
+    return super::cold_prefix_len_with(input, super::prefix_len_field_content);
+  };
+  let (chunks, tail) = aligned.as_chunks::<NEON_CHUNK_SIZE>();
+  let (quads, rem) = chunks.as_chunks::<4>();
+  for [b0, b1, b2, b3] in quads {
+    let m0 = field_content_bad_mask(load_chunk(b0));
+    let m1 = field_content_bad_mask(load_chunk(b1));
+    let m2 = field_content_bad_mask(load_chunk(b2));
+    let m3 = field_content_bad_mask(load_chunk(b3));
+    if any_nonzero(vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3))) {
+      let k0 = nibble_mask(m0);
+      if k0 != 0 {
+        return b0.as_ptr().addr().wrapping_sub(base_addr) + (k0.trailing_zeros() >> 2) as usize;
+      }
+      let k1 = nibble_mask(m1);
+      if k1 != 0 {
+        return b1.as_ptr().addr().wrapping_sub(base_addr) + (k1.trailing_zeros() >> 2) as usize;
+      }
+      let k2 = nibble_mask(m2);
+      if k2 != 0 {
+        return b2.as_ptr().addr().wrapping_sub(base_addr) + (k2.trailing_zeros() >> 2) as usize;
+      }
+      let k3 = nibble_mask(m3);
+      return b3.as_ptr().addr().wrapping_sub(base_addr) + (k3.trailing_zeros() >> 2) as usize;
+    }
+  }
+  for b in rem {
+    let bad = nibble_mask(field_content_bad_mask(load_chunk(b)));
+    if bad != 0 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + (bad.trailing_zeros() >> 2) as usize;
+    }
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_field_content);
+    };
+    let bad = nibble_mask(field_content_bad_mask(load_chunk(last)));
+    if bad != 0 {
+      return len.wrapping_sub(NEON_CHUNK_SIZE) + (bad.trailing_zeros() >> 2) as usize;
+    }
+  }
+  len
+}
+
+/// Dedicated 5-op NEON arithmetic scanner for RFC 9110 §5.5 field-content
+/// (`0x09 | 0x20..=0x7E | 0x80..=0xFF`).
+///
+/// Scans up to four 16-byte chunks inline (`0..64`) with a safe overlapping
+/// 16-byte tail for `16..80` bytes, avoiding speculative 4× quad over-work
+/// on typical HTTP header values while handing runs past 64 bytes to the
+/// aligned 4×-unrolled [`skip_field_content_long`] tail.
+#[cfg_attr(debug_assertions, inline)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg(target_feature = "neon")]
+pub(crate) fn skip_field_content(input: &[u8]) -> usize {
+  let len = input.len();
+  if len < NEON_CHUNK_SIZE {
+    return super::prefix_len_field_content(input);
+  }
+  let base_addr = input.as_ptr().addr();
+  let (chunks, tail) = input.as_chunks::<NEON_CHUNK_SIZE>();
+  let fast_chunks = chunks.get(..4).unwrap_or(chunks);
+  for b in fast_chunks {
+    let bad = nibble_mask(field_content_bad_mask(load_chunk(b)));
+    if bad != 0 {
+      return b.as_ptr().addr().wrapping_sub(base_addr) + (bad.trailing_zeros() >> 2) as usize;
+    }
+  }
+  if chunks.len() > 4 {
+    return skip_field_content_long(input);
+  }
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_field_content);
+    };
+    let bad = nibble_mask(field_content_bad_mask(load_chunk(last)));
+    if bad != 0 {
+      return len.wrapping_sub(NEON_CHUNK_SIZE) + (bad.trailing_zeros() >> 2) as usize;
+    }
+  }
+  len
+}
+
+#[inline(always)]
+fn first_non_ascii_lane(c: uint8x16_t) -> usize {
+  (nibble_mask(non_ascii_mask(c)).trailing_zeros() / 4) as usize
+}
+
+/// Returns `true` iff any byte in `v` has bit 7 set (`>= 0x80`).
+///
+/// Pairwise `umaxp` (`vpmaxq_u8`) halves the 16 lanes in 2 cycles instead of
+/// the 6-cycle horizontal `umaxv` (`vmaxvq_u8`) reduction; testing `0x80` on
+/// all 8 pairwise maxima in one GPR `tst` is endian-invariant.
+#[inline(always)]
+fn any_non_ascii(v: uint8x16_t) -> bool {
+  let max_pairs = vpmaxq_u8(v, v);
+  (vgetq_lane_u64::<0>(vreinterpretq_u64_u8(max_pairs)) & 0x8080_8080_8080_8080) != 0
+}
+
+/// Returns `true` iff any lane of `v` is non-zero.
+#[inline(always)]
+fn any_nonzero(v: uint8x16_t) -> bool {
+  let max_pairs = vpmaxq_u8(v, v);
+  vgetq_lane_u64::<0>(vreinterpretq_u64_u8(max_pairs)) != 0
+}
+
+/// Returns `true` iff any lane of a `0x00`/`0xFF` mask vector is `0x00`.
+#[inline(always)]
+fn any_zero(v: uint8x16_t) -> bool {
+  !nibble_mask(v) != 0
+}
+
+/// Aligned 8×-unrolled NEON tail for [`skip_ascii`] on inputs longer than
+/// `4 * NEON_CHUNK_SIZE` bytes.
+#[inline]
+#[cfg(target_feature = "neon")]
+fn skip_ascii_long<const CHECK_FIRST: bool>(input: &[u8]) -> usize {
+  let len = input.len();
+  let base_addr = input.as_ptr().addr();
+  if len < 8 * NEON_CHUNK_SIZE {
+    let (Some(front), Some(back)) = (
+      input.first_chunk::<{ 4 * NEON_CHUNK_SIZE }>(),
+      input.last_chunk::<{ 4 * NEON_CHUNK_SIZE }>(),
+    ) else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let (fc, _) = front.as_chunks::<NEON_CHUNK_SIZE>();
+    let (bc, _) = back.as_chunks::<NEON_CHUNK_SIZE>();
+    let (Some(q0 @ [a0, a1, a2, a3]), Some(q1 @ [b0, b1, b2, b3])) =
+      (fc.first_chunk::<4>(), bc.first_chunk::<4>())
+    else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    if any_non_ascii(vorrq_u8(
+      vorrq_u8(load_chunk(a0), load_chunk(a1)),
+      vorrq_u8(load_chunk(a2), load_chunk(a3)),
+    )) {
+      for b in q0 {
+        let c = load_chunk(b);
+        if any_non_ascii(c) {
+          return b.as_ptr().addr().wrapping_sub(base_addr) + first_non_ascii_lane(c);
+        }
+      }
+    }
+    if any_non_ascii(vorrq_u8(
+      vorrq_u8(load_chunk(b0), load_chunk(b1)),
+      vorrq_u8(load_chunk(b2), load_chunk(b3)),
+    )) {
+      for b in q1 {
+        let c = load_chunk(b);
+        if any_non_ascii(c) {
+          return b.as_ptr().addr().wrapping_sub(base_addr) + first_non_ascii_lane(c);
+        }
+      }
+    }
+    return len;
+  }
+
+  if CHECK_FIRST {
+    let Some(first) = input.first_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let c0 = load_chunk(first);
+    if any_non_ascii(c0) {
+      return first_non_ascii_lane(c0);
+    }
+  }
+
+  let align_off = NEON_CHUNK_SIZE - (base_addr & (NEON_CHUNK_SIZE - 1));
+  let Some(aligned) = input.get(align_off..) else {
+    return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+  };
+  let (chunks, tail) = aligned.as_chunks::<NEON_CHUNK_SIZE>();
+  let (octs, rem) = chunks.as_chunks::<8>();
+  for oct @ [b0, b1, b2, b3, b4, b5, b6, b7] in octs {
+    let lo = vorrq_u8(
+      vorrq_u8(load_chunk(b0), load_chunk(b1)),
+      vorrq_u8(load_chunk(b2), load_chunk(b3)),
+    );
+    let hi = vorrq_u8(
+      vorrq_u8(load_chunk(b4), load_chunk(b5)),
+      vorrq_u8(load_chunk(b6), load_chunk(b7)),
+    );
+    if any_non_ascii(vorrq_u8(lo, hi)) {
+      for b in oct {
+        let c = load_chunk(b);
+        if any_non_ascii(c) {
+          return b.as_ptr().addr().wrapping_sub(base_addr) + first_non_ascii_lane(c);
+        }
+      }
+    }
+  }
+  if !rem.is_empty() || !tail.is_empty() {
+    let Some(last) = input.last_chunk::<{ 8 * NEON_CHUNK_SIZE }>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let (lc, _) = last.as_chunks::<NEON_CHUNK_SIZE>();
+    let Some(oct @ [b0, b1, b2, b3, b4, b5, b6, b7]) = lc.first_chunk::<8>() else {
+      return super::cold_prefix_len_with(input, super::prefix_len_ascii);
+    };
+    let lo = vorrq_u8(
+      vorrq_u8(load_chunk(b0), load_chunk(b1)),
+      vorrq_u8(load_chunk(b2), load_chunk(b3)),
+    );
+    let hi = vorrq_u8(
+      vorrq_u8(load_chunk(b4), load_chunk(b5)),
+      vorrq_u8(load_chunk(b6), load_chunk(b7)),
+    );
+    if any_non_ascii(vorrq_u8(lo, hi)) {
+      for b in oct {
+        let c = load_chunk(b);
+        if any_non_ascii(c) {
+          return b.as_ptr().addr().wrapping_sub(base_addr) + first_non_ascii_lane(c);
+        }
+      }
+    }
+  }
+  len
+}
+
 macro_rules! skip_ascii_class {
-  ($name:ident, $prefix_len:ident, $mask:ident) => {
-    #[inline(always)]
+  (skip_ascii, $prefix_len:ident) => {
+    #[cfg_attr(debug_assertions, inline)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg(target_feature = "neon")]
-    pub(super) fn $name(input: &[u8]) -> usize {
-      skip_ascii_class!(@while input, super::$prefix_len, $mask)
+    pub(crate) fn skip_ascii(input: &[u8]) -> usize {
+      const PROBE: usize = if super::CLASS_PROBE_OVERRIDE == 0 {
+        0
+      } else {
+        CLASS_PROBE
+      };
+      let len = input.len();
+      if len < NEON_CHUNK_SIZE {
+        return super::$prefix_len(input);
+      }
+      if PROBE > 0 {
+        let Some(head) = input.get(..PROBE) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        let probed = super::$prefix_len(head);
+        if probed != PROBE {
+          return probed;
+        }
+      }
+      if PROBE == NEON_CHUNK_SIZE {
+        if len == NEON_CHUNK_SIZE {
+          return len;
+        }
+        if len <= 2 * NEON_CHUNK_SIZE {
+          let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+            return super::cold_prefix_len_with(input, super::$prefix_len);
+          };
+          let c = load_chunk(last);
+          return if any_non_ascii(c) {
+            (len - NEON_CHUNK_SIZE) + first_non_ascii_lane(c)
+          } else {
+            len
+          };
+        }
+      }
+      if len <= 2 * NEON_CHUNK_SIZE {
+        let (Some(b0), Some(b1)) = (
+          input.first_chunk::<NEON_CHUNK_SIZE>(),
+          input.last_chunk::<NEON_CHUNK_SIZE>(),
+        ) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        if !any_non_ascii(vorrq_u8(load_chunk(b0), load_chunk(b1))) {
+          return len;
+        }
+        let c0 = load_chunk(b0);
+        if any_non_ascii(c0) {
+          return first_non_ascii_lane(c0);
+        }
+        return (len - NEON_CHUNK_SIZE) + first_non_ascii_lane(load_chunk(b1));
+      }
+      if len <= 4 * NEON_CHUNK_SIZE {
+        let (Some(front), Some(back)) = (
+          input.first_chunk::<{ 2 * NEON_CHUNK_SIZE }>(),
+          input.last_chunk::<{ 2 * NEON_CHUNK_SIZE }>(),
+        ) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        let (Some(b0), Some(b1), Some(b2), Some(b3)) = (
+          front.first_chunk::<NEON_CHUNK_SIZE>(),
+          front.last_chunk::<NEON_CHUNK_SIZE>(),
+          back.first_chunk::<NEON_CHUNK_SIZE>(),
+          back.last_chunk::<NEON_CHUNK_SIZE>(),
+        ) else {
+          return super::cold_prefix_len_with(input, super::$prefix_len);
+        };
+        let combined = vorrq_u8(
+          vorrq_u8(load_chunk(b0), load_chunk(b1)),
+          vorrq_u8(load_chunk(b2), load_chunk(b3)),
+        );
+        if !any_non_ascii(combined) {
+          return len;
+        }
+        let c0 = load_chunk(b0);
+        if any_non_ascii(c0) {
+          return first_non_ascii_lane(c0);
+        }
+        let c1 = load_chunk(b1);
+        if any_non_ascii(c1) {
+          return NEON_CHUNK_SIZE + first_non_ascii_lane(c1);
+        }
+        let c2 = load_chunk(b2);
+        if any_non_ascii(c2) {
+          return (len - 2 * NEON_CHUNK_SIZE) + first_non_ascii_lane(c2);
+        }
+        return (len - NEON_CHUNK_SIZE) + first_non_ascii_lane(load_chunk(b3));
+      }
+      if PROBE == NEON_CHUNK_SIZE {
+        skip_ascii_long::<false>(input)
+      } else {
+        skip_ascii_long::<true>(input)
+      }
+    }
+  };
+  ($name:ident, $prefix_len:ident, $mask:ident) => {
+    #[cfg_attr(debug_assertions, inline)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg(target_feature = "neon")]
+    pub(crate) fn $name(input: &[u8]) -> usize {
+      skip_ascii_class!(@while input, super::$prefix_len, $mask; true)
     }
   };
   (generic_while $name:ident) => {
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg(target_feature = "neon")]
-    pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> usize {
-      skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>)
+    pub(crate) fn $name<C: crate::ClassSpec>(input: &[u8]) -> usize {
+      if C::TABLE.use_table(C::COST, TABLE_MIN, TABLE_MIN_UNIVERSAL) {
+        let len = input.len();
+        if len < NEON_CHUNK_SIZE {
+          return super::prefix_len_class::<C>(input);
+        }
+        if TABLE_PROBE != 0 {
+          let Some(head) = input.get(..TABLE_PROBE) else {
+            return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+          };
+          let probed = super::prefix_len_class::<C>(head);
+          if probed != TABLE_PROBE {
+            return probed;
+          }
+        }
+        if TABLE_PROBE != NEON_CHUNK_SIZE {
+          let Some(first) = input.first_chunk::<NEON_CHUNK_SIZE>() else {
+            return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+          };
+          let miss = !nibble_mask(table_mask::<C>(load_chunk(first)));
+          if miss != 0 {
+            return (miss.trailing_zeros() / 4) as usize;
+          }
+        }
+        if len == NEON_CHUNK_SIZE {
+          return len;
+        }
+        if len <= 2 * NEON_CHUNK_SIZE {
+          let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+            return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+          };
+          let miss = !nibble_mask(table_mask::<C>(load_chunk(last)));
+          return if miss != 0 {
+            (len - NEON_CHUNK_SIZE) + (miss.trailing_zeros() / 4) as usize
+          } else {
+            len
+          };
+        }
+
+        let base_addr = input.as_ptr().addr();
+        let align_off = NEON_CHUNK_SIZE - (base_addr & (NEON_CHUNK_SIZE - 1));
+        let Some(aligned) = input.get(align_off..) else {
+          return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+        };
+        let (chunks, tail) = aligned.as_chunks::<NEON_CHUNK_SIZE>();
+        if let Some((second, after_second)) = chunks.split_first() {
+          let miss = !nibble_mask(table_mask::<C>(load_chunk(second)));
+          if miss != 0 {
+            return second.as_ptr().addr().wrapping_sub(base_addr)
+              + (miss.trailing_zeros() / 4) as usize;
+          }
+
+          let (quads, rest) = after_second.as_chunks::<4>();
+          for quad @ [b0, b1, b2, b3] in quads {
+            let combined = vandq_u8(
+              vandq_u8(
+                table_mask::<C>(load_chunk(b0)),
+                table_mask::<C>(load_chunk(b1)),
+              ),
+              vandq_u8(
+                table_mask::<C>(load_chunk(b2)),
+                table_mask::<C>(load_chunk(b3)),
+              ),
+            );
+            if any_zero(combined) {
+              for b in quad {
+                let miss = !nibble_mask(table_mask::<C>(load_chunk(b)));
+                if miss != 0 {
+                  return b.as_ptr().addr().wrapping_sub(base_addr)
+                    + (miss.trailing_zeros() / 4) as usize;
+                }
+              }
+            }
+          }
+
+          for b in rest {
+            let miss = !nibble_mask(table_mask::<C>(load_chunk(b)));
+            if miss != 0 {
+              return b.as_ptr().addr().wrapping_sub(base_addr)
+                + (miss.trailing_zeros() / 4) as usize;
+            }
+          }
+        }
+
+        if !tail.is_empty() {
+          let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+            return super::cold_prefix_len_with(input, super::prefix_len_class::<C>);
+          };
+          let miss = !nibble_mask(table_mask::<C>(load_chunk(last)));
+          if miss != 0 {
+            return (len - NEON_CHUNK_SIZE) + (miss.trailing_zeros() / 4) as usize;
+          }
+        }
+        len
+      } else {
+        skip_ascii_class!(@while input, super::prefix_len_class::<C>, class_mask::<C>; C::COST <= 8)
+      }
     }
   };
   (generic_until $name:ident) => {
-    #[inline(always)]
+    #[cfg_attr(debug_assertions, inline)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg(target_feature = "neon")]
-    pub(super) fn $name<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
-      skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>)
+    pub(crate) fn $name<C: crate::ClassSpec>(input: &[u8]) -> Option<usize> {
+      if C::TABLE.use_table(C::COST, TABLE_MIN, TABLE_MIN_UNIVERSAL) {
+        let len = input.len();
+        if len < NEON_CHUNK_SIZE {
+          return super::find_class::<C>(input);
+        }
+        if TABLE_PROBE != 0 {
+          let Some(head) = input.get(..TABLE_PROBE) else {
+            return super::cold_find_with(input, super::find_class::<C>);
+          };
+          if let Some(hit) = super::find_class::<C>(head) {
+            return Some(hit);
+          }
+        }
+        if TABLE_PROBE != NEON_CHUNK_SIZE {
+          let Some(first) = input.first_chunk::<NEON_CHUNK_SIZE>() else {
+            return super::cold_find_with(input, super::find_class::<C>);
+          };
+          let hit = nibble_mask(table_mask::<C>(load_chunk(first)));
+          if hit != 0 {
+            return Some((hit.trailing_zeros() / 4) as usize);
+          }
+        }
+        if len == NEON_CHUNK_SIZE {
+          return None;
+        }
+        if len <= 2 * NEON_CHUNK_SIZE {
+          let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+            return super::cold_find_with(input, super::find_class::<C>);
+          };
+          let hit = nibble_mask(table_mask::<C>(load_chunk(last)));
+          return (hit != 0).then(|| (len - NEON_CHUNK_SIZE) + (hit.trailing_zeros() / 4) as usize);
+        }
+
+        let base_addr = input.as_ptr().addr();
+        let align_off = NEON_CHUNK_SIZE - (base_addr & (NEON_CHUNK_SIZE - 1));
+        let Some(aligned) = input.get(align_off..) else {
+          return super::cold_find_with(input, super::find_class::<C>);
+        };
+        let (chunks, tail) = aligned.as_chunks::<NEON_CHUNK_SIZE>();
+        if let Some((second, after_second)) = chunks.split_first() {
+          let hit = nibble_mask(table_mask::<C>(load_chunk(second)));
+          if hit != 0 {
+            return Some(
+              second.as_ptr().addr().wrapping_sub(base_addr) + (hit.trailing_zeros() / 4) as usize,
+            );
+          }
+
+          let (quads, rest) = after_second.as_chunks::<4>();
+          for quad @ [b0, b1, b2, b3] in quads {
+            let combined = vorrq_u8(
+              vorrq_u8(
+                table_mask::<C>(load_chunk(b0)),
+                table_mask::<C>(load_chunk(b1)),
+              ),
+              vorrq_u8(
+                table_mask::<C>(load_chunk(b2)),
+                table_mask::<C>(load_chunk(b3)),
+              ),
+            );
+            if any_nonzero(combined) {
+              for b in quad {
+                let hit = nibble_mask(table_mask::<C>(load_chunk(b)));
+                if hit != 0 {
+                  return Some(
+                    b.as_ptr().addr().wrapping_sub(base_addr) + (hit.trailing_zeros() / 4) as usize,
+                  );
+                }
+              }
+            }
+          }
+
+          for b in rest {
+            let hit = nibble_mask(table_mask::<C>(load_chunk(b)));
+            if hit != 0 {
+              return Some(
+                b.as_ptr().addr().wrapping_sub(base_addr) + (hit.trailing_zeros() / 4) as usize,
+              );
+            }
+          }
+        }
+
+        if !tail.is_empty() {
+          let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+            return super::cold_find_with(input, super::find_class::<C>);
+          };
+          let hit = nibble_mask(table_mask::<C>(load_chunk(last)));
+          if hit != 0 {
+            return Some((len - NEON_CHUNK_SIZE) + (hit.trailing_zeros() / 4) as usize);
+          }
+        }
+        None
+      } else {
+        skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>; C::COST <= 8)
+      }
     }
   };
-  (@while $input:ident, $prefix_len:expr, $mask:expr) => {{
+  (@while $input:ident, $prefix_len:expr, $mask:expr; $unroll:expr) => {{
     let input = $input;
     let len = input.len();
 
@@ -254,50 +876,78 @@ macro_rules! skip_ascii_class {
     // Most lexer tokens are short. Probe scalar first so a run that ends
     // inside the probe pays only a cheap early-exit loop, not a SIMD load
     // plus mask extraction. See `CLASS_PROBE` for the length.
-    let probed = $prefix_len(&input[..CLASS_PROBE]);
-    if probed != CLASS_PROBE {
-      return probed;
-    }
-
-    // The probe is narrower than a chunk, so it cannot be credited against
-    // the vector loop's chunk grid; the loop restarts at zero and re-reads
-    // the probed bytes. That costs one masked compare on a scan that is
-    // about to cover kilobytes, and it keeps the loop's alignment and its
-    // overlap-tail arithmetic exactly as they were.
-    let mut cur = 0;
-
-    // 2× unrolled main loop: AND both 16-byte match masks; if the AND is
-    // all-ones both chunks are clean. One vget_lane_u64 covers 32 bytes,
-    // halving the SIMD→GPR transfer cost on the hot all-match path.
-    while cur + 2 * NEON_CHUNK_SIZE <= len {
-      let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE))
-      else {
+    if CLASS_PROBE > 0 {
+      let Some(head) = input.get(..CLASS_PROBE) else {
         return super::cold_prefix_len_with(input, $prefix_len);
       };
-      let m0 = $mask(c0);
-      let m1 = $mask(c1);
-      let miss_bits = !nibble_mask(vandq_u8(m0, m1));
-      if miss_bits != 0 {
-        let mb0 = !nibble_mask(m0);
-        if mb0 != 0 {
-          return cur + (mb0.trailing_zeros() / 4) as usize;
-        }
-        let mb1 = !nibble_mask(m1);
-        return cur + NEON_CHUNK_SIZE + (mb1.trailing_zeros() / 4) as usize;
+      let probed = $prefix_len(head);
+      if probed != CLASS_PROBE {
+        return probed;
       }
-      cur += 2 * NEON_CHUNK_SIZE;
     }
 
-    while cur + NEON_CHUNK_SIZE <= len {
-      let Some(chunk) = load_at(input, cur) else {
+    // A probe narrower than a chunk cannot be credited against the vector
+    // loop's grid, so the loop restarts at zero and re-reads the probed bytes;
+    // a full-chunk probe advances `cur` by one chunk.
+    let (mut cur, rem) = if CLASS_PROBE == NEON_CHUNK_SIZE {
+      let Some(r) = input.get(NEON_CHUNK_SIZE..) else {
         return super::cold_prefix_len_with(input, $prefix_len);
       };
-      let cmp = $mask(chunk);
-      let miss_bits = !nibble_mask(cmp);
-      if miss_bits != 0 {
-        return cur + (miss_bits.trailing_zeros() / 4) as usize;
+      (NEON_CHUNK_SIZE, r)
+    } else {
+      (0usize, input)
+    };
+
+    let unroll: bool = $unroll;
+    let (chunks, _) = rem.as_chunks::<NEON_CHUNK_SIZE>();
+    if !unroll {
+      for b in chunks {
+        let miss = !nibble_mask($mask(load_chunk(b)));
+        if miss != 0 {
+          return cur + (miss.trailing_zeros() / 4) as usize;
+        }
+        cur += NEON_CHUNK_SIZE;
+      }
+    } else if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+      let miss = !nibble_mask($mask(load_chunk(first_chunk)));
+      if miss != 0 {
+        return cur + (miss.trailing_zeros() / 4) as usize;
       }
       cur += NEON_CHUNK_SIZE;
+
+      let (quads, rest) = tail_chunks.as_chunks::<4>();
+      for [b0, b1, b2, b3] in quads {
+        let m0 = $mask(load_chunk(b0));
+        let m1 = $mask(load_chunk(b1));
+        let m2 = $mask(load_chunk(b2));
+        let m3 = $mask(load_chunk(b3));
+        let combined = vandq_u8(vandq_u8(m0, m1), vandq_u8(m2, m3));
+        if !nibble_mask(combined) != 0 {
+          let mb0 = !nibble_mask(m0);
+          if mb0 != 0 {
+            return cur + (mb0.trailing_zeros() / 4) as usize;
+          }
+          let mb1 = !nibble_mask(m1);
+          if mb1 != 0 {
+            return cur + NEON_CHUNK_SIZE + (mb1.trailing_zeros() / 4) as usize;
+          }
+          let mb2 = !nibble_mask(m2);
+          if mb2 != 0 {
+            return cur + 2 * NEON_CHUNK_SIZE + (mb2.trailing_zeros() / 4) as usize;
+          }
+          let mb3 = !nibble_mask(m3);
+          return cur + 3 * NEON_CHUNK_SIZE + (mb3.trailing_zeros() / 4) as usize;
+        }
+        cur += 4 * NEON_CHUNK_SIZE;
+      }
+
+      for b in rest {
+        let miss = !nibble_mask($mask(load_chunk(b)));
+        if miss != 0 {
+          return cur + (miss.trailing_zeros() / 4) as usize;
+        }
+        cur += NEON_CHUNK_SIZE;
+      }
     }
 
     if cur == len {
@@ -305,10 +955,10 @@ macro_rules! skip_ascii_class {
     }
 
     let overlap_start = len - NEON_CHUNK_SIZE;
-    let Some(chunk) = load_last(input) else {
+    let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
       return super::cold_prefix_len_with(input, $prefix_len);
     };
-    let cmp = $mask(chunk);
+    let cmp = $mask(load_chunk(last));
 
     let already_scanned_lanes = cur - overlap_start;
     let lane_mask = (!0u64) << (already_scanned_lanes * 4);
@@ -320,44 +970,80 @@ macro_rules! skip_ascii_class {
       len
     }
   }};
-  (@until $input:ident, $find:expr, $mask:expr) => {{
+  (@until $input:ident, $find:expr, $mask:expr; $unroll:expr) => {{
     let input = $input;
     let len = input.len();
     if len < NEON_CHUNK_SIZE {
       return $find(input);
     }
-    if let Some(hit) = $find(&input[..CLASS_PROBE]) {
-      return Some(hit);
-    }
-
-    let mut cur = 0;
-
-    while cur + 2 * NEON_CHUNK_SIZE <= len {
-      let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
+    if CLASS_PROBE > 0 {
+      let Some(head) = input.get(..CLASS_PROBE) else {
         return super::cold_find_with(input, $find);
       };
-      let m0 = $mask(c0);
-      let m1 = $mask(c1);
-      if nibble_mask(vorrq_u8(m0, m1)) != 0 {
-        let h0 = nibble_mask(m0);
-        if h0 != 0 {
-          return Some(cur + (h0.trailing_zeros() / 4) as usize);
-        }
-        let h1 = nibble_mask(m1);
-        return Some(cur + NEON_CHUNK_SIZE + (h1.trailing_zeros() / 4) as usize);
+      if let Some(hit) = $find(head) {
+        return Some(hit);
       }
-      cur += 2 * NEON_CHUNK_SIZE;
     }
 
-    while cur + NEON_CHUNK_SIZE <= len {
-      let Some(chunk) = load_at(input, cur) else {
+    let (mut cur, rem) = if CLASS_PROBE == NEON_CHUNK_SIZE {
+      let Some(r) = input.get(NEON_CHUNK_SIZE..) else {
         return super::cold_find_with(input, $find);
       };
-      let hit = nibble_mask($mask(chunk));
+      (NEON_CHUNK_SIZE, r)
+    } else {
+      (0usize, input)
+    };
+
+    let unroll: bool = $unroll;
+    let (chunks, _) = rem.as_chunks::<NEON_CHUNK_SIZE>();
+    if !unroll {
+      for b in chunks {
+        let hit = nibble_mask($mask(load_chunk(b)));
+        if hit != 0 {
+          return Some(cur + (hit.trailing_zeros() / 4) as usize);
+        }
+        cur += NEON_CHUNK_SIZE;
+      }
+    } else if let Some((first_chunk, tail_chunks)) = chunks.split_first() {
+      let hit = nibble_mask($mask(load_chunk(first_chunk)));
       if hit != 0 {
         return Some(cur + (hit.trailing_zeros() / 4) as usize);
       }
       cur += NEON_CHUNK_SIZE;
+
+      let (quads, rest) = tail_chunks.as_chunks::<4>();
+      for [b0, b1, b2, b3] in quads {
+        let m0 = $mask(load_chunk(b0));
+        let m1 = $mask(load_chunk(b1));
+        let m2 = $mask(load_chunk(b2));
+        let m3 = $mask(load_chunk(b3));
+        let combined = vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3));
+        if nibble_mask(combined) != 0 {
+          let h0 = nibble_mask(m0);
+          if h0 != 0 {
+            return Some(cur + (h0.trailing_zeros() / 4) as usize);
+          }
+          let h1 = nibble_mask(m1);
+          if h1 != 0 {
+            return Some(cur + NEON_CHUNK_SIZE + (h1.trailing_zeros() / 4) as usize);
+          }
+          let h2 = nibble_mask(m2);
+          if h2 != 0 {
+            return Some(cur + 2 * NEON_CHUNK_SIZE + (h2.trailing_zeros() / 4) as usize);
+          }
+          let h3 = nibble_mask(m3);
+          return Some(cur + 3 * NEON_CHUNK_SIZE + (h3.trailing_zeros() / 4) as usize);
+        }
+        cur += 4 * NEON_CHUNK_SIZE;
+      }
+
+      for b in rest {
+        let hit = nibble_mask($mask(load_chunk(b)));
+        if hit != 0 {
+          return Some(cur + (hit.trailing_zeros() / 4) as usize);
+        }
+        cur += NEON_CHUNK_SIZE;
+      }
     }
 
     if cur == len {
@@ -365,17 +1051,43 @@ macro_rules! skip_ascii_class {
     }
 
     let overlap_start = len - NEON_CHUNK_SIZE;
-    let Some(chunk) = load_last(input) else {
+    let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
       return super::cold_find_with(input, $find);
     };
     let already = cur - overlap_start;
-    let hit = nibble_mask($mask(chunk)) & ((!0u64) << (already * 4));
+    let hit = nibble_mask($mask(load_chunk(last))) & ((!0u64) << (already * 4));
     if hit != 0 {
       Some(overlap_start + (hit.trailing_zeros() / 4) as usize)
     } else {
       None
     }
   }};
+}
+
+/// Lanes whose byte is in `C`'s class are `0xFF`, via `vqtbl1q_u8` /
+/// `vqtbl2q_u8` and single-op `vtstq_u8`.
+#[inline(always)]
+#[cfg(target_feature = "neon")]
+fn table_mask<C: crate::ClassSpec>(chunk: uint8x16_t) -> uint8x16_t {
+  let lo_idx = vandq_u8(chunk, vdupq_n_u8(0x0F));
+  let hi_idx = vshrq_n_u8::<4>(chunk);
+  match C::TABLE.form {
+    TableForm::Rectangles => {
+      let lo_tbl = load_table(&C::TABLE.lo);
+      let hi_tbl = load_table(&C::TABLE.hi);
+      let lo_bits = vqtbl1q_u8(lo_tbl, lo_idx);
+      let hi_bits = vqtbl1q_u8(hi_tbl, hi_idx);
+      vtstq_u8(lo_bits, hi_bits)
+    }
+    TableForm::Universal => {
+      let tbl2 = uint8x16x2_t(load_table(&C::TABLE.lo), load_table(&C::TABLE.hi));
+      let bit_tbl = load_table(&UNIVERSAL_BIT_MASK);
+      let idx = vorrq_u8(lo_idx, vandq_u8(vshrq_n_u8::<3>(chunk), vdupq_n_u8(0x10)));
+      let col_bits = vqtbl2q_u8(tbl2, idx);
+      let bit_mask = vqtbl1q_u8(bit_tbl, hi_idx);
+      vtstq_u8(col_bits, bit_mask)
+    }
+  }
 }
 
 /// Lanes whose byte is in `C`'s class are all-ones: one compare per single
@@ -414,7 +1126,7 @@ skip_ascii_class!(skip_ident_start, prefix_len_ident_start, ident_start_mask);
 skip_ascii_class!(skip_ident, prefix_len_ident, ident_mask);
 skip_ascii_class!(skip_lower, prefix_len_lower, lower_mask);
 skip_ascii_class!(skip_upper, prefix_len_upper, upper_mask);
-skip_ascii_class!(skip_ascii, prefix_len_ascii, ascii_mask);
+skip_ascii_class!(skip_ascii, prefix_len_ascii);
 skip_ascii_class!(skip_non_ascii, prefix_len_non_ascii, non_ascii_mask);
 skip_ascii_class!(
   skip_ascii_graphic,
@@ -427,9 +1139,10 @@ skip_ascii_class!(
   ascii_control_mask
 );
 
-#[inline(always)]
+#[cfg_attr(debug_assertions, inline)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg(target_feature = "neon")]
-pub(super) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
+pub(crate) fn count_matches<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
@@ -441,36 +1154,33 @@ where
       .count();
   }
   let mut count = 0usize;
-  let mut cur = 0;
+  let mut cur = 0usize;
 
   // The needle set, read once for every chunk this call scans.
   let set = NeedleSet::of(&needles);
-  while cur + 2 * NEON_CHUNK_SIZE <= len {
-    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
-      return super::cold_count_matches(input, &needles);
-    };
-    let m0 = eq_any_mask_neon(set, c0);
-    let m1 = eq_any_mask_neon(set, c1);
-    count += (nibble_mask(m0).count_ones() / 4) as usize;
-    count += (nibble_mask(m1).count_ones() / 4) as usize;
-    cur += 2 * NEON_CHUNK_SIZE;
+  let (chunks, _) = input.as_chunks::<NEON_CHUNK_SIZE>();
+  let (quads, rest) = chunks.as_chunks::<4>();
+  for [b0, b1, b2, b3] in quads {
+    let c0 = nibble_mask(eq_any_mask_neon(set, load_chunk(b0))).count_ones();
+    let c1 = nibble_mask(eq_any_mask_neon(set, load_chunk(b1))).count_ones();
+    let c2 = nibble_mask(eq_any_mask_neon(set, load_chunk(b2))).count_ones();
+    let c3 = nibble_mask(eq_any_mask_neon(set, load_chunk(b3))).count_ones();
+    count += ((c0 + c1 + c2 + c3) / 4) as usize;
+    cur += 4 * NEON_CHUNK_SIZE;
   }
 
-  while cur + NEON_CHUNK_SIZE <= len {
-    let Some(chunk) = load_at(input, cur) else {
-      return super::cold_count_matches(input, &needles);
-    };
-    let cmp = eq_any_mask_neon(set, chunk);
+  for b in rest {
+    let cmp = eq_any_mask_neon(set, load_chunk(b));
     count += (nibble_mask(cmp).count_ones() / 4) as usize;
     cur += NEON_CHUNK_SIZE;
   }
 
   if cur < len {
     let overlap_start = len - NEON_CHUNK_SIZE;
-    let Some(chunk) = load_last(input) else {
+    let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
       return super::cold_count_matches(input, &needles);
     };
-    let cmp = eq_any_mask_neon(set, chunk);
+    let cmp = eq_any_mask_neon(set, load_chunk(last));
     let already = cur - overlap_start;
     let lane_mask = (!0u64) << (already * 4);
     count += (nibble_mask(cmp) & lane_mask).count_ones() as usize / 4;
@@ -479,9 +1189,10 @@ where
   count
 }
 
-#[inline(always)]
+#[cfg_attr(debug_assertions, inline)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg(target_feature = "neon")]
-pub(super) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
+pub(crate) fn find_last<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
@@ -496,30 +1207,43 @@ where
     return last;
   }
   let mut last: Option<usize> = None;
-  let mut cur = 0;
+  let mut cur = 0usize;
 
   // The needle set, read once for every chunk this call scans.
   let set = NeedleSet::of(&needles);
-  while cur + 2 * NEON_CHUNK_SIZE <= len {
-    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
-      return super::cold_find_last(input, &needles);
-    };
-    let b0 = nibble_mask(eq_any_mask_neon(set, c0));
-    let b1 = nibble_mask(eq_any_mask_neon(set, c1));
-    if b0 != 0 {
-      last = Some(cur + (15 - b0.leading_zeros() / 4) as usize);
+  let (chunks, _) = input.as_chunks::<NEON_CHUNK_SIZE>();
+  let (quads, rest) = chunks.as_chunks::<4>();
+  for [b0, b1, b2, b3] in quads {
+    let m0 = eq_any_mask_neon(set, load_chunk(b0));
+    let m1 = eq_any_mask_neon(set, load_chunk(b1));
+    let m2 = eq_any_mask_neon(set, load_chunk(b2));
+    let m3 = eq_any_mask_neon(set, load_chunk(b3));
+    if any_nonzero(vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3))) {
+      let k3 = nibble_mask(m3);
+      if k3 != 0 {
+        last = Some(cur + 3 * NEON_CHUNK_SIZE + (15 - k3.leading_zeros() / 4) as usize);
+      } else {
+        let k2 = nibble_mask(m2);
+        if k2 != 0 {
+          last = Some(cur + 2 * NEON_CHUNK_SIZE + (15 - k2.leading_zeros() / 4) as usize);
+        } else {
+          let k1 = nibble_mask(m1);
+          if k1 != 0 {
+            last = Some(cur + NEON_CHUNK_SIZE + (15 - k1.leading_zeros() / 4) as usize);
+          } else {
+            let k0 = nibble_mask(m0);
+            if k0 != 0 {
+              last = Some(cur + (15 - k0.leading_zeros() / 4) as usize);
+            }
+          }
+        }
+      }
     }
-    if b1 != 0 {
-      last = Some(cur + NEON_CHUNK_SIZE + (15 - b1.leading_zeros() / 4) as usize);
-    }
-    cur += 2 * NEON_CHUNK_SIZE;
+    cur += 4 * NEON_CHUNK_SIZE;
   }
 
-  while cur + NEON_CHUNK_SIZE <= len {
-    let Some(chunk) = load_at(input, cur) else {
-      return super::cold_find_last(input, &needles);
-    };
-    let bits = nibble_mask(eq_any_mask_neon(set, chunk));
+  for b in rest {
+    let bits = nibble_mask(eq_any_mask_neon(set, load_chunk(b)));
     if bits != 0 {
       last = Some(cur + (15 - bits.leading_zeros() / 4) as usize);
     }
@@ -528,12 +1252,12 @@ where
 
   if cur < len {
     let overlap_start = len - NEON_CHUNK_SIZE;
-    let Some(chunk) = load_last(input) else {
+    let Some(last_chunk) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
       return super::cold_find_last(input, &needles);
     };
     let already = cur - overlap_start;
     let lane_mask = (!0u64) << (already * 4);
-    let bits = nibble_mask(eq_any_mask_neon(set, chunk)) & lane_mask;
+    let bits = nibble_mask(eq_any_mask_neon(set, load_chunk(last_chunk))) & lane_mask;
     if bits != 0 {
       last = Some(overlap_start + (15 - bits.leading_zeros() / 4) as usize);
     }
@@ -542,9 +1266,10 @@ where
   last
 }
 
-#[inline(always)]
+#[cfg_attr(debug_assertions, inline)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg(target_feature = "neon")]
-pub(super) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
+pub(crate) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
@@ -555,81 +1280,134 @@ where
   if len < NEON_CHUNK_SIZE {
     return needles.tail_find(input);
   }
-  // Scalar probe of the first chunk. On dense-hit lexer workloads (whitespace,
-  // quotes, separators every few bytes) the very first chunk contains the hit
-  // at a low offset, and a per-byte early-exit loop beats the full-chunk SIMD
-  // load + extract sequence: ~5–6 byte iterations is cheaper than `vld +
-  // 5×vceqq + 4×vorrq + vshrn + vget + ctz + return`, and we skip the SIMD
-  // register-setup the function would do up front. For hit-poor inputs the
-  // probe misses and we fall through to the SIMD loop, having already
-  // covered the first 16 bytes — no duplicate work.
-  if let Some(hit) = needles.tail_find(&input[..NEON_CHUNK_SIZE]) {
-    return Some(hit);
-  }
-
-  let mut cur: usize = NEON_CHUNK_SIZE;
-
-  // The needle set, read once for every chunk this call scans.
   let set = NeedleSet::of(&needles);
-  // 2× unrolled main loop: OR both 16-byte hit masks; one vget_lane_u64
-  // covers 32 bytes, halving the SIMD→GPR transfer cost on the no-hit path.
-  while cur + 2 * NEON_CHUNK_SIZE <= len {
-    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
+  let probe = if set.bytes().len() > 8 {
+    LARGE_NEEDLE_PROBE
+  } else if crate::needles::fixed_count(&needles) {
+    NEEDLE_PROBE
+  } else {
+    SHORT_NEEDLE_PROBE
+  };
+  if probe != 0 {
+    let Some(head) = input.get(..probe) else {
       return super::cold_tail_find(input, &needles);
     };
-    let m0 = eq_any_mask_neon(set, c0);
-    let m1 = eq_any_mask_neon(set, c1);
-    let combined = nibble_mask(vorrq_u8(m0, m1));
-    if combined != 0 {
-      let b0 = nibble_mask(m0);
-      if b0 != 0 {
-        return Some(cur + (b0.trailing_zeros() / 4) as usize);
-      }
-      let b1 = nibble_mask(m1);
-      return Some(cur + NEON_CHUNK_SIZE + (b1.trailing_zeros() / 4) as usize);
+    if let Some(hit) = crate::needles::probe_find(&needles, head) {
+      return Some(hit);
     }
-    cur += 2 * NEON_CHUNK_SIZE;
   }
 
-  while cur + NEON_CHUNK_SIZE <= len {
-    let Some(chunk) = load_at(input, cur) else {
+  if probe != NEON_CHUNK_SIZE {
+    let Some(first) = input.first_chunk::<NEON_CHUNK_SIZE>() else {
       return super::cold_tail_find(input, &needles);
     };
-    let cmp = eq_any_mask_neon(set, chunk);
-    let bits = nibble_mask(cmp);
+    let bits = nibble_mask(eq_any_mask_neon(set, load_chunk(first)));
     if bits != 0 {
-      return Some(cur + (bits.trailing_zeros() / 4) as usize);
+      return Some((bits.trailing_zeros() / 4) as usize);
     }
-    cur += NEON_CHUNK_SIZE;
+  }
+  if len == NEON_CHUNK_SIZE {
+    return None;
+  }
+  if len <= 2 * NEON_CHUNK_SIZE {
+    let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let bits = nibble_mask(eq_any_mask_neon(set, load_chunk(last)));
+    return (bits != 0).then(|| (len - NEON_CHUNK_SIZE) + (bits.trailing_zeros() / 4) as usize);
   }
 
-  if cur == len {
+  let base_addr = input.as_ptr().addr();
+  // Above 8 underlying needles, each chunk runs a linear compare chain; scan
+  // one chunk at a time so early hits do not pay extra full reductions.
+  if set.bytes().len() > 8 {
+    let Some(rem) = input.get(NEON_CHUNK_SIZE..) else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let (chunks, tail) = rem.as_chunks::<NEON_CHUNK_SIZE>();
+    for b in chunks {
+      let bits = nibble_mask(eq_any_mask_neon(set, load_chunk(b)));
+      if bits != 0 {
+        return Some(
+          b.as_ptr().addr().wrapping_sub(base_addr) + (bits.trailing_zeros() / 4) as usize,
+        );
+      }
+    }
+    if !tail.is_empty() {
+      let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+        return super::cold_tail_find(input, &needles);
+      };
+      let bits = nibble_mask(eq_any_mask_neon(set, load_chunk(last)));
+      if bits != 0 {
+        return Some((len - NEON_CHUNK_SIZE) + (bits.trailing_zeros() / 4) as usize);
+      }
+    }
     return None;
   }
 
-  // Tail: overlap with the last NEON chunk so we never read out-of-bounds
-  // and never need a scratch buffer. Mask off lanes the main loop already
-  // covered.
-  let overlap_start = len - NEON_CHUNK_SIZE;
-  let Some(chunk) = load_last(input) else {
+  let align_off = NEON_CHUNK_SIZE - (base_addr & (NEON_CHUNK_SIZE - 1));
+  let Some(aligned) = input.get(align_off..) else {
     return super::cold_tail_find(input, &needles);
   };
-  let cmp = eq_any_mask_neon(set, chunk);
+  let (chunks, tail) = aligned.as_chunks::<NEON_CHUNK_SIZE>();
+  if let Some((second, after_second)) = chunks.split_first() {
+    let bits = nibble_mask(eq_any_mask_neon(set, load_chunk(second)));
+    if bits != 0 {
+      return Some(
+        second.as_ptr().addr().wrapping_sub(base_addr) + (bits.trailing_zeros() / 4) as usize,
+      );
+    }
 
-  let already_scanned_lanes = cur - overlap_start;
-  let lane_mask = (!0u64) << (already_scanned_lanes * 4);
-  let bits = nibble_mask(cmp) & lane_mask;
+    let (quads, rest) = after_second.as_chunks::<4>();
+    for quad @ [b0, b1, b2, b3] in quads {
+      let combined = vorrq_u8(
+        vorrq_u8(
+          eq_any_mask_neon(set, load_chunk(b0)),
+          eq_any_mask_neon(set, load_chunk(b1)),
+        ),
+        vorrq_u8(
+          eq_any_mask_neon(set, load_chunk(b2)),
+          eq_any_mask_neon(set, load_chunk(b3)),
+        ),
+      );
+      if any_nonzero(combined) {
+        for b in quad {
+          let bits = nibble_mask(eq_any_mask_neon(set, load_chunk(b)));
+          if bits != 0 {
+            return Some(
+              b.as_ptr().addr().wrapping_sub(base_addr) + (bits.trailing_zeros() / 4) as usize,
+            );
+          }
+        }
+      }
+    }
 
-  if bits != 0 {
-    Some(overlap_start + (bits.trailing_zeros() / 4) as usize)
-  } else {
-    None
+    for b in rest {
+      let bits = nibble_mask(eq_any_mask_neon(set, load_chunk(b)));
+      if bits != 0 {
+        return Some(
+          b.as_ptr().addr().wrapping_sub(base_addr) + (bits.trailing_zeros() / 4) as usize,
+        );
+      }
+    }
   }
+
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_tail_find(input, &needles);
+    };
+    let bits = nibble_mask(eq_any_mask_neon(set, load_chunk(last)));
+    if bits != 0 {
+      return Some((len - NEON_CHUNK_SIZE) + (bits.trailing_zeros() / 4) as usize);
+    }
+  }
+  None
 }
 
-#[inline(always)]
+#[cfg_attr(debug_assertions, inline)]
+#[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg(target_feature = "neon")]
-pub(super) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
+pub(crate) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
@@ -640,74 +1418,245 @@ where
   if len < NEON_CHUNK_SIZE {
     return needles.prefix_len(input);
   }
-  // Scalar probe of the first chunk. Symmetric to `skip_until`: on dense-miss
-  // workloads (typical lexer whitespace runs of 1–4 bytes) the very first
-  // chunk holds the non-match at a low offset, and a per-byte early-exit
-  // beats the SIMD `vld + eq + vshrn + vget + ctz + return` sequence — and
-  // skips the SIMD register-setup. For long-run inputs the probe scans the
-  // full 16 bytes scalar, then we fall through into the SIMD loop having
-  // already covered them.
-  let first_chunk_len = needles.prefix_len(&input[..NEON_CHUNK_SIZE]);
-  if first_chunk_len != NEON_CHUNK_SIZE {
-    return first_chunk_len;
-  }
-
-  let mut cur: usize = NEON_CHUNK_SIZE;
-
-  // The needle set, read once for every chunk this call scans.
   let set = NeedleSet::of(&needles);
-  // 2× unrolled: AND both match masks; if the AND is all-ones both chunks are
-  // clean. One vget_lane_u64 covers 32 bytes on the hot all-match path.
-  while cur + 2 * NEON_CHUNK_SIZE <= len {
-    let (Some(c0), Some(c1)) = (load_at(input, cur), load_at(input, cur + NEON_CHUNK_SIZE)) else {
+  let probe = if set.bytes().len() > 8 {
+    LARGE_NEEDLE_PROBE
+  } else {
+    SHORT_NEEDLE_PROBE
+  };
+  if probe != 0 {
+    let Some(head) = input.get(..probe) else {
       return super::cold_prefix_len(input, &needles);
     };
-    let m0 = eq_any_mask_neon(set, c0);
-    let m1 = eq_any_mask_neon(set, c1);
-    let miss_bits = !nibble_mask(vandq_u8(m0, m1));
-    if miss_bits != 0 {
-      let mb0 = !nibble_mask(m0);
-      if mb0 != 0 {
-        return cur + (mb0.trailing_zeros() / 4) as usize;
+    let first_chunk_len = needles.prefix_len(head);
+    if first_chunk_len != probe {
+      return first_chunk_len;
+    }
+  }
+
+  if probe != NEON_CHUNK_SIZE {
+    let Some(first) = input.first_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(first)));
+    if miss != 0 {
+      return (miss.trailing_zeros() / 4) as usize;
+    }
+  }
+  if len == NEON_CHUNK_SIZE {
+    return len;
+  }
+  if len <= 2 * NEON_CHUNK_SIZE {
+    let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(last)));
+    return if miss != 0 {
+      (len - NEON_CHUNK_SIZE) + (miss.trailing_zeros() / 4) as usize
+    } else {
+      len
+    };
+  }
+
+  let base_addr = input.as_ptr().addr();
+  // Above 8 underlying needles, each chunk runs a linear compare chain; scan
+  // one chunk at a time so early exits do not pay extra full reductions.
+  if set.bytes().len() > 8 {
+    let Some(rem) = input.get(NEON_CHUNK_SIZE..) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let (chunks, tail) = rem.as_chunks::<NEON_CHUNK_SIZE>();
+    for b in chunks {
+      let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(b)));
+      if miss != 0 {
+        return b.as_ptr().addr().wrapping_sub(base_addr) + (miss.trailing_zeros() / 4) as usize;
       }
-      let mb1 = !nibble_mask(m1);
-      return cur + NEON_CHUNK_SIZE + (mb1.trailing_zeros() / 4) as usize;
     }
-    cur += 2 * NEON_CHUNK_SIZE;
-  }
-
-  while cur + NEON_CHUNK_SIZE <= len {
-    let Some(chunk) = load_at(input, cur) else {
-      return super::cold_prefix_len(input, &needles);
-    };
-    let cmp = eq_any_mask_neon(set, chunk);
-    let miss_bits = !nibble_mask(cmp);
-    if miss_bits != 0 {
-      return cur + (miss_bits.trailing_zeros() / 4) as usize;
+    if !tail.is_empty() {
+      let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+        return super::cold_prefix_len(input, &needles);
+      };
+      let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(last)));
+      if miss != 0 {
+        return (len - NEON_CHUNK_SIZE) + (miss.trailing_zeros() / 4) as usize;
+      }
     }
-    cur += NEON_CHUNK_SIZE;
-  }
-
-  if cur == len {
     return len;
   }
 
-  // Tail: overlap with the last NEON chunk so we never read out-of-bounds.
-  let overlap_start = len - NEON_CHUNK_SIZE;
-  let Some(chunk) = load_last(input) else {
+  let align_off = NEON_CHUNK_SIZE - (base_addr & (NEON_CHUNK_SIZE - 1));
+  let Some(aligned) = input.get(align_off..) else {
     return super::cold_prefix_len(input, &needles);
   };
-  let cmp = eq_any_mask_neon(set, chunk);
+  let (chunks, tail) = aligned.as_chunks::<NEON_CHUNK_SIZE>();
+  if let Some((second, after_second)) = chunks.split_first() {
+    let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(second)));
+    if miss != 0 {
+      return second.as_ptr().addr().wrapping_sub(base_addr) + (miss.trailing_zeros() / 4) as usize;
+    }
 
-  let already_scanned_lanes = cur - overlap_start;
-  let lane_mask = (!0u64) << (already_scanned_lanes * 4);
-  let miss_bits = !nibble_mask(cmp) & lane_mask;
+    let (quads, rest) = after_second.as_chunks::<4>();
+    for quad @ [b0, b1, b2, b3] in quads {
+      let combined = vandq_u8(
+        vandq_u8(
+          eq_any_mask_neon(set, load_chunk(b0)),
+          eq_any_mask_neon(set, load_chunk(b1)),
+        ),
+        vandq_u8(
+          eq_any_mask_neon(set, load_chunk(b2)),
+          eq_any_mask_neon(set, load_chunk(b3)),
+        ),
+      );
+      if any_zero(combined) {
+        for b in quad {
+          let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(b)));
+          if miss != 0 {
+            return b.as_ptr().addr().wrapping_sub(base_addr)
+              + (miss.trailing_zeros() / 4) as usize;
+          }
+        }
+      }
+    }
 
-  if miss_bits != 0 {
-    overlap_start + (miss_bits.trailing_zeros() / 4) as usize
-  } else {
-    len
+    for b in rest {
+      let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(b)));
+      if miss != 0 {
+        return b.as_ptr().addr().wrapping_sub(base_addr) + (miss.trailing_zeros() / 4) as usize;
+      }
+    }
   }
+
+  if !tail.is_empty() {
+    let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(last)));
+    if miss != 0 {
+      return (len - NEON_CHUNK_SIZE) + (miss.trailing_zeros() / 4) as usize;
+    }
+  }
+  len
+}
+
+/// Finds the lowest index `i` with `i + 1 < input.len()` such that
+/// `input[i] == first && input[i + 1] == second`.
+#[cfg_attr(debug_assertions, inline)]
+#[cfg_attr(not(debug_assertions), inline(always))]
+#[cfg(target_feature = "neon")]
+pub(crate) fn skip_until_pair(input: &[u8], first: u8, second: u8) -> Option<usize> {
+  let len = input.len();
+  if len <= NEON_CHUNK_SIZE {
+    return super::scalar_skip_until_pair(input, first, second);
+  }
+  let n = len - 1;
+  let (Some(a), Some(b)) = (input.get(..n), input.get(1..)) else {
+    return super::cold_find_pair(input, first, second);
+  };
+  let s0 = vdupq_n_u8(first);
+  let s1 = vdupq_n_u8(second);
+
+  let (Some(a_first), Some(b_first)) = (
+    a.first_chunk::<NEON_CHUNK_SIZE>(),
+    b.first_chunk::<NEON_CHUNK_SIZE>(),
+  ) else {
+    return super::cold_find_pair(input, first, second);
+  };
+  let bits = nibble_mask(vandq_u8(
+    vceqq_u8(load_chunk(a_first), s0),
+    vceqq_u8(load_chunk(b_first), s1),
+  ));
+  if bits != 0 {
+    return Some((bits.trailing_zeros() >> 2) as usize);
+  }
+  if n == NEON_CHUNK_SIZE {
+    return None;
+  }
+  if n <= 2 * NEON_CHUNK_SIZE {
+    let (Some(a_last), Some(b_last)) = (
+      a.last_chunk::<NEON_CHUNK_SIZE>(),
+      b.last_chunk::<NEON_CHUNK_SIZE>(),
+    ) else {
+      return super::cold_find_pair(input, first, second);
+    };
+    let bits = nibble_mask(vandq_u8(
+      vceqq_u8(load_chunk(a_last), s0),
+      vceqq_u8(load_chunk(b_last), s1),
+    ));
+    return if bits != 0 {
+      Some((n - NEON_CHUNK_SIZE) + (bits.trailing_zeros() >> 2) as usize)
+    } else {
+      None
+    };
+  }
+
+  let base_addr = input.as_ptr().addr();
+  let align_off = NEON_CHUNK_SIZE - (base_addr & (NEON_CHUNK_SIZE - 1));
+  let (Some(a_aligned), Some(b_aligned)) = (a.get(align_off..), b.get(align_off..)) else {
+    return super::cold_find_pair(input, first, second);
+  };
+  let (a_chunks, a_tail) = a_aligned.as_chunks::<NEON_CHUNK_SIZE>();
+  let (b_chunks, _) = b_aligned.as_chunks::<NEON_CHUNK_SIZE>();
+  let (a_quads, a_rem) = a_chunks.as_chunks::<4>();
+  let (b_quads, b_rem) = b_chunks.as_chunks::<4>();
+  for ([a0, a1, a2, a3], [b0, b1, b2, b3]) in a_quads.iter().zip(b_quads.iter()) {
+    let m0 = vandq_u8(vceqq_u8(load_chunk(a0), s0), vceqq_u8(load_chunk(b0), s1));
+    let m1 = vandq_u8(vceqq_u8(load_chunk(a1), s0), vceqq_u8(load_chunk(b1), s1));
+    let m2 = vandq_u8(vceqq_u8(load_chunk(a2), s0), vceqq_u8(load_chunk(b2), s1));
+    let m3 = vandq_u8(vceqq_u8(load_chunk(a3), s0), vceqq_u8(load_chunk(b3), s1));
+    if any_nonzero(vorrq_u8(vorrq_u8(m0, m1), vorrq_u8(m2, m3))) {
+      let k0 = nibble_mask(m0);
+      if k0 != 0 {
+        return Some(
+          a0.as_ptr().addr().wrapping_sub(base_addr) + (k0.trailing_zeros() >> 2) as usize,
+        );
+      }
+      let k1 = nibble_mask(m1);
+      if k1 != 0 {
+        return Some(
+          a1.as_ptr().addr().wrapping_sub(base_addr) + (k1.trailing_zeros() >> 2) as usize,
+        );
+      }
+      let k2 = nibble_mask(m2);
+      if k2 != 0 {
+        return Some(
+          a2.as_ptr().addr().wrapping_sub(base_addr) + (k2.trailing_zeros() >> 2) as usize,
+        );
+      }
+      let k3 = nibble_mask(m3);
+      return Some(
+        a3.as_ptr().addr().wrapping_sub(base_addr) + (k3.trailing_zeros() >> 2) as usize,
+      );
+    }
+  }
+
+  for (ac, bc) in a_rem.iter().zip(b_rem.iter()) {
+    let bits = nibble_mask(vandq_u8(
+      vceqq_u8(load_chunk(ac), s0),
+      vceqq_u8(load_chunk(bc), s1),
+    ));
+    if bits != 0 {
+      return Some(
+        ac.as_ptr().addr().wrapping_sub(base_addr) + (bits.trailing_zeros() >> 2) as usize,
+      );
+    }
+  }
+
+  if !a_tail.is_empty() {
+    let (Some(a_last), Some(b_last)) = (
+      a.last_chunk::<NEON_CHUNK_SIZE>(),
+      b.last_chunk::<NEON_CHUNK_SIZE>(),
+    ) else {
+      return super::cold_find_pair(input, first, second);
+    };
+    let bits = nibble_mask(vandq_u8(
+      vceqq_u8(load_chunk(a_last), s0),
+      vceqq_u8(load_chunk(b_last), s1),
+    ));
+    if bits != 0 {
+      return Some((n - NEON_CHUNK_SIZE) + (bits.trailing_zeros() >> 2) as usize);
+    }
+  }
+  None
 }
 
 #[cfg(test)]
@@ -740,5 +1689,37 @@ mod tests {
     assert_eq!(r, 3);
     let r = skip_while(b"zzz", *b"ab");
     assert_eq!(r, 0);
+  }
+
+  #[test]
+  fn skip_field_content_short_input_defensive() {
+    assert_eq!(skip_field_content(b""), 0);
+    assert_eq!(skip_field_content(b"a\t ~\x80\xff"), 6);
+    assert_eq!(skip_field_content(b"ok\r\n"), 2);
+    assert_eq!(skip_field_content(b"ok\x7f!"), 2);
+    assert_eq!(skip_field_content(b"\x00ok"), 0);
+  }
+
+  #[test]
+  fn skip_until_pair_short_input_defensive() {
+    assert_eq!(skip_until_pair(b"", b'\r', b'\n'), None);
+    assert_eq!(skip_until_pair(b"\r", b'\r', b'\n'), None);
+    assert_eq!(skip_until_pair(b"\r\n", b'\r', b'\n'), Some(0));
+    assert_eq!(skip_until_pair(b"0123456789\r\n", b'\r', b'\n'), Some(10));
+    assert_eq!(skip_until_pair(b"0123456789abcdef", b'\r', b'\n'), None);
+  }
+
+  #[test]
+  fn field_content_bad_mask_all_256_bytes() {
+    let is_valid = |b: u8| matches!(b, b'\t' | 0x20..=0x7E | 0x80..=0xFF);
+    for block in 0..16usize {
+      let chunk: [u8; 16] = core::array::from_fn(|lane| (block * 16 + lane) as u8);
+      let mask = nibble_mask(field_content_bad_mask(load_chunk(&chunk)));
+      for (lane, &b) in chunk.iter().enumerate() {
+        let nibble = (mask >> (lane * 4)) & 0xF;
+        let expected = if is_valid(b) { 0x0 } else { 0xF };
+        assert_eq!(nibble, expected, "byte 0x{b:02x} in lane {lane}");
+      }
+    }
   }
 }

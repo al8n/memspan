@@ -38,6 +38,10 @@ use crate::needles::NeedleSet;
 /// The shortest input [`tail_find`] is the scalar answer for.
 pub(crate) const MIN_LEN: usize = 16;
 
+/// The shortest input [`find_pair`] is the scalar answer for: eight adjacent
+/// pair positions require nine bytes (`input[0..8]` and `input[1..9]`).
+pub(crate) const PAIR_MIN_LEN: usize = 9;
+
 /// `0x01` in every byte.
 const LO: u64 = u64::from_ne_bytes([0x01; 8]);
 
@@ -128,4 +132,50 @@ fn find<const N: usize>(input: &[u8], needles: [u8; N], non_ascii: bool) -> Opti
     .iter()
     .position(|&byte| is_hit(&needles, non_ascii, byte))?;
   Some(start + at)
+}
+
+/// The lowest index `i` with `i + 1 < input.len()` such that
+/// `input[i] == first && input[i + 1] == second`, or `None`.
+///
+/// Scans eight adjacent pairs per `u64` iteration using
+/// `(w0 ^ splat(first)) | (w1 ^ splat(second))`. A byte of that bitwise OR is
+/// zero iff both bytes of the pair match, so the lowest set flag of
+/// [`zero_flags`] is guaranteed to be the lowest true pair match without
+/// cross-byte borrow false positives.
+#[inline(always)]
+pub(crate) fn find_pair(input: &[u8], first: u8, second: u8) -> Option<usize> {
+  let len = input.len();
+  if len < PAIR_MIN_LEN {
+    return super::find_pair_scalar(input, first, second);
+  }
+  let n = len - 1;
+  let (Some(a), Some(b)) = (input.get(..n), input.get(1..)) else {
+    return super::find_pair_scalar(input, first, second);
+  };
+  let s0 = splat(first);
+  let s1 = splat(second);
+  let (a_chunks, a_tail) = a.as_chunks::<8>();
+  let (b_chunks, _) = b.as_chunks::<8>();
+  let mut start = 0usize;
+  for (c0, c1) in a_chunks.iter().zip(b_chunks.iter()) {
+    let w0 = u64::from_le_bytes(*c0);
+    let w1 = u64::from_le_bytes(*c1);
+    let flags = zero_flags((w0 ^ s0) | (w1 ^ s1));
+    if flags != 0 {
+      return Some(start + (flags.trailing_zeros() / 8) as usize);
+    }
+    start += 8;
+  }
+  if !a_tail.is_empty() {
+    let (Some(last_a), Some(last_b)) = (a.last_chunk::<8>(), b.last_chunk::<8>()) else {
+      return super::find_pair_scalar(input, first, second);
+    };
+    let w0 = u64::from_le_bytes(*last_a);
+    let w1 = u64::from_le_bytes(*last_b);
+    let flags = zero_flags((w0 ^ s0) | (w1 ^ s1));
+    if flags != 0 {
+      return Some((n - 8) + (flags.trailing_zeros() / 8) as usize);
+    }
+  }
+  None
 }
