@@ -889,6 +889,18 @@ pub(crate) fn class_mask<C: crate::ClassSpec>(chunk: __m256i) -> __m256i {
   acc
 }
 
+/// Bit `i` is set when lane `i` of `chunk` is in `C`'s class, by the nibble
+/// tables or by compares, as the bars above say.
+#[inline]
+#[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
+pub(crate) fn members<C: crate::ClassSpec>(chunk: __m256i) -> u32 {
+  if C::TABLE.use_table(C::COST, TABLE_MIN, TABLE_MIN_UNIVERSAL) {
+    !movemask(table_non_match_mask::<C>(chunk))
+  } else {
+    movemask(class_mask::<C>(chunk))
+  }
+}
+
 // The generic class kernels: `skip_while_class` and `skip_until_class`.
 skip_ascii_class!(generic_while skip_while_class);
 skip_ascii_class!(generic_until skip_until_class);

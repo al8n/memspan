@@ -184,7 +184,7 @@ fn bitmask(m: v128) -> u32 {
 
 /// Loads a bounds-proved `CHUNK`-byte array with an unaligned SIMD128 load.
 #[inline(always)]
-fn load_chunk(bytes: &[u8; CHUNK]) -> v128 {
+pub(crate) fn load_chunk(bytes: &[u8; CHUNK]) -> v128 {
   // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `v128_load`
   // reads, and the load needs no alignment.
   unsafe { v128_load(bytes.as_ptr().cast()) }
@@ -791,6 +791,17 @@ fn class_mask<C: crate::ClassSpec>(chunk: v128) -> v128 {
     acc = v128_or(acc, range_mask(chunk, lo, hi));
   }
   acc
+}
+
+/// Bit `i` is set when lane `i` of `chunk` is in `C`'s class, by the nibble
+/// tables or by compares, as the bars above say.
+#[inline(always)]
+pub(crate) fn members<C: crate::ClassSpec>(chunk: v128) -> u32 {
+  if C::TABLE.use_table(C::COST, TABLE_MIN, TABLE_MIN_UNIVERSAL) {
+    bitmask(table_non_match_mask::<C>(chunk)) ^ 0xFFFF
+  } else {
+    bitmask(class_mask::<C>(chunk))
+  }
 }
 
 // The generic class kernels: `skip_while_class` and `skip_until_class`.

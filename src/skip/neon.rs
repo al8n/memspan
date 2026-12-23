@@ -2,8 +2,8 @@ use core::arch::aarch64::{uint8x16_t, uint8x16x2_t};
 
 use crate::class::table::{ClassTable, TableForm, UNIVERSAL_BIT_MASK};
 use crate::neon_safe::{
-  load_chunk, load_table, vandq_u8, vceqq_u8, vcltq_u8, vcltzq_s8, vdupq_n_u8, vget_lane_u64,
-  vgetq_lane_u64, vorrq_u8, vpmaxq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_u64_u8,
+  load_chunk, load_table, opaque, vandq_u8, vceqq_u8, vcltq_u8, vcltzq_s8, vdupq_n_u8,
+  vget_lane_u64, vgetq_lane_u64, vorrq_u8, vpmaxq_u8, vqtbl1q_u8, vqtbl2q_u8, vreinterpret_u64_u8,
   vreinterpretq_s8_u8, vreinterpretq_u16_u8, vreinterpretq_u64_u8, vshrn_n_u16, vshrq_n_u8,
   vsubq_u8, vtstq_u8,
 };
@@ -1105,6 +1105,20 @@ fn class_mask<C: crate::ClassSpec>(chunk: uint8x16_t) -> uint8x16_t {
     acc = vorrq_u8(acc, range_mask(chunk, lo, hi));
   }
   acc
+}
+
+/// Lanes whose byte is in `C`'s class are `0xFF`, by the nibble tables or by
+/// compares, as the bars above say. For [`crate::mask`], which gives every lane
+/// a weight.
+#[inline(always)]
+pub(crate) fn members<C: crate::ClassSpec>(chunk: uint8x16_t) -> uint8x16_t {
+  if C::TABLE.use_table(C::COST, TABLE_MIN, TABLE_MIN_UNIVERSAL) {
+    // LLVM would merge the table's bit test with the weights and make three
+    // instructions of two.
+    opaque(table_mask::<C>(chunk))
+  } else {
+    class_mask::<C>(chunk)
+  }
 }
 
 // The generic class kernels: `skip_while_class` and `skip_until_class`.

@@ -39,6 +39,7 @@ use crate::skip::{avx2, avx512};
 use crate::{
   ClassSpec, Needles, Tier, TierKind,
   class::{FieldContent, Tchar},
+  mask,
   needles::OrNonAscii,
   tier::Kind,
 };
@@ -127,6 +128,9 @@ pub trait WithTier {
 ///   and the rest), `skip_until_pair`, `count_matches` and `find_last` call a
 ///   kernel. So do the two class methods at the SSE2 tier, for a class whose
 ///   single bytes plus twice its ranges come to more than 24.
+/// - `class_mask`, `class_mask_32` and `positions` take blocks of a fixed size
+///   and stay in the caller, apart from the masks at the SSE2 tier for a class
+///   of many bytes.
 ///
 /// The methods built on `skip_until` do as it does. On aarch64 and wasm32 every
 /// kernel inlines, apart from the long-input loops of `skip_ascii` and of
@@ -244,6 +248,65 @@ pub trait Scanner: sealed::Sealed + Copy + Send + Sync + 'static {
   /// Returns the index of the first byte of `input` in `C`'s class, or `None`
   /// when no byte is in it. See [`crate::skip_until_class`].
   fn skip_until_class<C: ClassSpec>(self, input: &[u8]) -> Option<usize>;
+
+  /// Bit `i` of the answer is set when `block[i]` is in `C`'s class.
+  ///
+  /// Where matches stand close together, this and
+  /// [`positions`](Self::positions) cost less than a search for each of them:
+  /// every byte is read once, and no search waits for the one before it.
+  ///
+  /// # Examples
+  ///
+  /// ```
+  /// use memspan::{Class, ClassSpec, Scanner, WithTier, dispatch};
+  ///
+  /// struct Separator;
+  ///
+  /// impl ClassSpec for Separator {
+  ///   const CLASS: Class = match Class::new(b",;", &[]) {
+  ///     Some(class) => class,
+  ///     None => panic!("a range has lo > hi"),
+  ///   };
+  /// }
+  ///
+  /// /// The index of every separator in the text's whole blocks.
+  /// struct Separators<'a>(&'a [u8]);
+  ///
+  /// impl WithTier for Separators<'_> {
+  ///   type Output = Vec<u16>;
+  ///
+  ///   #[inline(always)]
+  ///   fn call<S: Scanner>(self, scan: S) -> Vec<u16> {
+  ///     let mut found = Vec::new();
+  ///     let mut out = [0; 64];
+  ///     let mut base = 0;
+  ///     for block in self.0.as_chunks::<64>().0 {
+  ///       let mask = scan.class_mask::<Separator>(block);
+  ///       let count = scan.positions(mask, base, &mut out);
+  ///       found.extend_from_slice(&out[..count]);
+  ///       base += 64;
+  ///     }
+  ///     found
+  ///   }
+  /// }
+  ///
+  /// let row = b"id,name;city,country,continent;;population,area,density,capital,";
+  /// let want = [2, 7, 12, 20, 30, 31, 42, 47, 55, 63];
+  /// assert_eq!(dispatch(Separators(row)), want);
+  /// ```
+  fn class_mask<C: ClassSpec>(self, block: &[u8; 64]) -> u64;
+
+  /// [`class_mask`](Self::class_mask) for 32 bytes.
+  fn class_mask_32<C: ClassSpec>(self, block: &[u8; 32]) -> u32;
+
+  /// Writes `base + i` for each set bit `i` of `mask`, lowest bit first, into the
+  /// first slots of `out`, and returns how many: `mask.count_ones()`. The sums
+  /// wrap around.
+  ///
+  /// Only that many slots of `out` hold positions. Any of the others may be
+  /// overwritten too, and which ones differs from tier to tier: keep nothing of
+  /// your own in `out`.
+  fn positions(self, mask: u64, base: u16, out: &mut [u16; 64]) -> usize;
 
   /// Returns the length of the leading run of RFC 9110 section 5.6.2 `tchar`
   /// bytes. See [`crate::skip_tchar`].
@@ -1713,6 +1776,27 @@ impl Scanner for tokens::ScalarScanner {
   }
 
   #[inline(always)]
+  fn class_mask<C: ClassSpec>(self, block: &[u8; 64]) -> u64 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    mask::class_mask_scalar::<C, 64>(block)
+  }
+
+  #[inline(always)]
+  fn class_mask_32<C: ClassSpec>(self, block: &[u8; 32]) -> u32 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    mask::class_mask_scalar::<C, 32>(block) as u32
+  }
+
+  #[inline(always)]
+  fn positions(self, mask: u64, base: u16, out: &mut [u16; 64]) -> usize {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    mask::positions(mask, base, out)
+  }
+
+  #[inline(always)]
   fn count_matches<Nd: Needles>(self, input: &[u8], needles: Nd) -> usize {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1924,6 +2008,41 @@ impl Scanner for tokens::Sse2Scanner {
     // SAFETY: `Sse2Scanner` proves SSE2 (`target_feature = "sse2"` holds for
     // the entire build) and the callee carries `#[target_feature(enable = "sse2")]`.
     unsafe { sse2_skip_until_class_inline::<C>(input) }
+  }
+
+  #[inline(always)]
+  fn class_mask<C: ClassSpec>(self, block: &[u8; 64]) -> u64 {
+    if cfg!(memspan_disable_sse2) {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return mask::class_mask_scalar::<C, 64>(block);
+    }
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+    // SAFETY: `Sse2Scanner` proves SSE2 (`target_feature = "sse2"` holds for
+    // the entire build) and the callee carries `#[target_feature(enable = "sse2")]`.
+    unsafe { mask::sse2::class_mask::<C>(block) }
+  }
+
+  #[inline(always)]
+  fn class_mask_32<C: ClassSpec>(self, block: &[u8; 32]) -> u32 {
+    if cfg!(memspan_disable_sse2) {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return mask::class_mask_scalar::<C, 32>(block) as u32;
+    }
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+    // SAFETY: `Sse2Scanner` proves SSE2 (`target_feature = "sse2"` holds for
+    // the entire build) and the callee carries `#[target_feature(enable = "sse2")]`.
+    unsafe { mask::sse2::class_mask_32::<C>(block) }
+  }
+
+  #[inline(always)]
+  fn positions(self, mask: u64, base: u16, out: &mut [u16; 64]) -> usize {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    mask::positions(mask, base, out)
   }
 
   #[inline(always)]
@@ -2196,6 +2315,33 @@ impl Scanner for tokens::Avx2Scanner {
     // SAFETY: `Avx2Scanner` proves the x86-64-v3 set (`Tier`'s invariant),
     // and this 128-bit x86-64-v3 helper carries `#[target_feature]` for it.
     unsafe { v3_skip_until_class_16_31::<C>(input) }
+  }
+
+  #[inline(always)]
+  fn class_mask<C: ClassSpec>(self, block: &[u8; 64]) -> u64 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+    // SAFETY: `Avx2Scanner` proves the x86-64-v3 set (`Tier`'s invariant),
+    // and the callee carries `#[target_feature]` for it.
+    unsafe { mask::avx2::class_mask::<C>(block) }
+  }
+
+  #[inline(always)]
+  fn class_mask_32<C: ClassSpec>(self, block: &[u8; 32]) -> u32 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+    // SAFETY: `Avx2Scanner` proves the x86-64-v3 set (`Tier`'s invariant),
+    // and the callee carries `#[target_feature]` for it.
+    unsafe { mask::avx2::class_mask_32::<C>(block) }
+  }
+
+  #[inline(always)]
+  fn positions(self, mask: u64, base: u16, out: &mut [u16; 64]) -> usize {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+    // SAFETY: `Avx2Scanner` proves the x86-64-v3 set (`Tier`'s invariant),
+    // and the callee carries `#[target_feature]` for it.
+    unsafe { mask::avx2::positions(mask, base, out) }
   }
 
   #[inline(always)]
@@ -2511,6 +2657,33 @@ impl Scanner for tokens::Avx512Scanner {
   }
 
   #[inline(always)]
+  fn class_mask<C: ClassSpec>(self, block: &[u8; 64]) -> u64 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+    // SAFETY: `Avx512Scanner` proves the Ice Lake set (`Tier`'s invariant),
+    // and the callee carries `#[target_feature]` for it.
+    unsafe { mask::avx512::class_mask::<C>(block) }
+  }
+
+  #[inline(always)]
+  fn class_mask_32<C: ClassSpec>(self, block: &[u8; 32]) -> u32 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+    // SAFETY: `Avx512Scanner` proves the Ice Lake set (`Tier`'s invariant),
+    // which includes the x86-64-v3 set that the callee carries.
+    unsafe { mask::avx2::class_mask_32::<C>(block) }
+  }
+
+  #[inline(always)]
+  fn positions(self, mask: u64, base: u16, out: &mut [u16; 64]) -> usize {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+    // SAFETY: `Avx512Scanner` proves the Ice Lake set (`Tier`'s invariant),
+    // and the callee carries `#[target_feature]` for it.
+    unsafe { mask::avx512::positions(mask, base, out) }
+  }
+
+  #[inline(always)]
   fn count_matches<Nd: Needles>(self, input: &[u8], needles: Nd) -> usize {
     if input.len() < 16 {
       #[cfg(memspan_tier_probe)]
@@ -2679,6 +2852,27 @@ impl Scanner for tokens::NeonScanner {
   }
 
   #[inline(always)]
+  fn class_mask<C: ClassSpec>(self, block: &[u8; 64]) -> u64 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+    mask::neon::class_mask::<C>(block)
+  }
+
+  #[inline(always)]
+  fn class_mask_32<C: ClassSpec>(self, block: &[u8; 32]) -> u32 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+    mask::neon::class_mask_32::<C>(block)
+  }
+
+  #[inline(always)]
+  fn positions(self, mask: u64, base: u16, out: &mut [u16; 64]) -> usize {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    mask::positions(mask, base, out)
+  }
+
+  #[inline(always)]
   fn skip_field_content(self, input: &[u8]) -> usize {
     if input.len() < 16 {
       #[cfg(memspan_tier_probe)]
@@ -2820,6 +3014,27 @@ impl Scanner for tokens::Simd128Scanner {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
     simd128::skip_until_class::<C>(input)
+  }
+
+  #[inline(always)]
+  fn class_mask<C: ClassSpec>(self, block: &[u8; 64]) -> u64 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+    mask::simd128::class_mask::<C>(block)
+  }
+
+  #[inline(always)]
+  fn class_mask_32<C: ClassSpec>(self, block: &[u8; 32]) -> u32 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+    mask::simd128::class_mask_32::<C>(block)
+  }
+
+  #[inline(always)]
+  fn positions(self, mask: u64, base: u16, out: &mut [u16; 64]) -> usize {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    mask::positions(mask, base, out)
   }
 
   #[inline(always)]
