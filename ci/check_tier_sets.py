@@ -96,11 +96,12 @@ RUST_TO_CPUINFO: dict[str, str] = {
 #
 # Each entry is (expected_direct_attr_counts, expected_macro_arg_counts).
 EXPECTED_COUNTS: dict[str, tuple[dict[str, int], dict[str, int]]] = {
-    "src/skip/avx2.rs": ({"v3": 29}, {}),
-    "src/skip/avx512.rs": ({"il": 28}, {}),
+    "src/skip/avx2.rs": ({"v3": 30}, {}),
+    "src/skip/avx512.rs": ({"il": 29}, {}),
     "src/needles/arch/x86.rs": ({"sse2": 1, "v3": 3, "il": 3}, {}),
     "src/scope.rs": ({"sse2": 15, "v3": 20, "il": 12}, {}),
-    "src/skip/sse2.rs": ({"sse2": 27, "v3": 3}, {"sse2": 14}),
+    "src/skip/sse2.rs": ({"sse2": 28, "v3": 3}, {"sse2": 14}),
+    "src/mask.rs": ({"sse2": 2, "v3": 3, "il": 5}, {}),
 }
 
 V3_SUPERSET_CPUS = ("x86-64-v3",)
@@ -868,7 +869,7 @@ def selftest(repo_root: pathlib.Path, rustc: str) -> None:
         avx2_p = root / "src" / "skip" / "avx2.rs"
         v3_lit = parse_file_target_features(avx2_p)[0][0]
         v3_lit_aes = v3_lit + ",aes"
-        for rel in ("src/skip/avx2.rs", "src/skip/sse2.rs", "src/needles/arch/x86.rs", "src/scope.rs"):
+        for rel in ("src/skip/avx2.rs", "src/skip/sse2.rs", "src/needles/arch/x86.rs", "src/scope.rs", "src/mask.rs"):
             fp = root / rel
             ft = fp.read_text(encoding="utf-8")
             fp.write_text(ft.replace(f'"{v3_lit}"', f'"{v3_lit_aes}"'), encoding="utf-8")
