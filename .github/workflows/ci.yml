@@ -838,14 +838,31 @@ jobs:
         run: rustup update nightly && rustup default nightly
       - name: Install rust-src
         run: rustup component add rust-src
-      - name: ASAN / LSAN / MSAN / TSAN
+      - name: LSAN / TSAN
         run: bash ci/sanitizer.sh
 
+  # The memory tools, and the jobs that run each of them at each tier:
+  #
+  #             scalar   SSE2     AVX2     AVX-512         NEON
+  #   Miri      miri-*   miri-*   miri-*   miri-*          miri-*
+  #   ASan      asan-*   asan-*   asan-*   asan-*-1 to 4   asan-*
+  #   MSan      msan-*   msan-*   msan-*   msan-*-1 to 4   msan-*
+  #   fuzzing   fuzz-*   fuzz-*   fuzz-*   fuzz-*-1 to 4   fuzz-*
+  #   memcheck  valgrind-*  for all of them but AVX-512, which Valgrind does
+  #             not know: it hides the tier from the program
+  #
+  # Every leg names its tier. It runs the tier probe first, which fails unless
+  # that tier's kernels ran and none above them, and it runs a build with a
+  # deliberate defect, which the tool has to report.
+  #
+  # No label asks a hosted runner for AVX-512. So each tool has four equal legs
+  # for it, a leg on a runner without it ends early (`ci/holds_tier.sh`), and
+  # `avx512-ran` below fails when all four of a tool did.
+
   # AddressSanitizer at each tier a hosted x86 runner can be pinned to, and on
-  # an Apple-silicon runner for NEON. `sanitizer` above runs ASan at the x86
-  # runner's best tier only, where every input of 32 bytes or more takes AVX2,
-  # so the SSE2 and scalar loops never see one. Each leg runs the tier probe
-  # first, with its own pins, then every test binary.
+  # an Apple-silicon runner for NEON: a leg at the runner's best tier hands
+  # every input of 32 bytes or more to AVX2, so the SSE2 and scalar loops never
+  # see one.
   #
   # `--target` keeps RUSTFLAGS off build scripts and proc macros, which must
   # not be built with a sanitizer.
@@ -875,6 +892,26 @@ jobs:
             target: aarch64-apple-darwin
             tier: neon
             cfgs: ''
+          - label: x86_64-avx512-1
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx512
+            cfgs: ''
+          - label: x86_64-avx512-2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx512
+            cfgs: ''
+          - label: x86_64-avx512-3
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx512
+            cfgs: ''
+          - label: x86_64-avx512-4
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx512
+            cfgs: ''
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     env:
@@ -882,21 +919,28 @@ jobs:
       ASAN_OPTIONS: detect_odr_violation=0 detect_leaks=0
     steps:
       - uses: actions/checkout@v7
+      - name: Whether this runner holds ${{ matrix.tier }}
+        run: bash ci/holds_tier.sh ${{ matrix.tier }} >>"$GITHUB_ENV"
       - name: Cache cargo build and registry
+        if: env.HOLDS_TIER == 'yes'
         uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-asan-${{ matrix.label }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-asan-${{ matrix.tier }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-asan-${{ matrix.label }}-
+            ${{ runner.os }}-asan-${{ matrix.tier }}-
       - name: Install Rust nightly
+        if: env.HOLDS_TIER == 'yes'
         run: rustup update nightly --no-self-update && rustup default nightly
       - name: The tier probe at ${{ matrix.tier }}
-        run: bash ci/tier_probe.sh ${{ matrix.tier }} cargo test --target ${{ matrix.target }}
+        if: env.HOLDS_TIER == 'yes'
+        shell: bash
+        run: bash ci/tier_probe.sh ${{ matrix.tier }} cargo test --target ${{ matrix.target }} | tee tier-probe.log
       - name: Every test binary at ${{ matrix.tier }}
+        if: env.HOLDS_TIER == 'yes'
         shell: bash
         env:
           MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
@@ -908,6 +952,7 @@ jobs:
       # compiler-rt names an access in a heap block's right redzone
       # `heap-buffer-overflow` and prints it as `READ of size 1`.
       - name: The over-read canary under ASan (MUST FAIL)
+        if: env.HOLDS_TIER == 'yes'
         env:
           RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memspan_tier_probe --cfg memspan_canary_overread ${{ matrix.cfgs }}
           MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
@@ -915,6 +960,126 @@ jobs:
           bash ci/must_fail.sh "the over-read canary under ASan"
           'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1'
           -- cargo test --target ${{ matrix.target }} --test tier_probe
+      - name: Keep the probe's counts, for `avx512-ran`
+        if: env.HOLDS_TIER == 'yes' && matrix.tier == 'avx512'
+        uses: actions/upload-artifact@v7
+        with:
+          name: avx512-probe-asan-${{ matrix.label }}
+          path: tier-probe.log
+          overwrite: true
+          if-no-files-found: error
+
+  # MemorySanitizer at each tier. It reports a branch on a byte that nobody
+  # wrote, which is what memcheck adds to ASan, and it runs at AVX-512 where
+  # memcheck cannot. All code has to be instrumented, so std is built as well.
+  #
+  # An over-read is not its business. Its canary is a haystack whose last byte
+  # was never written, and the first to look at that byte is a vector kernel of
+  # the leg's tier.
+  msan:
+    name: msan-${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: x86_64-scalar
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: scalar
+            cfgs: --cfg memspan_force_scalar
+          - label: x86_64-sse2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: sse2
+            cfgs: --cfg memspan_disable_avx512 --cfg memspan_disable_avx2
+          - label: x86_64-avx2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx2
+            cfgs: --cfg memspan_disable_avx512
+          - label: aarch64-linux-neon
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            tier: neon
+            cfgs: ''
+          - label: x86_64-avx512-1
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx512
+            cfgs: ''
+          - label: x86_64-avx512-2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx512
+            cfgs: ''
+          - label: x86_64-avx512-3
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx512
+            cfgs: ''
+          - label: x86_64-avx512-4
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx512
+            cfgs: ''
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      RUSTFLAGS: -Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memspan_tier_probe ${{ matrix.cfgs }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Whether this runner holds ${{ matrix.tier }}
+        run: bash ci/holds_tier.sh ${{ matrix.tier }} >>"$GITHUB_ENV"
+      - name: Cache cargo build and registry
+        if: env.HOLDS_TIER == 'yes'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-msan-${{ matrix.tier }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-msan-${{ matrix.tier }}-
+      - name: Install Rust nightly
+        if: env.HOLDS_TIER == 'yes'
+        run: |
+          rustup update nightly --no-self-update && rustup default nightly
+          rustup component add rust-src
+      - name: The tier probe at ${{ matrix.tier }}
+        if: env.HOLDS_TIER == 'yes'
+        shell: bash
+        run: bash ci/tier_probe.sh ${{ matrix.tier }} cargo test -Zbuild-std --target ${{ matrix.target }} | tee tier-probe.log
+      - name: Every test binary at ${{ matrix.tier }}
+        if: env.HOLDS_TIER == 'yes'
+        shell: bash
+        env:
+          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
+        run: |
+          set -euo pipefail
+          log="$(mktemp)"
+          cargo test -Zbuild-std --target ${{ matrix.target }} --tests 2>&1 | tee "$log"
+          bash ci/require_tests.sh "$log"
+      # `ReportUMR` prints the warning, and `DescribeOrigin` where the byte came
+      # from (`compiler-rt/lib/msan/msan_report.cpp`).
+      - name: The unwritten-byte canary under MSan (MUST FAIL)
+        if: env.HOLDS_TIER == 'yes'
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memspan_tier_probe --cfg memspan_canary_uninit ${{ matrix.cfgs }}
+          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
+        run: >-
+          bash ci/must_fail.sh "the unwritten-byte canary under MSan"
+          'WARNING: MemorySanitizer: use-of-uninitialized-value'
+          'Uninitialized value was created by a heap allocation'
+          -- cargo test -Zbuild-std --target ${{ matrix.target }} --test tier_probe
+      - name: Keep the probe's counts, for `avx512-ran`
+        if: env.HOLDS_TIER == 'yes' && matrix.tier == 'avx512'
+        uses: actions/upload-artifact@v7
+        with:
+          name: avx512-probe-msan-${{ matrix.label }}
+          path: tier-probe.log
+          overwrite: true
+          if-no-files-found: error
 
   miri-tb:
     name: miri-tb-${{ matrix.target }}
@@ -923,18 +1088,25 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            tier: sse2
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
+            tier: neon
           - os: ubuntu-latest
             target: i686-unknown-linux-gnu
+            tier: sse2
           - os: ubuntu-latest
             target: powerpc64-unknown-linux-gnu
+            tier: scalar
           - os: ubuntu-latest
             target: s390x-unknown-linux-gnu
+            tier: scalar
           - os: ubuntu-latest
             target: riscv64gc-unknown-linux-gnu
+            tier: scalar
           - os: macos-latest
             target: aarch64-apple-darwin
+            tier: neon
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -950,7 +1122,7 @@ jobs:
             ${{ runner.os }}-miri-
       - name: Miri
         run: |
-          bash ci/miri_tb.sh "${{ matrix.target }}"
+          bash ci/miri_tb.sh "${{ matrix.target }}" "${{ matrix.tier }}"
 
   miri-sb:
     name: miri-sb-${{ matrix.target }}
@@ -959,18 +1131,25 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
+            tier: sse2
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
+            tier: neon
           - os: ubuntu-latest
             target: i686-unknown-linux-gnu
+            tier: sse2
           - os: ubuntu-latest
             target: powerpc64-unknown-linux-gnu
+            tier: scalar
           - os: ubuntu-latest
             target: s390x-unknown-linux-gnu
+            tier: scalar
           - os: ubuntu-latest
             target: riscv64gc-unknown-linux-gnu
+            tier: scalar
           - os: macos-latest
             target: aarch64-apple-darwin
+            tier: neon
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7
@@ -986,7 +1165,7 @@ jobs:
             ${{ runner.os }}-miri-
       - name: Miri
         run: |
-          bash ci/miri_sb.sh "${{ matrix.target }}"
+          bash ci/miri_sb.sh "${{ matrix.target }}" "${{ matrix.tier }}"
 
   # One x86_64 miri leg per SIMD tier, plus two must-not-rise controls. Under
   # miri `is_x86_feature_detected!` reports only the features the build
@@ -1149,32 +1328,66 @@ jobs:
   # The cargo-fuzz targets in `fuzz/`: each checks a public scan against a plain
   # scan written inside the target, on a haystack copied into a heap allocation
   # that ends where the haystack does. cargo-fuzz builds them under
-  # AddressSanitizer, so a read past that end stops the run. One leg per tier a
-  # hosted x86 runner can be pinned to, and one at the runner's best; each runs
-  # the tier probe first, with the leg's pins under ASan, then every target for
-  # a bounded budget of 60 seconds or a million runs.
+  # AddressSanitizer, so a read past that end stops the run. Each leg runs the
+  # tier probe first, with its pins under ASan, then every target for a bounded
+  # budget of 60 seconds or a million runs.
   #
   # The target is pinned to gnu: recent cargo-fuzz defaults to musl on Linux,
   # where ASan does not work with the statically linked libc.
   fuzz:
-    name: fuzz-${{ matrix.tier }}
+    name: fuzz-${{ matrix.label }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - tier: scalar
+          - label: x86_64-scalar
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: scalar
             cfgs: --cfg memspan_force_scalar
-          - tier: sse2
+          - label: x86_64-sse2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: sse2
             cfgs: --cfg memspan_disable_avx512 --cfg memspan_disable_avx2
-          - tier: avx2
+          - label: x86_64-avx2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx2
             cfgs: --cfg memspan_disable_avx512
-          - tier: best
+          - label: aarch64-linux-neon
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            tier: neon
             cfgs: ''
-    runs-on: ubuntu-latest
+          - label: x86_64-avx512-1
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx512
+            cfgs: ''
+          - label: x86_64-avx512-2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx512
+            cfgs: ''
+          - label: x86_64-avx512-3
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx512
+            cfgs: ''
+          - label: x86_64-avx512-4
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            tier: avx512
+            cfgs: ''
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v7
+      - name: Whether this runner holds ${{ matrix.tier }}
+        run: bash ci/holds_tier.sh ${{ matrix.tier }} >>"$GITHUB_ENV"
       - name: Cache cargo build and registry
+        if: env.HOLDS_TIER == 'yes'
         uses: actions/cache@v6
         with:
           path: |
@@ -1186,35 +1399,23 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-fuzz-${{ matrix.tier }}-
       - name: Install Rust nightly
+        if: env.HOLDS_TIER == 'yes'
         run: |
           rustup toolchain install nightly
           rustup override set nightly
       - uses: taiki-e/install-action@v2
+        if: env.HOLDS_TIER == 'yes'
         with:
           tool: cargo-fuzz
-      # `best` is whatever this runner has; the pinned legs require theirs, so
-      # a runner without it fails here instead of reporting a lower tier.
-      # `ci/cpu_tier.sh` holds each tier's flags: `best` is AVX-512 only with
-      # the whole Ice Lake set, and AVX2 on a runner lacking any member of it.
-      - name: Resolve the tier this leg expects
-        shell: bash
-        env:
-          TIER: ${{ matrix.tier }}
-        run: |
-          if [ "$TIER" = best ]; then
-            TIER="$(bash ci/cpu_tier.sh best)"
-          elif ! missing="$(bash ci/cpu_tier.sh missing "$TIER")"; then
-            echo "::error::this runner reports no ${missing:-flags line}, so the $TIER leg cannot run"
-            exit 1
-          fi
-          echo "EXPECT_TIER=$TIER" >> "$GITHUB_ENV"
-          echo "this leg expects $TIER"
       - name: The tier probe, with this leg's pins under ASan
+        if: env.HOLDS_TIER == 'yes'
+        shell: bash
         env:
           RUSTFLAGS: -Dwarnings -Zsanitizer=address --cfg memspan_tier_probe ${{ matrix.cfgs }}
           ASAN_OPTIONS: detect_odr_violation=0 detect_leaks=0
-        run: bash ci/tier_probe.sh "$EXPECT_TIER" cargo test --target x86_64-unknown-linux-gnu
+        run: bash ci/tier_probe.sh ${{ matrix.tier }} cargo test --target ${{ matrix.target }} | tee tier-probe.log
       - name: Every fuzz target, for its budget
+        if: env.HOLDS_TIER == 'yes'
         working-directory: fuzz
         shell: bash
         env:
@@ -1229,7 +1430,7 @@ jobs:
           fi
           for target in $targets; do
             echo "::group::$target"
-            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- \
+            cargo fuzz run "$target" --target ${{ matrix.target }} -- \
               -max_total_time=60 -runs=1000000
             echo "::endgroup::"
           done
@@ -1237,6 +1438,7 @@ jobs:
       # bytes, so the first input the target runs reaches the canary, rather
       # than whichever input the mutator happens to grow to that length.
       - name: The over-read canary under the fuzz build (MUST FAIL)
+        if: env.HOLDS_TIER == 'yes'
         working-directory: fuzz
         shell: bash
         env:
@@ -1247,29 +1449,99 @@ jobs:
           printf '%s' '0123456789abcdefghijklmnopqrstuvwxyz' >"$seed/input"
           bash ../ci/must_fail.sh "the over-read canary under cargo-fuzz" \
             'ERROR: AddressSanitizer: heap-buffer-overflow' 'READ of size 1' \
-            -- cargo fuzz run skip_until "$seed" --target x86_64-unknown-linux-gnu -- -runs=100
+            -- cargo fuzz run skip_until "$seed" --target ${{ matrix.target }} -- -runs=100
+      - name: Keep the probe's counts, for `avx512-ran`
+        if: env.HOLDS_TIER == 'yes' && matrix.tier == 'avx512'
+        uses: actions/upload-artifact@v7
+        with:
+          name: avx512-probe-fuzz-${{ matrix.label }}
+          path: tier-probe.log
+          overwrite: true
+          if-no-files-found: error
       - name: Upload the crashing inputs
         if: failure()
         uses: actions/upload-artifact@v7
         with:
-          name: fuzz-artifacts-${{ matrix.tier }}
+          name: fuzz-artifacts-${{ matrix.label }}
           path: fuzz/artifacts/
           if-no-files-found: ignore
 
+  # A leg for AVX-512 is green on a runner without it, so its colour says
+  # nothing about the tier. The probe's counts do: a leg hands them on once its
+  # probe, its work and its canary are done. To try again after four runners
+  # without AVX-512, re-run any one leg of the tool that is named.
+  avx512-ran:
+    name: avx512-ran
+    needs: [asan, msan, fuzz]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: avx512-probe-*
+          path: probes
+      - name: One leg of each tool ran AVX-512
+        shell: bash
+        run: |
+          status=0
+          for tool in asan msan fuzz; do
+            ran=0
+            for log in probes/avx512-probe-"$tool"-*/tier-probe.log; do
+              if [ -f "$log" ] && grep -Eq '^ +avx512  [1-9][0-9]* \(dispatch: [1-9]' "$log"; then
+                ran=$((ran + 1))
+              fi
+            done
+            echo "$tool: $ran of 4 legs ran the AVX-512 kernels"
+            if [ "$ran" -eq 0 ]; then
+              echo "::error::no $tool leg met a runner with AVX-512; re-run one of $tool-x86_64-avx512-1 to -4"
+              status=1
+            fi
+          done
+          exit "$status"
+
   # memcheck over the release test binaries, which are the optimised kernels a
-  # caller ships. Valgrind's CPUID hides AVX-512, so the dispatcher takes AVX2
-  # on any hosted runner, and the probe expects it.
+  # caller ships. Valgrind's CPUID hides AVX-512, so without a pin the dispatcher
+  # takes AVX2 on any hosted x86 runner, and the probe expects it.
   #
   # cargo runs each test binary through the runner it is given for the target
   # triple. `--error-exitcode=1` turns a report into a failure; with
   # `--leak-check=full --errors-for-leak-kinds=definite` a definite leak is an
   # error and a possible one is reported but is not.
   valgrind:
-    name: valgrind
-    runs-on: ubuntu-latest
+    name: valgrind-${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: x86_64-scalar
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            runner: CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER
+            tier: scalar
+            cfgs: --cfg memspan_force_scalar
+          - label: x86_64-sse2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            runner: CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER
+            tier: sse2
+            cfgs: --cfg memspan_disable_avx512 --cfg memspan_disable_avx2
+          - label: x86_64-avx2
+            os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            runner: CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER
+            tier: avx2
+            cfgs: ''
+          - label: aarch64-linux-neon
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            runner: CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER
+            tier: neon
+            cfgs: ''
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     env:
-      RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe
+      RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe ${{ matrix.cfgs }}
       MEMCHECK: >-
         valgrind --tool=memcheck --error-exitcode=1 --leak-check=full
         --errors-for-leak-kinds=definite --track-origins=yes
@@ -1282,9 +1554,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-valgrind-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-valgrind-${{ matrix.label }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-valgrind-
+            ${{ runner.os }}-valgrind-${{ matrix.label }}-
       - name: Install Rust
         run: rustup update stable --no-self-update && rustup default stable
       - name: Install valgrind
@@ -1295,17 +1567,17 @@ jobs:
       - name: The tier probe under memcheck
         shell: bash
         run: |
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
-            bash ci/tier_probe.sh avx2 cargo test --release --target x86_64-unknown-linux-gnu
+          env ${{ matrix.runner }}="$MEMCHECK" \
+            bash ci/tier_probe.sh ${{ matrix.tier }} cargo test --release --target ${{ matrix.target }}
       - name: Every release test binary under memcheck
         shell: bash
         env:
-          MEMSPAN_EXPECT_TIER: avx2
+          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
         run: |
           set -euo pipefail
           log="$(mktemp)"
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
-            cargo test --release --target x86_64-unknown-linux-gnu --tests 2>&1 | tee "$log"
+          env ${{ matrix.runner }}="$MEMCHECK" \
+            cargo test --release --target ${{ matrix.target }} --tests 2>&1 | tee "$log"
           bash ci/require_tests.sh "$log"
       # The canary is a volatile read, so the release build keeps it. memcheck
       # reports it as `Invalid read of size 1`, at an address `0 bytes after a
@@ -1314,13 +1586,13 @@ jobs:
       - name: The over-read canary under memcheck (MUST FAIL)
         shell: bash
         env:
-          RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe --cfg memspan_canary_overread
-          MEMSPAN_EXPECT_TIER: avx2
+          RUSTFLAGS: -Dwarnings --cfg memspan_tier_probe --cfg memspan_canary_overread ${{ matrix.cfgs }}
+          MEMSPAN_EXPECT_TIER: ${{ matrix.tier }}
         run: |
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$MEMCHECK" \
+          env ${{ matrix.runner }}="$MEMCHECK" \
             bash ci/must_fail.sh "the over-read canary under memcheck" \
             'Invalid read of size 1' '0 bytes after a block of size' \
-            -- cargo test --release --target x86_64-unknown-linux-gnu --test tier_probe
+            -- cargo test --release --target ${{ matrix.target }} --test tier_probe
 
   # The link-time half of the panic-freedom contract. `no-panic-shims/` wraps
   # each `*_with` scan in a `#[no_panic]` shim, the five needle scans once per
