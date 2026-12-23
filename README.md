@@ -200,6 +200,11 @@ let head = b"Host: example.com\r\nAccept: */*\r\n";
 assert_eq!(Tier::current().dispatch(HeaderCounter(head)), 2);
 ```
 
+Where matches stand close together, a search for each of them reads the same
+bytes again and waits for the search before it. There, `Scanner::class_mask`
+answers for 64 bytes at once, one bit for each byte that is in a class, and
+`Scanner::positions` turns the bits into positions.
+
 ## Byte classes
 
 A class is a type that implements `ClassSpec`. Its `CLASS` is a `Class`: some
