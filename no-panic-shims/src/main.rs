@@ -118,6 +118,8 @@ macro_rules! shims {
       "shim_dispatch_classes_num_ws",
       "shim_dispatch_classes_ident",
       "shim_dispatch_classes_ascii_ext",
+      "shim_dispatch_class_masks",
+      "shim_dispatch_positions",
     ];
 
     /// Calls every shim once, each argument through `black_box`, and returns
@@ -209,6 +211,14 @@ macro_rules! shims {
           ::std::hint::black_box(input),
         )),
         Answer::code(shim_dispatch_classes_ascii_ext(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_class_masks(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_positions(
           ::std::hint::black_box(tier),
           ::std::hint::black_box(input),
         )),
@@ -547,6 +557,53 @@ impl WithTier for DispatchClassesAsciiExt<'_> {
   }
 }
 
+/// The masks of every whole block, for a class with nibble tables of each form.
+struct DispatchClassMasks<'a>(&'a [u8]);
+
+impl WithTier for DispatchClassMasks<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let mut sum = 0u64;
+    for block in self.0.as_chunks::<64>().0 {
+      let masks = [
+        scan.class_mask::<ShimClass>(block),
+        scan.class_mask::<UniversalClass>(block),
+      ];
+      sum = sum.rotate_left(7) ^ masks[0] ^ masks[1].rotate_left(1);
+    }
+    for block in self.0.as_chunks::<32>().0 {
+      sum = sum.rotate_left(7) ^ u64::from(scan.class_mask_32::<ShimClass>(block));
+    }
+    sum as usize
+  }
+}
+
+/// The positions of the bits of every eight bytes.
+struct DispatchPositions<'a>(&'a [u8]);
+
+impl WithTier for DispatchPositions<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let mut out = [0u16; 64];
+    let mut base = 0u16;
+    let mut sum = 0usize;
+    for &mask in self.0.as_chunks::<8>().0 {
+      let count = scan.positions(u64::from_le_bytes(mask), base, &mut out);
+      // No mask has more bits than `out` has slots, and LLVM knows it.
+      for &position in &out[..count] {
+        sum = sum.wrapping_mul(31).wrapping_add(usize::from(position));
+      }
+      sum = sum.wrapping_add(count);
+      base = base.wrapping_add(64);
+    }
+    sum
+  }
+}
+
 struct DispatchSkipUntilPair<'a> {
   input: &'a [u8],
   first: u8,
@@ -667,6 +724,18 @@ shim! {
 shim! {
   fn shim_dispatch_classes_ascii_ext(tier: Tier, input: &[u8]) -> usize {
     tier.dispatch(DispatchClassesAsciiExt(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_class_masks(tier: Tier, input: &[u8]) -> usize {
+    tier.dispatch(DispatchClassMasks(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_positions(tier: Tier, input: &[u8]) -> usize {
+    tier.dispatch(DispatchPositions(input))
   }
 }
 
