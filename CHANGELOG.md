@@ -1,4 +1,22 @@
-# Unreleased (0.2.0)
+# Unreleased (0.2.1)
+
+FEATURES
+
+1. Add `Scanner::class_mask`, `Scanner::class_mask_32` and `Scanner::positions`: one bit for each
+   of 64 or 32 bytes, set where the byte is in a class, and the set bits as positions
+   - For text whose matches stand close together. Every byte is read once, and no search waits
+     for the one before it.
+   - `positions` takes a table with a slot for each bit, so its answer is always how many
+     positions it wrote.
+   - Kernels at every tier. A class picks compares or nibble tables as in `skip_while_class`.
+
+INTERNAL
+
+1. Prove at compile time, for every class, that its nibble tables hold what its bitmap holds
+2. Check in CI the machine code of the new functions, which no test can: hardware bit counts,
+   single stores, and no call out of the region
+
+# 0.2.0 (December 23rd, 2026)
 
 BREAKING
 
