@@ -101,7 +101,7 @@ EXPECTED_COUNTS: dict[str, tuple[dict[str, int], dict[str, int]]] = {
     "src/needles/arch/x86.rs": ({"sse2": 1, "v3": 3, "il": 3}, {}),
     "src/scope.rs": ({"sse2": 15, "v3": 20, "il": 12}, {}),
     "src/skip/sse2.rs": ({"sse2": 28, "v3": 3}, {"sse2": 14}),
-    "src/mask.rs": ({"sse2": 2, "v3": 3, "il": 5}, {}),
+    "src/mask.rs": ({"sse2": 2, "v3": 3, "il": 6}, {}),
     "src/ascii.rs": ({"sse2": 2, "v3": 3, "il": 3}, {}),
 }
 
