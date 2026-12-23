@@ -954,4 +954,42 @@ mod probe {
       }
     }
   }
+
+  #[test]
+  fn the_mask_step_enters_kernels_of_its_own_tier_only() {
+    struct MaskStep<'a>(&'a [u8; 64], &'a [u8; 32], &'a mut [u16; 64]);
+
+    impl WithTier for MaskStep<'_> {
+      type Output = usize;
+
+      #[inline(always)]
+      fn call<S: Scanner>(self, scan: S) -> usize {
+        let mask = scan.class_mask::<MixedClass>(self.0);
+        let half = scan.class_mask_32::<MixedClass>(self.1);
+        scan.positions(mask ^ u64::from(half), 0, self.2)
+      }
+    }
+
+    for tier in tiers() {
+      let expected = counter_of(tier.kind());
+      let mut out = [0; 64];
+      let entered = kernels_entered(|| {
+        black_box(tier.dispatch(MaskStep(&[b'a'; 64], &[b'a'; 32], &mut out)));
+      });
+      // Below AVX2 the positions come from scalar code.
+      let positions = match expected {
+        Counter::Avx2 | Counter::Avx512 => expected,
+        _ => Counter::Scalar,
+      };
+      for counter in Counter::ALL {
+        let want = 2 * usize::from(counter == expected) + usize::from(counter == positions);
+        assert_eq!(
+          entered[counter as usize],
+          want,
+          "the mask step at {tier:?} entered {}",
+          counter.name()
+        );
+      }
+    }
+  }
 }
