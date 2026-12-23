@@ -238,6 +238,15 @@ mod probe {
       },
     },
     Scan {
+      name: "ascii_str",
+      run: |len| {
+        assert_eq!(
+          memspan::ascii_str(&run_of(b'~', len)).map(str::len),
+          Some(len)
+        );
+      },
+    },
+    Scan {
       name: "skip_non_ascii",
       run: |len| {
         assert_eq!(memspan::skip_non_ascii(&run_of(0xFF, len)), len);
@@ -391,6 +400,7 @@ mod probe {
         assert_eq!(scan.skip_lower(&run_of(b'q', len)), len);
         assert_eq!(scan.skip_upper(&run_of(b'Q', len)), len);
         assert_eq!(scan.skip_ascii(&run_of(b'~', len)), len);
+        assert_eq!(scan.ascii_str(&run_of(b'~', len)).map(str::len), Some(len));
         assert_eq!(scan.skip_non_ascii(&run_of(0xFF, len)), len);
         assert_eq!(scan.skip_ascii_graphic(&run_of(b'!', len)), len);
         assert_eq!(scan.skip_ascii_control(&run_of(0x7F, len)), len);

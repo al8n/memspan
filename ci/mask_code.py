@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the machine code of the mask step in the no-panic shims' binary.
+"""Check the machine code of the mask step and of `ascii_str` in the shims' binary.
 
     python3 ci/mask_code.py BINARY      after a release build of `no-panic-shims`
     python3 ci/mask_code.py --selftest  proves that every rule bites, with no build
@@ -7,7 +7,8 @@
 The tests see a wrong answer. Each rule here is about code that answers right
 and is slow, so no test fails on it:
 
-- a scan that should stay in its caller's region has become a call;
+- a scan that should stay in its caller's region has become a call, which for
+  `ascii_str` is the kernel for up to 64 bytes;
 - positions are gathered in a vector register, to store several at once;
 - AVX-512's compression writes to memory, many times slower on Zen 4;
 - bits or zeros are counted in software;
@@ -42,6 +43,7 @@ class Rule(NamedTuple):
 CALL_X86 = {r"call": "a call out of the region"}
 CALL_ARM = {r"blr? (?!.*enter_scalar)": "a call out of the region"}
 SOFTWARE = {r"bs[fr] ": "zeros counted in software"}
+SHORT_TEXT = {r"(?:call|bl) .*four_vectors": "a call for 64 bytes or fewer"}
 
 RULES = {
     "x86_64": [
@@ -58,6 +60,8 @@ RULES = {
         # Two classes for 64 bytes and one for 32.
         Rule(("enter_avx512", "DispatchClassMasks"), {r"vptestn?mb ": 2}, CALL_X86),
         Rule(("enter_avx2", "DispatchClassMasks"), {r"vpmovmskb ": 5}, CALL_X86),
+        Rule(("enter_avx512", "DispatchAsciiStr"), {}, SHORT_TEXT),
+        Rule(("enter_avx2", "DispatchAsciiStr"), {}, SHORT_TEXT),
     ],
     "aarch64": [
         Rule(
@@ -66,6 +70,7 @@ RULES = {
             {r"(?:ins|mov) +v\d+\.[hsd]\[": "positions gathered in a vector register"} | CALL_ARM,
         ),
         Rule(("shim_dispatch_class_masks",), {r"cmtst ": 10, r"addp +v": 11}, CALL_ARM),
+        Rule(("shim_dispatch_ascii_str",), {}, SHORT_TEXT),
     ],
 }
 
@@ -156,7 +161,7 @@ def main() -> int:
     for what in wrong:
         print(f"::error::{what}")
     if not wrong:
-        print("the mask step's code is as it should be")
+        print("the code is as it should be")
     return 1 if wrong else 0
 
 

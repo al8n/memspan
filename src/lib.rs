@@ -12,6 +12,9 @@ pub use skip::*;
 /// SIMD-accelerated skipping utilities for lexing.
 pub mod skip;
 
+mod ascii;
+pub use ascii::{ascii_str, ascii_str_with};
+
 mod needles;
 
 mod tier;

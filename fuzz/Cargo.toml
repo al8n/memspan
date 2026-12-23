@@ -37,6 +37,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "ascii_str"
+path = "fuzz_targets/ascii_str.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "skip_until_or_non_ascii"
 path = "fuzz_targets/skip_until_or_non_ascii.rs"
 test = false
