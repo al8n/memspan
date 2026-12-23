@@ -393,7 +393,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Download all exit-test JSONs
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@v8
         with:
           path: exit-test-results
           pattern: exit-test-*
