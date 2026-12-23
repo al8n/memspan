@@ -49,6 +49,11 @@ path = "benches/short_run.rs"
 name = "short_run"
 harness = false
 
+[[bench]]
+path = "benches/ascii_str.rs"
+name = "ascii_str"
+harness = false
+
 [features]
 default = ["std"]
 alloc = []
