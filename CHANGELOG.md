@@ -1,4 +1,4 @@
-# Unreleased (0.2.1)
+# 0.2.1 (December 24th, 2026)
 
 FEATURES
 
@@ -19,7 +19,7 @@ INTERNAL
 
 1. Prove at compile time, for every class, that its nibble tables hold what its bitmap holds
 2. Check in CI the machine code of the new functions, which no test can: hardware bit counts,
-   single stores, and no call out of the region
+   single stores, and no call out of the region but for a mask with more than 16 bits
 
 # 0.2.0 (December 23rd, 2026)
 
