@@ -23,6 +23,8 @@ pub use scope::{Scanner, WithTier, dispatch};
 mod class;
 pub use class::{Class, ClassSpec};
 
+mod mask;
+
 #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
 mod neon_safe;
 

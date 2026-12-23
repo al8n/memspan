@@ -279,7 +279,7 @@ fn movemask(m: __m128i) -> u32 {
 /// Loads a bounds-proved `CHUNK`-byte array with an unaligned SSE2 load.
 #[inline]
 #[target_feature(enable = "sse2")]
-fn load_chunk(bytes: &[u8; CHUNK]) -> __m128i {
+pub(crate) fn load_chunk(bytes: &[u8; CHUNK]) -> __m128i {
   // SAFETY: `bytes` is `CHUNK` readable bytes, exactly the width `_mm_loadu_si128`
   // reads, and the load needs no alignment.
   unsafe { _mm_loadu_si128(bytes.as_ptr().cast()) }
@@ -721,6 +721,14 @@ fn class_mask<C: crate::ClassSpec>(chunk: __m128i) -> __m128i {
     acc = _mm_or_si128(acc, range_mask(chunk, lo, hi));
   }
   acc
+}
+
+/// Bit `i` is set when lane `i` of `chunk` is in `C`'s class. SSE2 has no byte
+/// shuffle, so every class takes the compares.
+#[inline]
+#[target_feature(enable = "sse2")]
+pub(crate) fn members<C: crate::ClassSpec>(chunk: __m128i) -> u32 {
+  movemask(class_mask::<C>(chunk))
 }
 
 // The generic class kernels: `skip_while_class` and `skip_until_class`.

@@ -9,7 +9,8 @@
 //! `#[target_feature]` function cannot be, and call these instead.
 
 use core::arch::aarch64::{
-  self as arch, int8x16_t, uint8x8_t, uint8x16_t, uint8x16x2_t, uint16x8_t, uint64x1_t, uint64x2_t,
+  self as arch, int8x16_t, uint8x8_t, uint8x16_t, uint8x16x2_t, uint16x8_t, uint32x4_t, uint64x1_t,
+  uint64x2_t,
 };
 
 /// Loads a bounds-proved 16-byte array with an unaligned NEON load.
@@ -162,4 +163,48 @@ pub(crate) fn vreinterpretq_u64_u8(a: uint8x16_t) -> uint64x2_t {
 pub(crate) fn vsubq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
   // SAFETY: NEON is on for the whole build (this module's cfg).
   unsafe { arch::vsubq_u8(a, b) }
+}
+
+/// `vpaddq_u8`: sums of adjacent bytes, those of `a` below those of `b`.
+#[inline(always)]
+pub(crate) fn vpaddq_u8(a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vpaddq_u8(a, b) }
+}
+
+/// `vreinterpretq_u32_u8`: the same 128 bits, as four `u32` lanes.
+#[inline(always)]
+pub(crate) fn vreinterpretq_u32_u8(a: uint8x16_t) -> uint32x4_t {
+  // SAFETY: NEON is on for the whole build (this module's cfg).
+  unsafe { arch::vreinterpretq_u32_u8(a) }
+}
+
+/// `vgetq_lane_u32`: lane `N` of a four-lane `u32` vector.
+#[inline(always)]
+pub(crate) fn vgetq_lane_u32<const N: i32>(v: uint32x4_t) -> u32 {
+  // SAFETY: NEON is on for the whole build (this module's cfg). The intrinsic
+  // checks `N` at compile time.
+  unsafe { arch::vgetq_lane_u32::<N>(v) }
+}
+
+/// Gives `lanes` back and hides from LLVM what made them, so that it cannot
+/// merge that instruction with the ones that follow.
+#[inline(always)]
+pub(crate) fn opaque(lanes: uint8x16_t) -> uint8x16_t {
+  // Miri runs no assembly, and has nothing to hide from.
+  #[cfg(not(miri))]
+  let lanes = {
+    let mut lanes = lanes;
+    // SAFETY: the assembly is a comment. It reads and writes no memory, and
+    // changes no flag and no register: `lanes` comes out as it went in.
+    unsafe {
+      core::arch::asm!(
+        "/* {0:v} */",
+        inout(vreg) lanes,
+        options(pure, nomem, nostack, preserves_flags)
+      );
+    }
+    lanes
+  };
+  lanes
 }
