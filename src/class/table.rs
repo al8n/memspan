@@ -101,7 +101,37 @@ impl ByteTable {
   /// Builds the total nibble table from `class`'s by-value 256-bit bitmap in
   /// fixed O(1) const-evaluation time without rereading borrowed slices.
   pub(crate) const fn new(class: &Class) -> ByteTable {
-    Self::from_bits(*class.bits())
+    let table = Self::from_bits(*class.bits());
+    table.prove();
+    table
+  }
+
+  /// Stops the build unless the nibble tables, as the kernels read them, answer
+  /// as the bitmap does for each of the 256 bytes.
+  ///
+  /// The bitmap stands for the class here. A walk over the class's own parts
+  /// for each byte would take a build with thousands of them past rustc's limit
+  /// for constant evaluation.
+  const fn prove(&self) {
+    let mut b = 0usize;
+    while b < 256 {
+      let (column, row) = (b & 0x0F, b >> 4);
+      let nibbles = match self.form {
+        TableForm::Rectangles => self.lo[column] & self.hi[row],
+        TableForm::Universal if b < 0x80 => self.lo[column] & (1 << row),
+        TableForm::Universal => self.hi[column] & (1 << (row - 8)),
+      };
+      let member = self.contains(b as u8);
+      assert!(
+        (nibbles != 0) == member,
+        "a class's nibble tables differ from its bitmap"
+      );
+      assert!(
+        !(self.ascii_only && member && b >= 0x80),
+        "a class marked ASCII has another byte"
+      );
+      b += 1;
+    }
   }
 
   /// Derives the nibble tables from a 256-bit membership bitmap in O(1) steps.
