@@ -1028,7 +1028,10 @@ where
   if !input.is_empty() {
     // SAFETY: none. This is the deliberate defect: `input` ends at
     // `input.len()`, and this reads the byte at that offset.
-    let _ = unsafe { core::ptr::read_volatile(input.as_ptr().add(input.len())) };
+    let past = unsafe { core::ptr::read_volatile(input.as_ptr().add(input.len())) };
+    // Used, or an aarch64 build loads it into the zero register, and Valgrind
+    // drops such a load before memcheck has seen it.
+    core::hint::black_box(past);
   }
 
   cfg_select! {

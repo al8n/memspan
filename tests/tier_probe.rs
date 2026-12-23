@@ -23,7 +23,10 @@
 //! scan is a `skip_until` over one. So under `--cfg memspan_canary_overread`
 //! this test's first scan reads one byte past the end of a heap block, and the
 //! canary steps in `.github/workflows/ci.yml` run it to prove each memory gate
-//! reports that read.
+//! reports that read. MemorySanitizer looks for something else, a branch on a
+//! byte that nobody wrote. Under `--cfg memspan_canary_uninit` the last byte of
+//! every long haystack is one. The short haystacks come first and are whole, so
+//! the first to look at such a byte is a vector kernel of the leg's tier.
 
 #[cfg(not(memspan_tier_probe))]
 #[test]
@@ -68,8 +71,20 @@ mod probe {
   }
 
   /// `len` copies of `byte`, in a heap allocation of exactly `len` bytes.
+  #[cfg(not(memspan_canary_uninit))]
   fn run_of(byte: u8, len: usize) -> Box<[u8]> {
     vec![byte; len].into_boxed_slice()
+  }
+
+  /// The same with the canary: the last byte of a long run stays unwritten.
+  #[cfg(memspan_canary_uninit)]
+  fn run_of(byte: u8, len: usize) -> Box<[u8]> {
+    let mut run = Vec::with_capacity(len);
+    run.resize(if len == LONG { len - 1 } else { len }, byte);
+    // SAFETY: none. This is the deliberate defect: the vector has room for `len`
+    // bytes, and the last of a long run was never written.
+    unsafe { run.set_len(len) };
+    run.into_boxed_slice()
   }
 
   /// A public scan, and a body that runs it over `len` bytes it has to walk end
