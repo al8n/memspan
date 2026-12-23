@@ -559,19 +559,13 @@ fn dispatch_inline_cutoff_boundaries_match_scalar() {
       (b'a', 0x00),
       (b'\x00', b'a'),
     ] {
-      for at in [
-        Some(511),
-        Some(512),
-        Some(1023),
-        Some(1024),
-        Some(len - 1),
-        None,
-      ] {
+      // Plain places, and `len` for no stop byte at all. An optimized build may
+      // compare the payload of a `None` before its tag, and memcheck reports
+      // that branch.
+      for at in [511, 512, 1023, 1024, len - 1, len] {
         let mut buf = vec![fill; len];
-        if let Some(pos) = at
-          && pos < len
-        {
-          buf[pos] = stop;
+        if let Some(byte) = buf.get_mut(at) {
+          *byte = stop;
         }
         let buf = end_aligned(&buf, 0);
         let want = Tier::scalar().dispatch(RunCutoff(&buf));
@@ -579,7 +573,7 @@ fn dispatch_inline_cutoff_boundaries_match_scalar() {
           let got = tier.dispatch(RunCutoff(&buf));
           assert_eq!(
             got, want,
-            "cutoff len={len} fill={fill:#x} stop={stop:#x} at={at:?} tier={tier:?}"
+            "cutoff len={len} fill={fill:#x} stop={stop:#x} at={at} tier={tier:?}"
           );
         }
       }

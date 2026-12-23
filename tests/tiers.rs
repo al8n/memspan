@@ -1330,17 +1330,18 @@ fn large_needle_sets_agree_across_chunk_boundaries() {
   };
 
   for &len in lengths {
-    let positions: &[Option<usize>] = if cfg!(miri) {
-      &[None, Some(0), Some(len - 1)]
+    // Plain places, and `len` for no needle at all: memcheck may report a list
+    // of `Option`s, as in `tests/dispatch.rs`.
+    let places: &[usize] = if cfg!(miri) {
+      &[len, 0, len - 1]
     } else {
-      &[None, Some(0), Some(16), Some(32), Some(64), Some(len - 1)]
+      &[len, 0, 16, 32, 64, len - 1]
     };
-    for &pos in positions {
-      if let Some(p) = pos
-        && p >= len
-      {
+    for &place in places {
+      if place > len {
         continue;
       }
+      let pos = (place < len).then_some(place);
       let mut until_buf = vec![b'!'; len];
       let mut while_buf = vec![b'a'; len];
       if let Some(p) = pos {
