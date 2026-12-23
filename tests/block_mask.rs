@@ -86,6 +86,10 @@ fn mask_of<C: ClassSpec>(block: &[u8; 64]) -> u64 {
 
 /// Blocks in which, taken together, every byte value stands in every place: of
 /// one value each, and with two kinds of neighbours. Miri gets a sample.
+#[allow(
+  clippy::vec_box,
+  reason = "a read past a block's end has to leave its allocation, or the memory tools miss it"
+)]
 fn blocks() -> Vec<Box<[u8; 64]>> {
   let mut blocks = Vec::new();
   for start in (0..=255u8).step_by(if cfg!(miri) { 51 } else { 1 }) {
@@ -103,6 +107,10 @@ fn check_class<C: ClassSpec>(name: &str) {
   for block in blocks() {
     let want = mask_of::<C>(&block);
     let halves = block.as_chunks::<32>().0;
+    #[allow(
+      clippy::vec_box,
+      reason = "a read past a half's end has to leave its allocation, or the memory tools miss it"
+    )]
     let halves: Vec<Box<[u8; 32]>> = halves.iter().map(|&half| Box::new(half)).collect();
     for &tier in &tiers {
       let got = tier.dispatch(Mask64::<C>(&block, PhantomData));
