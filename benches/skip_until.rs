@@ -1,5 +1,5 @@
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
-use memspan::{Needles, skip};
+use memspan::{Class, ClassSpec, Needles, Scanner, WithTier, skip};
 use std::hint::black_box;
 
 /// Sizes for the per-call micro benches. Includes points around the SIMD
@@ -123,6 +123,67 @@ where
   checksum
 }
 
+/// [`scan_all_dispatch`] inside one dispatched region.
+struct ScanAllInRegion<'a, Nd>(&'a [u8], Nd);
+
+impl<Nd: Needles + Copy> WithTier for ScanAllInRegion<'_, Nd> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let Self(input, needles) = self;
+    let mut pos = 0;
+    let mut checksum = 0usize;
+
+    while let Some(hit) = input
+      .get(pos..)
+      .and_then(|rest| scan.skip_until(rest, needles))
+    {
+      pos += hit;
+      checksum = checksum.wrapping_add(pos);
+      pos += 1;
+    }
+
+    checksum
+  }
+}
+
+/// The needles of the density sweep, as a class.
+struct Ignored;
+
+impl ClassSpec for Ignored {
+  const CLASS: Class = match Class::new(b" \t\r\n,", &[]) {
+    Some(class) => class,
+    None => panic!("no range, so none has lo > hi"),
+  };
+}
+
+/// The checksum of [`scan_all_dispatch`], from a mask of each block of 64 bytes
+/// and the positions of its bits, in 64 KiB at most.
+struct ScanAllByMasks<'a>(&'a [u8]);
+
+impl WithTier for ScanAllByMasks<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let mut positions = [0u16; 64];
+    let mut base = 0u16;
+    let mut checksum = 0usize;
+
+    for block in self.0.as_chunks::<64>().0 {
+      let mask = scan.class_mask::<Ignored>(block);
+      let count = scan.positions(mask, base, &mut positions);
+      for &position in &positions[..count] {
+        checksum = checksum.wrapping_add(usize::from(position));
+      }
+      base = base.wrapping_add(64);
+    }
+
+    checksum
+  }
+}
+
 /// Per-call micro: full-length scan, only one match at the very end. Measures
 /// raw throughput of a single `skip_until` call across a range of sizes that
 /// straddle the SIMD dispatch threshold.
@@ -187,6 +248,35 @@ fn bench_density_sweep(c: &mut Criterion) {
             black_box(input.as_slice()),
             black_box(NEEDLES),
           ))
+        })
+      },
+    );
+
+    group.bench_with_input(
+      BenchmarkId::new("region_skip_until", gap),
+      &input,
+      |b, input| {
+        b.iter(|| {
+          black_box(memspan::dispatch(ScanAllInRegion(
+            black_box(input.as_slice()),
+            black_box(NEEDLES),
+          )))
+        })
+      },
+    );
+
+    assert_eq!(
+      memspan::dispatch(ScanAllByMasks(&input)),
+      scan_all_scalar(&input, NEEDLES)
+    );
+    group.bench_with_input(
+      BenchmarkId::new("region_class_mask_positions", gap),
+      &input,
+      |b, input| {
+        b.iter(|| {
+          black_box(memspan::dispatch(ScanAllByMasks(black_box(
+            input.as_slice(),
+          ))))
         })
       },
     );
