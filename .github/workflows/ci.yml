@@ -846,10 +846,13 @@ jobs:
   #             scalar   SSE2     AVX2     AVX-512         NEON
   #   Miri      miri-*   miri-*   miri-*   miri-*          miri-*
   #   ASan      asan-*   asan-*   asan-*   asan-*-1 to 4   asan-*
-  #   MSan      msan-*   msan-*   msan-*   msan-*-1 to 4   msan-*
+  #   MSan      msan-*   msan-*   msan-*   msan-*-1 to 4   none
   #   fuzzing   fuzz-*   fuzz-*   fuzz-*   fuzz-*-1 to 4   fuzz-*
   #   memcheck  valgrind-*  for all of them but AVX-512, which Valgrind does
   #             not know: it hides the tier from the program
+  #
+  # MSan has no NEON leg: the instrumented program does not start on
+  # `ubuntu-24.04-arm`. Miri and memcheck look for unwritten bytes there.
   #
   # simd128 has none of them. Its tests run under wasmtime alone
   # (`test-wasm-simd128`).
@@ -1000,11 +1003,6 @@ jobs:
             target: x86_64-unknown-linux-gnu
             tier: avx2
             cfgs: --cfg memspan_disable_avx512
-          - label: aarch64-linux-neon
-            os: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            tier: neon
-            cfgs: ''
           - label: x86_64-avx512-1
             os: ubuntu-latest
             target: x86_64-unknown-linux-gnu
@@ -1049,12 +1047,6 @@ jobs:
         run: |
           rustup update nightly --no-self-update && rustup default nightly
           rustup component add rust-src
-      # MSan keeps its shadow at fixed addresses. With the kernel's default of
-      # random bits a program can be put in their way, and then it dies before
-      # `main`.
-      - name: Keep programs away from MSan's shadow
-        if: env.HOLDS_TIER == 'yes'
-        run: sudo sysctl vm.mmap_rnd_bits=28
       - name: The tier probe at ${{ matrix.tier }}
         if: env.HOLDS_TIER == 'yes'
         shell: bash
