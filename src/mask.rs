@@ -175,30 +175,41 @@ pub(crate) mod avx512 {
   }
 
   /// As [`positions`](super::positions). All numbers come from one instruction,
-  /// and most blocks need the first store alone, which holds 16 of them.
+  /// and most blocks have no more than the 16 that one store holds. The others get
+  /// a call: with their stores in here, LLVM would inline this function in one
+  /// place of a region and call it in the next.
   #[inline]
   #[target_feature(
     enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
   )]
   pub(crate) fn positions(mask: u64, base: u16, out: &mut [u16; 64]) -> usize {
-    let numbers = numbers_of_bits(mask);
-    let base = _mm512_set1_epi16(base as i16);
     let count = mask.count_ones() as usize;
-    if count <= 16
-      && let Some(out) = out.first_chunk_mut::<16>()
-    {
-      let numbers = _mm256_cvtepu8_epi16(_mm512_castsi512_si128(numbers));
-      let sums = _mm256_add_epi16(numbers, _mm512_castsi512_si256(base));
+    if count > 16 {
+      store_64(mask, base, out);
+    } else if let Some(out) = out.first_chunk_mut::<16>() {
+      let numbers = _mm256_cvtepu8_epi16(_mm512_castsi512_si128(numbers_of_bits(mask)));
+      let sums = _mm256_add_epi16(numbers, _mm256_set1_epi16(base as i16));
       // SAFETY: `out` is 32 writable bytes, exactly what this store writes, and
       // it needs no alignment.
       unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), sums) }
-    } else if let ([first, second], _) = out.as_chunks_mut::<32>() {
-      store_32(_mm512_castsi512_si256(numbers), base, first);
-      if count > 32 {
-        store_32(_mm512_extracti64x4_epi64::<1>(numbers), base, second);
-      }
     }
     count
+  }
+
+  /// [`positions`] for any mask. `extern "C"`, because a function of that kind does
+  /// not unwind, and a caller in another crate knows it without the body.
+  #[cold]
+  #[inline(never)]
+  #[target_feature(
+    enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+  )]
+  extern "C" fn store_64(mask: u64, base: u16, out: &mut [u16; 64]) {
+    let numbers = numbers_of_bits(mask);
+    let base = _mm512_set1_epi16(base as i16);
+    if let ([first, second], _) = out.as_chunks_mut::<32>() {
+      store_32(_mm512_castsi512_si256(numbers), base, first);
+      store_32(_mm512_extracti64x4_epi64::<1>(numbers), base, second);
+    }
   }
 
   /// Stores each of the 32 numbers, plus its lane of `base`.

@@ -38,9 +38,13 @@ class Rule(NamedTuple):
     least: dict[str, int]
     # An instruction that must not be there, and what it means.
     never: dict[str, str]
+    # An instruction, and how often it may be there.
+    most: dict[str, int] = {}
 
 
 CALL_X86 = {r"call": "a call out of the region"}
+# One call is right: `store_64`, for more than 16 positions. Its address may be in a register.
+CALL_FOR_FEW = {r"call (?!.*avx512::store_64|\*%r\w+$)": "a call out of the region for 16 positions or fewer"}
 CALL_ARM = {r"blr? (?!.*enter_scalar)": "a call out of the region"}
 SOFTWARE = {r"bs[fr] ": "zeros counted in software"}
 SHORT_TEXT = {r"(?:call|bl) .*four_vectors": "a call for 64 bytes or fewer"}
@@ -50,7 +54,8 @@ RULES = {
         Rule(
             ("enter_avx512", "DispatchPositions"),
             {r"vpcompressb ": 1, r"popcnt ": 1},
-            {r"vpcompressb .*\(": "a compression that writes to memory"} | SOFTWARE | CALL_X86,
+            {r"vpcompressb .*\(": "a compression that writes to memory"} | SOFTWARE | CALL_FOR_FEW,
+            {r"call ": 1},
         ),
         Rule(
             ("enter_avx2", "DispatchPositions"),
@@ -107,6 +112,10 @@ def check(listing: str, rules: list[Rule]) -> list[str]:
                 count = sum(bool(re.match(pattern, line)) for line in body)
                 if count < least:
                     wrong.append(f"{name}: `{pattern}` is there {count} times, not {least}")
+            for pattern, most in rule.most.items():
+                count = sum(bool(re.match(pattern, line)) for line in body)
+                if count > most:
+                    wrong.append(f"{name}: `{pattern}` is there {count} times, not at most {most}")
             for pattern, meaning in rule.never.items():
                 wrong += [f"{name}: {meaning}: {line}" for line in body if re.match(pattern, line)]
     return wrong
@@ -127,6 +136,15 @@ def selftest() -> int:
 
     cases = {
         "good code": (verdict(compressed, written), ""),
+        "the call for many positions": (
+            verdict([*compressed, "call 2000 <memspan::mask::avx512::store_64>"], written),
+            "",
+        ),
+        "the same through a register": (verdict([*compressed, "call *%r15"], written), ""),
+        "another one beside it": (
+            verdict([*compressed, "call *%r15", "call *%r14"], written),
+            "is there 2 times, not at most 1",
+        ),
         "a missing function": (verdict(compressed, written, "Other"), "no function's name has"),
         "a compression to memory": (
             verdict([*compressed, "vpcompressb %zmm0,(%rdi){%k1}"], written),
