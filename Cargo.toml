@@ -102,6 +102,9 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   # Test-only defect: a one-byte read past the end of `skip_until`'s input,
   # which CI's memory gates must each report. Unset in every shipped build.
   'cfg(memspan_canary_overread)',
+  # Test-only defect for MemorySanitizer, which reports no over-read: in
+  # `tests/tier_probe.rs`, the last byte of a long haystack is never written.
+  'cfg(memspan_canary_uninit)',
   # Measurement hooks for sweeps: override probe widths and table cost bars.
   # Unset in every shipped build (`ci/check_probe_override.py` enforces this).
   'cfg(memspan_class_probe, values("4", "8", "16", "32", "64"))',
