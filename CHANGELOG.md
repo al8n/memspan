@@ -9,6 +9,11 @@ FEATURES
    - `positions` takes a table with a slot for each bit, so its answer is always how many
      positions it wrote.
    - Kernels at every tier. A class picks compares or nibble tables as in `skip_while_class`.
+2. Add `ascii_str`, `ascii_str_with` and `Scanner::ascii_str`: a slice as a `&str`, if every
+   byte of it is ASCII
+   - For the short pieces that a parser cuts out. `core::str::from_utf8` walks the bytes
+     around a slice's aligned words one by one; here a few loads that overlap see all of up
+     to 64 bytes, without a loop.
 
 INTERNAL
 

@@ -128,14 +128,16 @@ pub trait WithTier {
 ///   and the rest), `skip_until_pair`, `count_matches` and `find_last` call a
 ///   kernel. So do the two class methods at the SSE2 tier, for a class whose
 ///   single bytes plus twice its ranges come to more than 24.
+/// - `ascii_str` stays in the caller for up to 64 bytes, and may call a kernel
+///   for more.
 /// - `class_mask`, `class_mask_32` and `positions` take blocks of a fixed size
 ///   and stay in the caller, apart from the masks at the SSE2 tier for a class
 ///   of many bytes.
 ///
 /// The methods built on `skip_until` do as it does. On aarch64 and wasm32 every
-/// kernel inlines, apart from the long-input loops of `skip_ascii` and of
-/// NEON's `skip_field_content`. With debug assertions on, none is forced to, so
-/// that a debug build's stack frames stay small.
+/// kernel inlines, apart from the long-input loops of `skip_ascii`, of
+/// `ascii_str` and of NEON's `skip_field_content`. With debug assertions on, none
+/// is forced to, so that a debug build's stack frames stay small.
 ///
 /// # Escaping the region
 ///
@@ -228,6 +230,13 @@ pub trait Scanner: sealed::Sealed + Copy + Send + Sync + 'static {
   /// Returns the length of the leading ASCII byte prefix (`0x00..=0x7F`). See
   /// [`crate::skip_ascii`].
   fn skip_ascii(self, input: &[u8]) -> usize;
+
+  /// `input` as text, if every byte of it is ASCII. See [`crate::ascii_str`].
+  #[inline(always)]
+  fn ascii_str(self, input: &[u8]) -> Option<&str> {
+    // The tier is a constant here, so its tests fold away.
+    crate::ascii_str_with(self.tier(), input)
+  }
 
   /// Returns the length of the leading non-ASCII byte prefix (`0x80..=0xFF`).
   /// See [`crate::skip_non_ascii`].

@@ -9,10 +9,11 @@
 //! `skip_while_class_with` and `skip_until_class_with`, take `ShimClass`, a
 //! class of both single bytes and ranges declared here, and the RFC 9110
 //! classes `skip_tchar_with` and `skip_field_content_with` are prefix scans
-//! like the other built-in classes. Every shim takes its `Tier`, its input and
-//! its needles through `black_box`, so every dispatch arm is compiled into it
-//! and none can be folded away. No shim calls `Tier::detect` or
-//! `Tier::current`: no `*_with` scan may contain a detection call.
+//! like the other built-in classes. `ascii_str_with`, which gives text, has a
+//! shim of its own. Every shim takes its `Tier`, its input and its needles
+//! through `black_box`, so every dispatch arm is compiled into it and none can
+//! be folded away. No shim calls `Tier::detect` or `Tier::current`: no `*_with`
+//! scan may contain a detection call.
 //!
 //! A link proves something only about the shims the linker was handed, so:
 //!
@@ -103,6 +104,7 @@ macro_rules! shims {
       $(stringify!($prefix_shim),)*
       $(stringify!($class_shim),)*
       "shim_skip_until_pair",
+      "shim_ascii_str",
       "shim_dispatch_skip_until_pair",
       "shim_dispatch_http_header_loop",
       "shim_dispatch_skip_ascii",
@@ -120,6 +122,7 @@ macro_rules! shims {
       "shim_dispatch_classes_ascii_ext",
       "shim_dispatch_class_masks",
       "shim_dispatch_positions",
+      "shim_dispatch_ascii_str",
     ];
 
     /// Calls every shim once, each argument through `black_box`, and returns
@@ -150,6 +153,10 @@ macro_rules! shims {
           ::std::hint::black_box(input),
           ::std::hint::black_box(b'0'),
           ::std::hint::black_box(b'1'),
+        )),
+        Answer::code(shim_ascii_str(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
         )),
         Answer::code(shim_dispatch_skip_until_pair(
           ::std::hint::black_box(tier),
@@ -219,6 +226,10 @@ macro_rules! shims {
           ::std::hint::black_box(input),
         )),
         Answer::code(shim_dispatch_positions(
+          ::std::hint::black_box(tier),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_ascii_str(
           ::std::hint::black_box(tier),
           ::std::hint::black_box(input),
         )),
@@ -604,6 +615,17 @@ impl WithTier for DispatchPositions<'_> {
   }
 }
 
+struct DispatchAsciiStr<'a>(&'a [u8]);
+
+impl WithTier for DispatchAsciiStr<'_> {
+  type Output = Option<usize>;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> Option<usize> {
+    scan.ascii_str(self.0).map(str::len)
+  }
+}
+
 struct DispatchSkipUntilPair<'a> {
   input: &'a [u8],
   first: u8,
@@ -622,6 +644,12 @@ impl WithTier for DispatchSkipUntilPair<'_> {
 shim! {
   fn shim_skip_until_pair(tier: Tier, input: &[u8], first: u8, second: u8) -> Option<usize> {
     memspan::skip_until_pair_with(tier, input, first, second)
+  }
+}
+
+shim! {
+  fn shim_ascii_str(tier: Tier, input: &[u8]) -> Option<usize> {
+    memspan::ascii_str_with(tier, input).map(str::len)
   }
 }
 
@@ -736,6 +764,12 @@ shim! {
 shim! {
   fn shim_dispatch_positions(tier: Tier, input: &[u8]) -> usize {
     tier.dispatch(DispatchPositions(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_ascii_str(tier: Tier, input: &[u8]) -> Option<usize> {
+    tier.dispatch(DispatchAsciiStr(input))
   }
 }
 

@@ -120,6 +120,15 @@ let last = memspan::find_last(b"\"hello\"", b'"');
 assert_eq!(last, Some(6));
 ```
 
+`ascii_str` gives a slice as a `&str`, if every byte of it is ASCII. For the short
+pieces that a parser cuts out, such as a field's name, it costs less than
+`core::str::from_utf8`:
+
+```rust
+assert_eq!(memspan::ascii_str(b"content-type"), Some("content-type"));
+assert_eq!(memspan::ascii_str("caf\u{e9}".as_bytes()), None);
+```
+
 ## Tiers
 
 The scans above run at `Tier::current()`. Under `std` that is the highest tier
