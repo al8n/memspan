@@ -7,7 +7,9 @@ on:
     paths:
       - 'benches/**'
       - 'src/**'
-      - 'Cargo.toml'
+      - 'ci/ab_*'
+      - 'ci/icount/**'
+      - '**/Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/benchmark.yml'
   pull_request:
@@ -16,7 +18,7 @@ on:
       - 'src/**'
       - 'ci/ab_*'
       - 'ci/icount/**'
-      - 'Cargo.toml'
+      - '**/Cargo.toml'
       - 'Cargo.lock'
       - '.github/workflows/benchmark.yml'
   workflow_dispatch:
@@ -35,132 +37,86 @@ permissions:
   contents: read
 
 concurrency:
-  # A new run on a branch cancels the old one; every commit on a trunk keeps its own verdict.
-  #
-  # Both halves are load-bearing. The sha enters the group key ONLY on a trunk, so each
-  # trunk commit gets its own group; `cancel-in-progress: false` alone would not protect
-  # it, because a run queued into a group that already holds one in progress cancels
-  # whichever run was PENDING there regardless of that setting.
-  #
-  # The predicate names both `main` and `dev`: the trunk is `main` here, `dev` in pql and
-  # painty. One identical block across every workflow in every repo -- the recorded failure
-  # mode is a fix landing in one file and dying there. The unused name costs nothing.
-  #
-  # It keys on the REF, not on `github.event_name`. An event-keyed predicate leaves direct
-  # pushes uncancelled, which is how these repositories accumulated a seventy-deep queue.
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
-  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   benchmark:
-    name: ${{ matrix.label }}
+    name: ${{ matrix.job_label }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          # aarch64 NEON — runtime dispatcher picks NEON. Every
-          # `skip::skip_*` and `skip_class!`-generated fn has a hand-tuned
-          # NEON code path exercised here.
+          # aarch64 NEON + forced scalar baseline on the same Apple Silicon
+          # runner: halves macOS runner count and removes cross-runner noise
+          # between NEON and scalar.
           - os: macos-latest
             arch: aarch64
-            tier: neon
-            rustflags: ''
-            label: macos-aarch64-neon
+            job_label: macos-aarch64
+            cache_key: macos-aarch64
+            tier1_label: macos-aarch64-neon
+            tier1_name: neon
+            tier1_rustflags: ''
+            tier1_target_rustflags: ''
+            tier2_label: macos-aarch64-scalar
+            tier2_name: scalar
+            tier2_rustflags: '--cfg memspan_force_scalar'
 
-          # aarch64 with NEON forced off via `memspan_force_scalar`: the
-          # dispatcher takes the scalar fallback on every call. Gives a
-          # like-for-like scalar baseline on the same hardware as the NEON
-          # tier above, so the NEON win is measurable without cross-runner
-          # noise.
-          - os: macos-latest
-            arch: aarch64
-            tier: scalar
-            rustflags: '--cfg memspan_force_scalar'
-            label: macos-aarch64-scalar
-
-          # x86_64 default — runtime dispatcher picks whichever x86 tier the
-          # runner supports (`ci/cpu_tier.sh`). Hosted `ubuntu-latest` allocates
-          # a mix of CPUs: 28 of 40 sampled Benchmarks jobs held the full Ice
-          # Lake set (EPYC 9V45/9V74, Xeon 6975P-C/6973P-C/8573C) and ran
-          # AVX-512; 12 lacked AVX-512 (EPYC 7763 and one masked 9V74 VM) and
-          # ran AVX2.
+          # x86_64 default + AVX2-max sequentially on one Linux runner.
           - os: ubuntu-latest
             arch: x86_64
-            tier: default
-            rustflags: ''
-            label: ubuntu-x86_64-default
+            job_label: ubuntu-x86_64-default-avx2
+            cache_key: ubuntu-x86_64-default-avx2
+            tier1_label: ubuntu-x86_64-default
+            tier1_name: default
+            tier1_rustflags: ''
+            tier1_target_rustflags: ''
+            tier2_label: ubuntu-x86_64-avx2-max
+            tier2_name: avx2-max
+            tier2_rustflags: '--cfg memspan_disable_avx512'
 
-          # Note: no dedicated AVX-512-pinned matrix leg here because the
-          # hosted runner pool cannot pin a CPU model; `default` exercises
-          # AVX-512 whenever an Ice Lake-class runner is allocated, and
-          # `exit-test.yml` samples 6 x86 jobs in parallel to cover Zen 4,
-          # Zen 5 and Intel models. AVX-512 correctness is covered by
-          # `test-sde` in `ci.yml`.
-
-          # x86_64 with AVX-512 disabled: forces the AVX2 dispatch branch
-          # on runners that would otherwise pick AVX-512. Gives explicit
-          # AVX2-tier numbers regardless of runner CPU.
+          # x86_64 SSE2-max + forced scalar baseline sequentially on one Linux runner.
           - os: ubuntu-latest
             arch: x86_64
-            tier: avx2-max
-            rustflags: '--cfg memspan_disable_avx512'
-            label: ubuntu-x86_64-avx2-max
+            job_label: ubuntu-x86_64-sse2-scalar
+            cache_key: ubuntu-x86_64-sse2-scalar
+            tier1_label: ubuntu-x86_64-sse2-max
+            tier1_name: sse2-max
+            tier1_rustflags: '--cfg memspan_disable_avx512 --cfg memspan_disable_avx2'
+            tier1_target_rustflags: ''
+            tier2_label: ubuntu-x86_64-scalar
+            tier2_name: scalar
+            tier2_rustflags: '--cfg memspan_force_scalar'
 
-          # x86_64 with AVX-512 and AVX2 both disabled: forces the SSE2
-          # dispatch branch. SSE2 is part of the x86_64 baseline, so this
-          # tier exercises the SSE2 kernel on every runner.
+          # x86_64 with `-C target-cpu=native` scoped via per-target rustflags
+          # so host proc-macro dylibs are never compiled with native ISA flags.
           - os: ubuntu-latest
             arch: x86_64
-            tier: sse2-max
-            rustflags: '--cfg memspan_disable_avx512 --cfg memspan_disable_avx2'
-            label: ubuntu-x86_64-sse2-max
+            job_label: ubuntu-x86_64-native
+            cache_key: ubuntu-x86_64-native
+            tier1_label: ubuntu-x86_64-native
+            tier1_name: native
+            tier1_rustflags: ''
+            tier1_target_rustflags: '-C target-cpu=native'
+            tier2_label: ''
+            tier2_name: ''
+            tier2_rustflags: ''
 
-          # x86_64 with every SIMD backend short-circuited: scalar-only
-          # baseline. Pairs with `ubuntu-x86_64-default` to measure the
-          # SIMD win on Linux/x86_64.
-          - os: ubuntu-latest
-            arch: x86_64
-            tier: scalar
-            rustflags: '--cfg memspan_force_scalar'
-            label: ubuntu-x86_64-scalar
-
-          # x86_64 with `-C target-cpu=native`: enables the full feature
-          # set of the runner's build-time CPU for LLVM auto-vectorization
-          # of scalar paths and maximum codegen quality for SIMD kernels.
-          #
-          # `native` uses `target_rustflags` (routed via the per-target
-          # `CARGO_TARGET_*_RUSTFLAGS` env var) instead of the global
-          # `rustflags` field. The global `RUSTFLAGS` applies to *every*
-          # rustc invocation, including proc macro dylibs built for the
-          # host, which then get codegen'd with host-CPU-specific
-          # instructions and SIGILL when rustc loads them in a different
-          # execution context. The per-target var scopes
-          # `-C target-cpu=native` to the target crate only.
-          - os: ubuntu-latest
-            arch: x86_64
-            tier: native
-            rustflags: ''
-            target_rustflags: '-C target-cpu=native'
-            label: ubuntu-x86_64-native
-
-          # Windows x86_64 — same dispatcher as Linux but validates the
-          # MSVC toolchain handles the intrinsics-heavy modules.
+          # Windows x86_64 — validates MSVC handling of the intrinsics-heavy modules.
           - os: windows-latest
             arch: x86_64
-            tier: default
-            rustflags: ''
-            label: windows-x86_64-default
+            job_label: windows-x86_64-default
+            cache_key: windows-x86_64-default
+            tier1_label: windows-x86_64-default
+            tier1_name: default
+            tier1_rustflags: ''
+            tier1_target_rustflags: ''
+            tier2_label: ''
+            tier2_name: ''
+            tier2_rustflags: ''
 
     runs-on: ${{ matrix.os }}
-    env:
-      RUSTFLAGS: ${{ matrix.rustflags }}
-      # Per-target rustflags: only affects compilation of crates built
-      # for the named triple, never build-dependencies (proc macros,
-      # build scripts). The `native` tier uses this instead of
-      # `RUSTFLAGS` to avoid SIGILL when rustc loads host-compiled
-      # proc-macro dylibs that were codegen'd with `target-cpu=native`.
-      # Empty for tiers that don't opt in — cargo treats empty as unset.
-      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ matrix.target_rustflags || '' }}
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
 
@@ -198,41 +154,78 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-bench-${{ matrix.tier }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-bench-${{ matrix.cache_key }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-bench-${{ matrix.tier }}-
+            ${{ runner.os }}-bench-${{ matrix.cache_key }}-
             ${{ runner.os }}-bench-
 
-      - name: Run benchmarks
+      - name: Run benchmarks (${{ matrix.tier1_label }})
         shell: bash
-        run: cargo bench --benches -- --quick --output-format criterion | tee benchmark-all-${{ matrix.label }}.txt
-        continue-on-error: false
+        env:
+          RUSTFLAGS: ${{ matrix.tier1_rustflags }}
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: ${{ matrix.tier1_target_rustflags }}
+          CRITERION_HOME: ${{ github.workspace }}/criterion-${{ matrix.tier1_label }}
+        run: cargo bench --benches -- --quick --output-format criterion | tee "benchmark-all-${{ matrix.tier1_label }}.txt"
 
-      - name: Collect system info
+      - name: Collect system info (${{ matrix.tier1_label }})
         shell: bash
         run: |
           {
-            echo "## ${{ matrix.label }}"
+            echo "## ${{ matrix.tier1_label }}"
             echo "- OS: ${{ matrix.os }}"
             echo "- Arch: ${{ matrix.arch }}"
-            echo "- SIMD tier: ${{ matrix.tier }}"
+            echo "- SIMD tier: ${{ matrix.tier1_name }}"
             echo "- Runner: ${{ runner.name }}"
             echo "- Runner arch (GH): ${{ runner.arch }}"
-            echo "- RUSTFLAGS: \`${{ matrix.rustflags }}\`"
-            if [ -n "${{ matrix.target_rustflags || '' }}" ]; then
-              echo "- CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: \`${{ matrix.target_rustflags || '' }}\`"
+            echo "- RUSTFLAGS: \`${{ matrix.tier1_rustflags }}\`"
+            if [ -n "${{ matrix.tier1_target_rustflags }}" ]; then
+              echo "- CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: \`${{ matrix.tier1_target_rustflags }}\`"
             fi
             echo "- Date: $(date -u +"%Y-%m-%d %H:%M:%S UTC")"
-          } > "benchmark-info-${{ matrix.label }}.md"
+          } > "benchmark-info-${{ matrix.tier1_label }}.md"
 
-      - name: Upload benchmark results
+      - name: Upload benchmark results (${{ matrix.tier1_label }})
         uses: actions/upload-artifact@v7
         with:
-          name: benchmark-results-${{ matrix.label }}
+          name: benchmark-results-${{ matrix.tier1_label }}
           path: |
-            benchmark-all-${{ matrix.label }}.txt
-            benchmark-info-${{ matrix.label }}.md
-            target/criterion/
+            benchmark-all-${{ matrix.tier1_label }}.txt
+            benchmark-info-${{ matrix.tier1_label }}.md
+            criterion-${{ matrix.tier1_label }}/
+          retention-days: 90
+
+      - name: Run benchmarks (${{ matrix.tier2_label }})
+        if: matrix.tier2_label != ''
+        shell: bash
+        env:
+          RUSTFLAGS: ${{ matrix.tier2_rustflags }}
+          CRITERION_HOME: ${{ github.workspace }}/criterion-${{ matrix.tier2_label }}
+        run: cargo bench --benches -- --quick --output-format criterion | tee "benchmark-all-${{ matrix.tier2_label }}.txt"
+
+      - name: Collect system info (${{ matrix.tier2_label }})
+        if: matrix.tier2_label != ''
+        shell: bash
+        run: |
+          {
+            echo "## ${{ matrix.tier2_label }}"
+            echo "- OS: ${{ matrix.os }}"
+            echo "- Arch: ${{ matrix.arch }}"
+            echo "- SIMD tier: ${{ matrix.tier2_name }}"
+            echo "- Runner: ${{ runner.name }}"
+            echo "- Runner arch (GH): ${{ runner.arch }}"
+            echo "- RUSTFLAGS: \`${{ matrix.tier2_rustflags }}\`"
+            echo "- Date: $(date -u +"%Y-%m-%d %H:%M:%S UTC")"
+          } > "benchmark-info-${{ matrix.tier2_label }}.md"
+
+      - name: Upload benchmark results (${{ matrix.tier2_label }})
+        if: matrix.tier2_label != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: benchmark-results-${{ matrix.tier2_label }}
+          path: |
+            benchmark-all-${{ matrix.tier2_label }}.txt
+            benchmark-info-${{ matrix.tier2_label }}.md
+            criterion-${{ matrix.tier2_label }}/
           retention-days: 90
 
   # The head against its merge-base with the base branch, measured in one job:
