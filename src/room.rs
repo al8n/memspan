@@ -232,8 +232,16 @@ impl<C: ClassSpec> WithTier for CopyUntil<'_, C> {
       copied += 64;
     }
     rest.write_copy_of_slice(tail);
-    let end = scan.skip_until_class::<C>(tail).unwrap_or(tail.len());
-    copied + end.min(tail.len())
+    let (chunks, last) = tail.as_chunks::<16>();
+    for chunk in chunks {
+      let first = crate::first_of_class_16::<C>(chunk);
+      if first < 16 {
+        return copied + first;
+      }
+      copied += 16;
+    }
+    let end = scan.skip_until_class::<C>(last).unwrap_or(last.len());
+    copied + end.min(last.len())
   }
 }
 

@@ -50,6 +50,48 @@ mod sealed {
   pub trait Sealed {}
 }
 
+/// Returns the index of the first byte in `block` that is in `C`, or 16 if
+/// none is in the class. Runs at the build's baseline without dispatch.
+#[inline(always)]
+pub fn first_of_class_16<C: ClassSpec>(block: &[u8; 16]) -> usize {
+  if !cfg!(memspan_force_scalar) {
+    #[cfg(all(
+      any(target_arch = "x86", target_arch = "x86_64"),
+      target_feature = "sse2"
+    ))]
+    if !cfg!(memspan_disable_sse2) {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+      let bits = sse2_movemask(sse2_class_mask::<C>(load_chunk_16(block)));
+      return (bits | (1 << 16)).trailing_zeros() as usize;
+    }
+
+    #[cfg(all(
+      target_arch = "aarch64",
+      target_feature = "neon",
+      target_endian = "little"
+    ))]
+    {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+      let lanes = neon::members::<C>(crate::neon_safe::load_chunk(block));
+      return neon::nibble_mask(lanes).trailing_zeros() as usize / 4;
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if !cfg!(memspan_disable_simd128) {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+      let bits = simd128::members::<C>(simd128::load_chunk(block));
+      return (bits | (1 << 16)).trailing_zeros() as usize;
+    }
+  }
+
+  #[cfg(memspan_tier_probe)]
+  crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+  crate::skip::find_class::<C>(block).unwrap_or(16)
+}
+
 /// A computation run inside a single dispatched SIMD region via
 /// [`Tier::dispatch`] or [`dispatch`].
 ///
