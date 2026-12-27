@@ -10,7 +10,7 @@
 //! class of both single bytes and ranges declared here, and the RFC 9110
 //! classes `skip_tchar_with` and `skip_field_content_with` are prefix scans
 //! like the other built-in classes. `ascii_str_with`, which gives text, has a
-//! shim of its own. The scan shims take their `Tier`, input and needles through
+//! shim of its own, as does `first_of_class_16`. The scan shims take their `Tier`, input and needles through
 //! `black_box`, so every dispatch arm is compiled in. No shim calls `Tier::detect`
 //! or `Tier::current`. The room shim covers only the methods without dispatch,
 //! leaving the scans in `push_until` to the class mask and search shims.
@@ -106,6 +106,7 @@ macro_rules! shims {
       "shim_skip_until_pair",
       "shim_ascii_str",
       "shim_rooms",
+      "shim_first_of_class_16",
       "shim_dispatch_skip_until_pair",
       "shim_dispatch_http_header_loop",
       "shim_dispatch_skip_ascii",
@@ -122,6 +123,9 @@ macro_rules! shims {
       "shim_dispatch_classes_ident",
       "shim_dispatch_classes_ascii_ext",
       "shim_dispatch_class_masks",
+      "shim_dispatch_three_masks",
+      "shim_dispatch_separate_masks",
+      "shim_dispatch_prefix_xor",
       "shim_dispatch_positions",
       "shim_dispatch_ascii_str",
     ];
@@ -130,6 +134,9 @@ macro_rules! shims {
     /// their answers in `SHIMS`'s order.
     fn call_every_shim(tier: Tier, input: &[u8]) -> Vec<usize> {
       let mut buf = [MaybeUninit::uninit(); 130];
+      let block = std::array::from_fn(|i| input.get(i).copied().unwrap_or(0));
+      let wide = std::array::from_fn(|i| input.get(i).copied().unwrap_or(0));
+      let mask = u64::from_le_bytes(std::array::from_fn(|i| input.get(i).copied().unwrap_or(0)));
       vec![
         $($(
           Answer::code($needle_shim(
@@ -166,6 +173,7 @@ macro_rules! shims {
           black_box(std::str::from_utf8(input).unwrap_or("é")),
           black_box(input.len() / 2),
         ),
+        shim_first_of_class_16(black_box(&block)),
         Answer::code(shim_dispatch_skip_until_pair(
           ::std::hint::black_box(tier),
           ::std::hint::black_box(input),
@@ -233,6 +241,9 @@ macro_rules! shims {
           ::std::hint::black_box(tier),
           ::std::hint::black_box(input),
         )),
+        shim_dispatch_three_masks(black_box(tier), black_box(&wide)),
+        shim_dispatch_separate_masks(black_box(tier), black_box(&wide)),
+        shim_dispatch_prefix_xor(black_box(tier), black_box(mask)),
         Answer::code(shim_dispatch_positions(
           ::std::hint::black_box(tier),
           ::std::hint::black_box(input),
@@ -275,6 +286,15 @@ impl ClassSpec for UniversalClass {
   const CLASS: Class = match Class::new(b"\x00\x11\x22\x33\x44\x55\x66\x77\x88", &[]) {
     Some(class) => class,
     None => panic!("UniversalClass has no ranges"),
+  };
+}
+
+struct Delimiters;
+
+impl ClassSpec for Delimiters {
+  const CLASS: Class = match Class::new(b"\"\\", &[(0, 31)]) {
+    Some(class) => class,
+    None => panic!("a range of `Delimiters` has lo > hi"),
   };
 }
 
@@ -599,6 +619,43 @@ impl WithTier for DispatchClassMasks<'_> {
   }
 }
 
+struct DispatchThreeMasks<'a>(&'a [u8; 64]);
+
+impl WithTier for DispatchThreeMasks<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let [a, b, c] = scan.class_masks::<(ShimClass, UniversalClass, Delimiters)>(self.0);
+    (a ^ b.rotate_left(1) ^ c.rotate_left(2)) as usize
+  }
+}
+
+struct DispatchSeparateMasks<'a>(&'a [u8; 64]);
+
+impl WithTier for DispatchSeparateMasks<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let a = scan.class_mask::<ShimClass>(self.0);
+    let b = scan.class_mask::<UniversalClass>(self.0);
+    let c = scan.class_mask::<Delimiters>(self.0);
+    (a ^ b.rotate_left(1) ^ c.rotate_left(2)) as usize
+  }
+}
+
+struct DispatchPrefixXor(u64);
+
+impl WithTier for DispatchPrefixXor {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    scan.prefix_xor(self.0) as usize
+  }
+}
+
 /// The positions of the bits of every eight bytes.
 struct DispatchPositions<'a>(&'a [u8]);
 
@@ -675,6 +732,12 @@ shim! {
     let (second, spare) = utf8.into_parts();
     black_box((first, second));
     spare.len()
+  }
+}
+
+shim! {
+  fn shim_first_of_class_16(block: &[u8; 16]) -> usize {
+    memspan::first_of_class_16::<ShimClass>(block)
   }
 }
 
@@ -783,6 +846,24 @@ shim! {
 shim! {
   fn shim_dispatch_class_masks(tier: Tier, input: &[u8]) -> usize {
     tier.dispatch(DispatchClassMasks(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_three_masks(tier: Tier, block: &[u8; 64]) -> usize {
+    tier.dispatch(DispatchThreeMasks(block))
+  }
+}
+
+shim! {
+  fn shim_dispatch_separate_masks(tier: Tier, block: &[u8; 64]) -> usize {
+    tier.dispatch(DispatchSeparateMasks(block))
+  }
+}
+
+shim! {
+  fn shim_dispatch_prefix_xor(tier: Tier, mask: u64) -> usize {
+    tier.dispatch(DispatchPrefixXor(mask))
   }
 }
 

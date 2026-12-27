@@ -1,4 +1,4 @@
-//! `Scanner::class_mask` and `class_mask_32` against a plain loop, for a class
+//! Class masks and prefix XOR against plain loops, for a class
 //! of each kind the kernels tell apart: compares, nibble tables, and the second
 //! form of those tables.
 //!
@@ -8,7 +8,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use memspan::{ByteRoom, Class, ClassSpec, Scanner, StrRoom, WithTier};
+use memspan::{ByteRoom, Class, ClassSpec, Scanner, StrRoom, Tier, WithTier};
 
 /// The delimiters of a header field.
 struct Delimiter;
@@ -62,6 +62,23 @@ impl WithTier for Masks<'_> {
   }
 }
 
+struct Combined<'a> {
+  block: &'a [u8; 64],
+  mask: u64,
+}
+
+impl WithTier for Combined<'_> {
+  type Output = ([u64; 3], u64);
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> Self::Output {
+    (
+      scan.class_masks::<(Delimiter, Tchar, NineRows)>(self.block),
+      scan.prefix_xor(self.mask),
+    )
+  }
+}
+
 fn in_nine_rows(byte: u8) -> bool {
   matches!(
     byte,
@@ -86,6 +103,16 @@ fn oracle(block: &[u8; 64]) -> [u64; 6] {
     masks[class + 3] = masks[class] >> 32;
   }
   masks
+}
+
+fn prefix_xor_oracle(mask: u64) -> u64 {
+  let mut answer = 0;
+  let mut parity = 0;
+  for bit in 0..64 {
+    parity ^= (mask >> bit) & 1;
+    answer |= parity << bit;
+  }
+  answer
 }
 
 /// The prefix before a match, subject to a byte limit. Use characters for
@@ -118,7 +145,21 @@ fuzz_target!(|data: &[u8]| {
   for (slot, &byte) in block.iter_mut().zip(data) {
     *slot = byte;
   }
-  assert_eq!(memspan::dispatch(Masks(&block)), oracle(&block));
+  let want = oracle(&block);
+  assert_eq!(memspan::dispatch(Masks(&block)), want);
+  let mask = u64::from_le_bytes(block[..8].try_into().unwrap());
+  for tier in [Tier::scalar(), Tier::baseline(), Tier::current()] {
+    assert_eq!(
+      tier.dispatch(Combined {
+        block: &block,
+        mask
+      }),
+      ([want[0], want[1], want[2]], prefix_xor_oracle(mask))
+    );
+  }
+  let first = block.first_chunk::<16>().unwrap();
+  let want_first = first.iter().position(|&b| in_nine_rows(b)).unwrap_or(16);
+  assert_eq!(memspan::first_of_class_16::<NineRows>(first), want_first);
   if let Some((&capacity, input)) = data.split_first() {
     rooms(input, usize::from(capacity));
   }

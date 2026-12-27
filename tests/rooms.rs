@@ -140,6 +140,52 @@ fn first_delimiter_in_every_lane_and_in_the_tail() {
   }
 }
 
+#[test]
+fn short_tails_stop_at_the_first_match_or_capacity() {
+  let lengths: Vec<usize> = if cfg!(miri) {
+    vec![
+      0, 1, 14, 15, 16, 17, 30, 31, 32, 33, 46, 47, 48, 49, 62, 63, 64, 65,
+    ]
+  } else {
+    (0..=65).collect()
+  };
+
+  for len in lengths {
+    for at in 0..=len {
+      for capacity in [len.saturating_sub(1), len, len + 1] {
+        let want = at.min(capacity);
+        let mut input = vec![b'x'; len + 1];
+        input[at] = 0xff;
+        input[len] = 0xff;
+        let mut buf = [MaybeUninit::uninit(); 67];
+        let mut bytes = ByteRoom::new(&mut buf[..capacity + 1]);
+        assert!(bytes.push(b"!"));
+        assert_eq!(
+          bytes.push_until::<High>(&input),
+          want,
+          "bytes: len {len}, at {at}, capacity {capacity}"
+        );
+        assert_eq!(&bytes.as_bytes()[1..], &input[..want]);
+        assert_eq!(bytes.spare(), capacity - want);
+
+        input[at] = b',';
+        input[len] = b',';
+        let text = std::str::from_utf8(&input).unwrap();
+        let mut text_buf = [MaybeUninit::uninit(); 67];
+        let mut text_room = StrRoom::new(&mut text_buf[..capacity + 1]);
+        assert!(text_room.push("!"));
+        assert_eq!(
+          text_room.push_until::<Separator>(text),
+          want,
+          "text: len {len}, at {at}, capacity {capacity}"
+        );
+        assert_eq!(&text_room.as_str().as_bytes()[1..], &input[..want]);
+        assert_eq!(text_room.spare(), capacity - want);
+      }
+    }
+  }
+}
+
 #[cfg(any(memspan_room_non_ascii = "byte", memspan_room_non_ascii = "range"))]
 #[test]
 fn a_non_ascii_class_must_fail_to_compile() {

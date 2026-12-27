@@ -1329,7 +1329,8 @@ jobs:
             --test short_run_differential --test skip_until_or_non_ascii \
             --test coverage_gaps --test skip_class_macro \
             --test dispatch --test field_content --test pair \
-            --test alignment_differential --test block_mask --test ascii_str 2>&1 | tee "$log"
+            --test alignment_differential --test block_mask --test ascii_str \
+            --test rooms --test first_of_class_16 2>&1 | tee "$log"
           bash ci/require_tests.sh "$log"
       # The canary reads one byte past an 8-byte heap block, at offset 8. miri
       # words that `... which is at or beyond the end of the allocation of size
