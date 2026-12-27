@@ -37,7 +37,7 @@ use crate::skip::sse2;
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
 use crate::skip::{avx2, avx512};
 use crate::{
-  ClassSpec, Needles, Tier, TierKind,
+  ClassSpec, ClassTriple, Needles, Tier, TierKind,
   class::{FieldContent, Tchar},
   mask,
   needles::OrNonAscii,
@@ -346,6 +346,12 @@ pub trait Scanner: sealed::Sealed + Copy + Send + Sync + 'static {
   /// assert_eq!(dispatch(Separators(row)), want);
   /// ```
   fn class_mask<C: ClassSpec>(self, block: &[u8; 64]) -> u64;
+
+  /// Classifies each chunk of `block` against three classes from a single load.
+  ///
+  /// `class_masks::<(A, B, C)>` returns the three [`class_mask`](Self::class_mask)
+  /// results in tuple order. The classes may overlap.
+  fn class_masks<T: ClassTriple>(self, block: &[u8; 64]) -> [u64; 3];
 
   /// [`class_mask`](Self::class_mask) for 32 bytes.
   fn class_mask_32<C: ClassSpec>(self, block: &[u8; 32]) -> u32;
@@ -1852,6 +1858,13 @@ impl Scanner for tokens::ScalarScanner {
   }
 
   #[inline(always)]
+  fn class_masks<T: ClassTriple>(self, block: &[u8; 64]) -> [u64; 3] {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    mask::class_masks_scalar::<T>(block)
+  }
+
+  #[inline(always)]
   fn class_mask_32<C: ClassSpec>(self, block: &[u8; 32]) -> u32 {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -2091,6 +2104,20 @@ impl Scanner for tokens::Sse2Scanner {
     // SAFETY: `Sse2Scanner` proves SSE2 (`target_feature = "sse2"` holds for
     // the entire build) and the callee carries `#[target_feature(enable = "sse2")]`.
     unsafe { mask::sse2::class_mask::<C>(block) }
+  }
+
+  #[inline(always)]
+  fn class_masks<T: ClassTriple>(self, block: &[u8; 64]) -> [u64; 3] {
+    if cfg!(memspan_disable_sse2) {
+      #[cfg(memspan_tier_probe)]
+      crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+      return mask::class_masks_scalar::<T>(block);
+    }
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+    // SAFETY: SSE2 is enabled for the entire build and is the only feature
+    // the callee enables.
+    unsafe { mask::sse2::class_masks::<T>(block) }
   }
 
   #[inline(always)]
@@ -2405,6 +2432,14 @@ impl Scanner for tokens::Avx2Scanner {
     // SAFETY: `Avx2Scanner` proves the x86-64-v3 set (`Tier`'s invariant),
     // and the callee carries `#[target_feature]` for it.
     unsafe { mask::avx2::class_mask::<C>(block) }
+  }
+
+  #[inline(always)]
+  fn class_masks<T: ClassTriple>(self, block: &[u8; 64]) -> [u64; 3] {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+    // SAFETY: `Avx2Scanner` proves the x86-64-v3 features the callee enables.
+    unsafe { mask::avx2::class_masks::<T>(block) }
   }
 
   #[inline(always)]
@@ -2755,6 +2790,14 @@ impl Scanner for tokens::Avx512Scanner {
   }
 
   #[inline(always)]
+  fn class_masks<T: ClassTriple>(self, block: &[u8; 64]) -> [u64; 3] {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+    // SAFETY: `Avx512Scanner` proves the Ice Lake features the callee enables.
+    unsafe { mask::avx512::class_masks::<T>(block) }
+  }
+
+  #[inline(always)]
   fn class_mask_32<C: ClassSpec>(self, block: &[u8; 32]) -> u32 {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
@@ -2957,6 +3000,13 @@ impl Scanner for tokens::NeonScanner {
   }
 
   #[inline(always)]
+  fn class_masks<T: ClassTriple>(self, block: &[u8; 64]) -> [u64; 3] {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+    mask::neon::class_masks::<T>(block)
+  }
+
+  #[inline(always)]
   fn class_mask_32<C: ClassSpec>(self, block: &[u8; 32]) -> u32 {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
@@ -3129,6 +3179,13 @@ impl Scanner for tokens::Simd128Scanner {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
     mask::simd128::class_mask::<C>(block)
+  }
+
+  #[inline(always)]
+  fn class_masks<T: ClassTriple>(self, block: &[u8; 64]) -> [u64; 3] {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Simd128);
+    mask::simd128::class_masks::<T>(block)
   }
 
   #[inline(always)]
