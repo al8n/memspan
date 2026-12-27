@@ -350,6 +350,24 @@ pub trait Scanner: sealed::Sealed + Copy + Send + Sync + 'static {
   /// [`class_mask`](Self::class_mask) for 32 bytes.
   fn class_mask_32<C: ClassSpec>(self, block: &[u8; 32]) -> u32;
 
+  /// Returns the inclusive prefix XOR of `mask`, starting at the low bit.
+  /// Bit `i` of the answer is set if bits `0..=i` contain an odd number of ones.
+  ///
+  /// A carry-less product with all ones gives these parities in its low half.
+  /// Where neither the tier nor the build guarantees that instruction, each
+  /// shift doubles the length of the prefix.
+  #[inline(always)]
+  fn prefix_xor(self, mut mask: u64) -> u64 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+    mask ^= mask << 1;
+    mask ^= mask << 2;
+    mask ^= mask << 4;
+    mask ^= mask << 8;
+    mask ^= mask << 16;
+    mask ^ (mask << 32)
+  }
+
   /// Writes `base + i` for each set bit `i` of `mask`, lowest bit first, into the
   /// first slots of `out`, and returns how many: `mask.count_ones()`. The sums
   /// wrap around.
@@ -2089,6 +2107,18 @@ impl Scanner for tokens::Sse2Scanner {
     unsafe { mask::sse2::class_mask_32::<C>(block) }
   }
 
+  #[cfg(all(
+    target_arch = "x86_64",
+    target_feature = "pclmulqdq",
+    not(memspan_disable_sse2)
+  ))]
+  #[inline(always)]
+  fn prefix_xor(self, mask: u64) -> u64 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
+    mask::prefix_xor_baseline(mask)
+  }
+
   #[inline(always)]
   fn positions(self, mask: u64, base: u16, out: &mut [u16; 64]) -> usize {
     #[cfg(memspan_tier_probe)]
@@ -2384,6 +2414,14 @@ impl Scanner for tokens::Avx2Scanner {
     // SAFETY: `Avx2Scanner` proves the x86-64-v3 set (`Tier`'s invariant),
     // and the callee carries `#[target_feature]` for it.
     unsafe { mask::avx2::class_mask_32::<C>(block) }
+  }
+
+  #[cfg(target_feature = "pclmulqdq")]
+  #[inline(always)]
+  fn prefix_xor(self, mask: u64) -> u64 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
+    mask::prefix_xor_baseline(mask)
   }
 
   #[inline(always)]
@@ -2726,6 +2764,15 @@ impl Scanner for tokens::Avx512Scanner {
   }
 
   #[inline(always)]
+  fn prefix_xor(self, mask: u64) -> u64 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
+    // SAFETY: `Avx512Scanner` proves the callee's full Ice Lake feature set,
+    // including PCLMULQDQ, for every use of this token.
+    unsafe { mask::avx512::prefix_xor(mask) }
+  }
+
+  #[inline(always)]
   fn positions(self, mask: u64, base: u16, out: &mut [u16; 64]) -> usize {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
@@ -2914,6 +2961,16 @@ impl Scanner for tokens::NeonScanner {
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
     mask::neon::class_mask_32::<C>(block)
+  }
+
+  #[cfg(target_feature = "aes")]
+  #[inline(always)]
+  fn prefix_xor(self, mask: u64) -> u64 {
+    #[cfg(memspan_tier_probe)]
+    crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
+    // SAFETY: this impl requires NEON and this method additionally requires
+    // Rust's `aes` target feature, which covers PMULL, for the entire build.
+    unsafe { core::arch::aarch64::vmull_p64(mask, u64::MAX) as u64 }
   }
 
   #[inline(always)]

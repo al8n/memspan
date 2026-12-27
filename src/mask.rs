@@ -18,6 +18,24 @@ pub(crate) fn class_mask_scalar<C: ClassSpec, const N: usize>(block: &[u8; N]) -
   mask
 }
 
+/// The coefficient at bit `i` of a carry-less product with all ones is the
+/// XOR of bits `0..=i` of the other operand. Only the low half is needed.
+#[cfg(all(
+  target_arch = "x86_64",
+  target_feature = "sse2",
+  target_feature = "pclmulqdq"
+))]
+#[inline(always)]
+pub(crate) fn prefix_xor_baseline(mask: u64) -> u64 {
+  use core::arch::x86_64::*;
+
+  // SAFETY: this build enables both SSE2 and PCLMULQDQ for every function.
+  unsafe {
+    let input = _mm_cvtsi64_si128(mask as i64);
+    _mm_cvtsi128_si64(_mm_clmulepi64_si128::<0>(input, _mm_set1_epi64x(-1))) as u64
+  }
+}
+
 /// The slots that [`positions`] fills before it looks whether bits are left.
 ///
 /// Measured as the whole time of an HTTP/1.1 head parser, on EPYC 7763,
@@ -172,6 +190,16 @@ pub(crate) mod avx512 {
   )]
   pub(crate) fn class_mask<C: ClassSpec>(block: &[u8; 64]) -> u64 {
     members::<C>(load_chunk(block))
+  }
+
+  /// The Ice Lake set includes PCLMULQDQ even when the build's baseline does not.
+  #[inline]
+  #[target_feature(
+    enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
+  )]
+  pub(crate) fn prefix_xor(mask: u64) -> u64 {
+    let input = _mm_cvtsi64_si128(mask as i64);
+    _mm_cvtsi128_si64(_mm_clmulepi64_si128::<0>(input, _mm_set1_epi64x(-1))) as u64
   }
 
   /// As [`positions`](super::positions). All numbers come from one instruction,
