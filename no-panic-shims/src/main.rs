@@ -10,10 +10,10 @@
 //! class of both single bytes and ranges declared here, and the RFC 9110
 //! classes `skip_tchar_with` and `skip_field_content_with` are prefix scans
 //! like the other built-in classes. `ascii_str_with`, which gives text, has a
-//! shim of its own. Every shim takes its `Tier`, its input and its needles
-//! through `black_box`, so every dispatch arm is compiled into it and none can
-//! be folded away. No shim calls `Tier::detect` or `Tier::current`: no `*_with`
-//! scan may contain a detection call.
+//! shim of its own. The scan shims take their `Tier`, input and needles through
+//! `black_box`, so every dispatch arm is compiled in. No shim calls `Tier::detect`
+//! or `Tier::current`. The room shim covers only the methods without dispatch,
+//! leaving the scans in `push_until` to the class mask and search shims.
 //!
 //! A link proves something only about the shims the linker was handed, so:
 //!
@@ -35,9 +35,9 @@
 //! CARGO_PROFILE_RELEASE_LTO=fat python3 ci/no_panic_shims.py
 //! ```
 
-use std::process::ExitCode;
+use std::{hint::black_box, mem::MaybeUninit, process::ExitCode};
 
-use memspan::{Class, ClassSpec, Scanner, Tier, WithTier};
+use memspan::{ByteRoom, Class, ClassSpec, Scanner, StrRoom, Tier, WithTier};
 
 /// One shim: `#[no_panic]` in a release build, never inlined, and its answer
 /// through `black_box`, so the call to it cannot be deleted.
@@ -105,6 +105,7 @@ macro_rules! shims {
       $(stringify!($class_shim),)*
       "shim_skip_until_pair",
       "shim_ascii_str",
+      "shim_rooms",
       "shim_dispatch_skip_until_pair",
       "shim_dispatch_http_header_loop",
       "shim_dispatch_skip_ascii",
@@ -128,6 +129,7 @@ macro_rules! shims {
     /// Calls every shim once, each argument through `black_box`, and returns
     /// their answers in `SHIMS`'s order.
     fn call_every_shim(tier: Tier, input: &[u8]) -> Vec<usize> {
+      let mut buf = [MaybeUninit::uninit(); 130];
       vec![
         $($(
           Answer::code($needle_shim(
@@ -158,6 +160,12 @@ macro_rules! shims {
           ::std::hint::black_box(tier),
           ::std::hint::black_box(input),
         )),
+        shim_rooms(
+          black_box(&mut buf),
+          black_box(input),
+          black_box(std::str::from_utf8(input).unwrap_or("é")),
+          black_box(input.len() / 2),
+        ),
         Answer::code(shim_dispatch_skip_until_pair(
           ::std::hint::black_box(tier),
           ::std::hint::black_box(input),
@@ -650,6 +658,23 @@ shim! {
 shim! {
   fn shim_ascii_str(tier: Tier, input: &[u8]) -> Option<usize> {
     memspan::ascii_str_with(tier, input).map(str::len)
+  }
+}
+
+shim! {
+  fn shim_rooms(buf: &mut [MaybeUninit<u8>], bytes: &[u8], text: &str, len: usize) -> usize {
+    let mut raw = ByteRoom::new(buf);
+    black_box(raw.push(bytes));
+    black_box(raw.truncate(len));
+    black_box((raw.len(), raw.is_empty(), raw.spare(), raw.as_bytes()));
+    let (first, spare) = raw.into_parts();
+    let mut utf8 = StrRoom::new(spare);
+    black_box(utf8.push(text));
+    black_box(utf8.truncate(len));
+    black_box((utf8.len(), utf8.is_empty(), utf8.spare(), utf8.as_str()));
+    let (second, spare) = utf8.into_parts();
+    black_box((first, second));
+    spare.len()
   }
 }
 

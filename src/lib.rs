@@ -15,6 +15,9 @@ pub mod skip;
 mod ascii;
 pub use ascii::{ascii_str, ascii_str_with};
 
+mod room;
+pub use room::{ByteRoom, StrRoom};
+
 mod needles;
 
 mod tier;
