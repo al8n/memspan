@@ -559,7 +559,7 @@ jobs:
           musl-gcc --version
       - name: Install Intel SDE
         # No `sdeVersion:` on purpose — track the action's default.
-        uses: petarpetrovt/setup-sde@v6.0
+        uses: petarpetrovt/setup-sde@v7.0
         with:
           environmentVariableName: SDE_PATH
       - name: Run SDE tier probes and test suites (${{ matrix.group }})
