@@ -211,23 +211,6 @@ pub trait ClassSpec {
   const CLASS: Class;
 }
 
-/// Three byte classes in the order [`Scanner::class_masks`](crate::Scanner::class_masks)
-/// returns their masks. Use a tuple `(A, B, C)` of [`ClassSpec`] types.
-pub trait ClassTriple {
-  /// The class for the first mask.
-  type First: ClassSpec;
-  /// The class for the second mask.
-  type Second: ClassSpec;
-  /// The class for the third mask.
-  type Third: ClassSpec;
-}
-
-impl<A: ClassSpec, B: ClassSpec, C: ClassSpec> ClassTriple for (A, B, C) {
-  type First = A;
-  type Second = B;
-  type Third = C;
-}
-
 /// RFC 9110 section 5.6.2's `tchar`: the bytes of a token.
 pub(crate) struct Tchar;
 

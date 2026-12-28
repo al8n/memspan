@@ -2,7 +2,7 @@
 
 use core::{marker::PhantomData, mem::MaybeUninit, str};
 
-use crate::{ClassSpec, Scanner, WithTier, class::table::ClassTable, dispatch};
+use crate::{ClassSpec, Scanner, Tier, TierKind, WithTier, class::table::ClassTable, dispatch};
 
 /// A buffer that lends out just the bytes written so far.
 ///
@@ -232,14 +232,21 @@ impl<C: ClassSpec> WithTier for CopyUntil<'_, C> {
       copied += 64;
     }
     rest.write_copy_of_slice(tail);
-    let (chunks, last) = tail.as_chunks::<16>();
-    for chunk in chunks {
-      let first = crate::first_of_class_16::<C>(chunk);
-      if first < 16 {
-        return copied + first;
+    let short_chunks =
+      !cfg!(target_vendor = "apple") && matches!(Tier::baseline().kind(), TierKind::Avx512);
+    let last = if short_chunks {
+      let (chunks, last) = tail.as_chunks::<16>();
+      for chunk in chunks {
+        let first = crate::first_of_class_16::<C>(chunk);
+        if first < 16 {
+          return copied + first;
+        }
+        copied += 16;
       }
-      copied += 16;
-    }
+      last
+    } else {
+      tail
+    };
     let end = scan.skip_until_class::<C>(last).unwrap_or(last.len());
     copied + end.min(last.len())
   }

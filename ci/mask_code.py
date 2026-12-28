@@ -12,7 +12,6 @@ and is slow, so no test fails on it:
 - positions are gathered in a vector register, to store several at once;
 - AVX-512's compression writes to memory, many times slower on Zen 4;
 - bits or zeros are counted in software;
-- the Ice Lake prefix XOR lacks its carry-less multiply;
 - on NEON, the nibble tables' bit test has merged with the lanes' weights, which
   makes three instructions of two.
 
@@ -66,7 +65,6 @@ RULES = {
         # Two classes for 64 bytes and one for 32.
         Rule(("enter_avx512", "DispatchClassMasks"), {r"vptestn?mb ": 2}, CALL_X86),
         Rule(("enter_avx2", "DispatchClassMasks"), {r"vpmovmskb ": 5}, CALL_X86),
-        Rule(("enter_avx512", "DispatchPrefixXor"), {r"v?pclmul\w* ": 1}, CALL_X86),
         Rule(("enter_avx512", "DispatchAsciiStr"), {}, SHORT_TEXT),
         Rule(("enter_avx2", "DispatchAsciiStr"), {}, SHORT_TEXT),
     ],
@@ -79,14 +77,6 @@ RULES = {
         Rule(("shim_dispatch_class_masks",), {r"cmtst ": 10, r"addp +v": 11}, CALL_ARM),
         Rule(("shim_dispatch_ascii_str",), {}, SHORT_TEXT),
     ],
-}
-
-# Print both versions so their loads and instruction counts can be compared on
-# the compiler that built the binary. Their relative speed is measured elsewhere.
-COMPARISONS = {
-    "x86_64": [("enter_avx512", "DispatchThreeMasks"), ("enter_avx512", "DispatchSeparateMasks"),
-               ("enter_avx2", "DispatchThreeMasks"), ("enter_avx2", "DispatchSeparateMasks")],
-    "aarch64": [("shim_dispatch_three_masks",), ("shim_dispatch_separate_masks",)],
 }
 
 
@@ -168,12 +158,6 @@ def selftest() -> int:
         "a software count": (verdict(compressed, [*written, "bsf %rax,%rcx"]), "counted in software"),
         "a call": (verdict([*compressed, "call 2000 <f>"], written), "a call out of the region"),
     }
-    prefix_rule = next(rule for rule in RULES["x86_64"] if "DispatchPrefixXor" in rule.name)
-    prefix_name = "enter_avx512::<DispatchPrefixXor>"
-    prefix_good = listing(prefix_name, ["vpclmullqlqdq %xmm0,%xmm1,%xmm0"])
-    prefix_bad = listing(prefix_name, ["xor %rax,%rcx"])
-    cases["the prefix multiply"] = ("\n".join(check(prefix_good, [prefix_rule])), "")
-    cases["a missing prefix multiply"] = ("\n".join(check(prefix_bad, [prefix_rule])), "is there 0 times, not 1")
     failed = [what for what, (got, want) in cases.items() if (want not in got) or (not want and got)]
     for what in failed:
         print(f"::error::selftest: {what} got: {cases[what][0] or 'nothing'}")
@@ -192,13 +176,6 @@ def main() -> int:
         text=True,
     ).stdout
     wrong = check(listing, RULES[platform.machine()])
-    code = functions(listing)
-    for parts in COMPARISONS[platform.machine()]:
-        for name, body in code.items():
-            if all(part in name for part in parts):
-                print(f"::group::{name}: {len(body)} instructions")
-                print("\n".join(body))
-                print("::endgroup::")
     for what in wrong:
         print(f"::error::{what}")
     if not wrong:

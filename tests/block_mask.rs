@@ -53,28 +53,6 @@ impl<C: ClassSpec> WithTier for Mask32<'_, C> {
   }
 }
 
-struct ThreeMasks<'a, A, B, C>(&'a [u8; 64], PhantomData<(A, B, C)>);
-
-impl<A: ClassSpec, B: ClassSpec, C: ClassSpec> WithTier for ThreeMasks<'_, A, B, C> {
-  type Output = [u64; 3];
-
-  #[inline(always)]
-  fn call<S: Scanner>(self, scan: S) -> Self::Output {
-    scan.class_masks::<(A, B, C)>(self.0)
-  }
-}
-
-struct PrefixXor(u64);
-
-impl WithTier for PrefixXor {
-  type Output = u64;
-
-  #[inline(always)]
-  fn call<S: Scanner>(self, scan: S) -> u64 {
-    scan.prefix_xor(self.0)
-  }
-}
-
 struct Positions<'a> {
   mask: u64,
   base: u16,
@@ -183,71 +161,6 @@ classes! {
   HighEnd: b"\x80", &[(0xF0, 0xFF)];
   Empty: b"", &[];
   Every: b"", &[(0x00, 0xFF)];
-}
-
-fn check_three<A: ClassSpec, B: ClassSpec, C: ClassSpec>() {
-  let tiers = tiers();
-  for block in blocks() {
-    let want = [
-      mask_of::<A>(&block),
-      mask_of::<B>(&block),
-      mask_of::<C>(&block),
-    ];
-    for &tier in &tiers {
-      assert_eq!(
-        tier.dispatch(ThreeMasks::<A, B, C>(&block, PhantomData)),
-        want,
-        "three masks at {tier:?} in {block:x?}"
-      );
-    }
-  }
-}
-
-#[test]
-fn three_masks_hold_each_class_at_every_tier() {
-  check_three::<Empty, Every, HighEnd>();
-  check_three::<OneByte, FourBytes, TwoRanges>();
-  check_three::<FiveBytes, Tchar, FieldContent>();
-  check_three::<Overlapping, EightRows, NineRows>();
-  check_three::<HighEnd, LowEnd, Overlapping>();
-  check_three::<NineRows, NineRows, NineRows>();
-}
-
-fn prefix_xor_oracle(mask: u64) -> u64 {
-  let mut parity = 0;
-  let mut answer = 0;
-  for bit in 0..64 {
-    parity ^= (mask >> bit) & 1;
-    answer |= parity << bit;
-  }
-  answer
-}
-
-#[test]
-fn prefix_xor_is_low_to_high_inclusive_parity() {
-  let mut masks = vec![0, u64::MAX, 0x5555_5555_5555_5555, 0xaaaa_aaaa_aaaa_aaaa];
-  for bit in 0..64 {
-    masks.push(1u64 << bit);
-    for other in (bit + 1..64).step_by(if cfg!(miri) { 11 } else { 1 }) {
-      masks.push((1u64 << bit) | (1u64 << other));
-    }
-  }
-  let mut state = 0x9e37_79b9_7f4a_7c15u64;
-  for _ in 0..if cfg!(miri) { 20 } else { 5000 } {
-    state ^= state << 13;
-    state ^= state >> 7;
-    state ^= state << 17;
-    masks.push(state);
-  }
-  for tier in tiers() {
-    for &mask in &masks {
-      assert_eq!(
-        tier.dispatch(PrefixXor(mask)),
-        prefix_xor_oracle(mask),
-        "{mask:#018x} at {tier:?}"
-      );
-    }
-  }
 }
 
 fn check_positions(tier: Tier, mask: u64, base: u16) {

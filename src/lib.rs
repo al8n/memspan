@@ -27,7 +27,7 @@ mod scope;
 pub use scope::{Scanner, WithTier, dispatch, first_of_class_16};
 
 mod class;
-pub use class::{Class, ClassSpec, ClassTriple};
+pub use class::{Class, ClassSpec};
 
 mod mask;
 

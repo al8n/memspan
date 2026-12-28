@@ -5,7 +5,7 @@
 //! whole block is answered at once, and no block waits for the one before it.
 //! [`Scanner`](crate::Scanner) hands these out, one set for each tier.
 
-use crate::{ClassSpec, ClassTriple, class::table::class_contains};
+use crate::{ClassSpec, class::table::class_contains};
 
 /// Bit `i` is set when `block[i]` is in `C`'s class, byte by byte.
 #[inline(always)]
@@ -16,35 +16,6 @@ pub(crate) fn class_mask_scalar<C: ClassSpec, const N: usize>(block: &[u8; N]) -
     mask |= u64::from(class_contains::<C>(byte)) << i;
   }
   mask
-}
-
-#[inline(always)]
-pub(crate) fn class_masks_scalar<T: ClassTriple>(block: &[u8; 64]) -> [u64; 3] {
-  let mut masks = [0; 3];
-  for (i, &byte) in block.iter().enumerate() {
-    masks[0] |= u64::from(class_contains::<T::First>(byte)) << i;
-    masks[1] |= u64::from(class_contains::<T::Second>(byte)) << i;
-    masks[2] |= u64::from(class_contains::<T::Third>(byte)) << i;
-  }
-  masks
-}
-
-/// The coefficient at bit `i` of a carry-less product with all ones is the
-/// XOR of bits `0..=i` of the other operand. Only the low half is needed.
-#[cfg(all(
-  target_arch = "x86_64",
-  target_feature = "sse2",
-  target_feature = "pclmulqdq"
-))]
-#[inline(always)]
-pub(crate) fn prefix_xor_baseline(mask: u64) -> u64 {
-  use core::arch::x86_64::*;
-
-  // SAFETY: this build enables both SSE2 and PCLMULQDQ for every function.
-  unsafe {
-    let input = _mm_cvtsi64_si128(mask as i64);
-    _mm_cvtsi128_si64(_mm_clmulepi64_si128::<0>(input, _mm_set1_epi64x(-1))) as u64
-  }
 }
 
 /// The slots that [`positions`] fills before it looks whether bits are left.
@@ -126,29 +97,6 @@ impl Bits {
   }
 }
 
-// These kernels produce a u32 with one bit per lane. Expand in the kernel
-// itself so the load and all three comparisons share its target features.
-#[cfg(any(
-  all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_feature = "sse2"
-  ),
-  all(target_arch = "wasm32", target_feature = "simd128")
-))]
-macro_rules! masks_by_chunk {
-  ($block:ident, $classes:ident, $width:literal) => {{
-    let mut masks = [0; 3];
-    for (i, bytes) in $block.as_chunks::<$width>().0.iter().enumerate() {
-      let chunk = load_chunk(bytes);
-      let shift = i * $width;
-      masks[0] |= u64::from(members::<$classes::First>(chunk)) << shift;
-      masks[1] |= u64::from(members::<$classes::Second>(chunk)) << shift;
-      masks[2] |= u64::from(members::<$classes::Third>(chunk)) << shift;
-    }
-    masks
-  }};
-}
-
 #[cfg(all(
   any(target_arch = "x86", target_arch = "x86_64"),
   target_feature = "sse2"
@@ -166,12 +114,6 @@ pub(crate) mod sse2 {
       return 0; // not reached: 64 bytes are two halves
     };
     u64::from(class_mask_32::<C>(low)) | u64::from(class_mask_32::<C>(high)) << 32
-  }
-
-  #[inline]
-  #[target_feature(enable = "sse2")]
-  pub(crate) fn class_masks<T: crate::ClassTriple>(block: &[u8; 64]) -> [u64; 3] {
-    masks_by_chunk!(block, T, 16)
   }
 
   #[inline]
@@ -198,12 +140,6 @@ pub(crate) mod avx2 {
       return 0; // not reached: 64 bytes are two halves
     };
     u64::from(class_mask_32::<C>(low)) | u64::from(class_mask_32::<C>(high)) << 32
-  }
-
-  #[inline]
-  #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
-  pub(crate) fn class_masks<T: crate::ClassTriple>(block: &[u8; 64]) -> [u64; 3] {
-    masks_by_chunk!(block, T, 32)
   }
 
   #[inline]
@@ -236,29 +172,6 @@ pub(crate) mod avx512 {
   )]
   pub(crate) fn class_mask<C: ClassSpec>(block: &[u8; 64]) -> u64 {
     members::<C>(load_chunk(block))
-  }
-
-  #[inline]
-  #[target_feature(
-    enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
-  )]
-  pub(crate) fn class_masks<T: crate::ClassTriple>(block: &[u8; 64]) -> [u64; 3] {
-    let chunk = load_chunk(block);
-    [
-      members::<T::First>(chunk),
-      members::<T::Second>(chunk),
-      members::<T::Third>(chunk),
-    ]
-  }
-
-  /// The Ice Lake set includes PCLMULQDQ even when the build's baseline does not.
-  #[inline]
-  #[target_feature(
-    enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
-  )]
-  pub(crate) fn prefix_xor(mask: u64) -> u64 {
-    let input = _mm_cvtsi64_si128(mask as i64);
-    _mm_cvtsi128_si64(_mm_clmulepi64_si128::<0>(input, _mm_set1_epi64x(-1))) as u64
   }
 
   /// As [`positions`](super::positions). All numbers come from one instruction,
@@ -429,19 +342,19 @@ pub(crate) mod neon {
 
   /// The weights of the lanes whose byte is in `C`'s class.
   #[inline(always)]
-  fn weights<C: ClassSpec>(chunk: uint8x16_t) -> uint8x16_t {
-    vandq_u8(members::<C>(chunk), load_table(&WEIGHTS))
+  fn weights<C: ClassSpec>(chunk: &[u8; 16]) -> uint8x16_t {
+    vandq_u8(members::<C>(load_chunk(chunk)), load_table(&WEIGHTS))
   }
 
   // Three rounds of pairwise sums bring eight weights into one byte, and the
   // bytes stay in the order of their lanes.
-  #[inline(always)]
-  fn mask_from_chunks<C: ClassSpec>(
-    a: uint8x16_t,
-    b: uint8x16_t,
-    c: uint8x16_t,
-    d: uint8x16_t,
-  ) -> u64 {
+
+  #[cfg_attr(debug_assertions, inline)]
+  #[cfg_attr(not(debug_assertions), inline(always))]
+  pub(crate) fn class_mask<C: ClassSpec>(block: &[u8; 64]) -> u64 {
+    let ([a, b, c, d], _) = block.as_chunks::<16>() else {
+      return 0; // not reached: 64 bytes are four quarters
+    };
     let ab = vpaddq_u8(weights::<C>(a), weights::<C>(b));
     let cd = vpaddq_u8(weights::<C>(c), weights::<C>(d));
     let sums = vpaddq_u8(ab, cd);
@@ -450,34 +363,11 @@ pub(crate) mod neon {
 
   #[cfg_attr(debug_assertions, inline)]
   #[cfg_attr(not(debug_assertions), inline(always))]
-  pub(crate) fn class_mask<C: ClassSpec>(block: &[u8; 64]) -> u64 {
-    let ([a, b, c, d], _) = block.as_chunks::<16>() else {
-      return 0; // not reached: 64 bytes are four quarters
-    };
-    mask_from_chunks::<C>(load_chunk(a), load_chunk(b), load_chunk(c), load_chunk(d))
-  }
-
-  #[cfg_attr(debug_assertions, inline)]
-  #[cfg_attr(not(debug_assertions), inline(always))]
-  pub(crate) fn class_masks<T: crate::ClassTriple>(block: &[u8; 64]) -> [u64; 3] {
-    let ([a, b, c, d], _) = block.as_chunks::<16>() else {
-      return [0; 3]; // not reached: 64 bytes are four quarters
-    };
-    let (a, b, c, d) = (load_chunk(a), load_chunk(b), load_chunk(c), load_chunk(d));
-    [
-      mask_from_chunks::<T::First>(a, b, c, d),
-      mask_from_chunks::<T::Second>(a, b, c, d),
-      mask_from_chunks::<T::Third>(a, b, c, d),
-    ]
-  }
-
-  #[cfg_attr(debug_assertions, inline)]
-  #[cfg_attr(not(debug_assertions), inline(always))]
   pub(crate) fn class_mask_32<C: ClassSpec>(block: &[u8; 32]) -> u32 {
     let ([a, b], _) = block.as_chunks::<16>() else {
       return 0; // not reached: 32 bytes are two halves
     };
-    let sums = vpaddq_u8(weights::<C>(load_chunk(a)), weights::<C>(load_chunk(b)));
+    let sums = vpaddq_u8(weights::<C>(a), weights::<C>(b));
     let sums = vpaddq_u8(sums, sums);
     vgetq_lane_u32::<0>(vreinterpretq_u32_u8(vpaddq_u8(sums, sums)))
   }
@@ -497,12 +387,6 @@ pub(crate) mod simd128 {
       return 0; // not reached: 64 bytes are two halves
     };
     u64::from(class_mask_32::<C>(low)) | u64::from(class_mask_32::<C>(high)) << 32
-  }
-
-  #[cfg_attr(debug_assertions, inline)]
-  #[cfg_attr(not(debug_assertions), inline(always))]
-  pub(crate) fn class_masks<T: crate::ClassTriple>(block: &[u8; 64]) -> [u64; 3] {
-    masks_by_chunk!(block, T, 16)
   }
 
   #[cfg_attr(debug_assertions, inline)]

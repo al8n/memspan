@@ -70,36 +70,6 @@ mod probe {
     };
   }
 
-  struct Bang;
-  impl ClassSpec for Bang {
-    const CLASS: Class = Class::new(b"!", &[]).unwrap();
-  }
-
-  struct High;
-  impl ClassSpec for High {
-    const CLASS: Class = Class::new(b"\xff", &[]).unwrap();
-  }
-
-  struct Triple<'a>(&'a [u8; 64]);
-  impl WithTier for Triple<'_> {
-    type Output = [u64; 3];
-
-    #[inline(always)]
-    fn call<S: Scanner>(self, scan: S) -> Self::Output {
-      scan.class_masks::<(Word, Bang, High)>(self.0)
-    }
-  }
-
-  struct Prefix(u64);
-  impl WithTier for Prefix {
-    type Output = u64;
-
-    #[inline(always)]
-    fn call<S: Scanner>(self, scan: S) -> Self::Output {
-      scan.prefix_xor(self.0)
-    }
-  }
-
   /// `len` copies of `byte`, in a heap allocation of exactly `len` bytes.
   #[cfg(not(memspan_canary_uninit))]
   fn run_of(byte: u8, len: usize) -> Box<[u8]> {
@@ -378,52 +348,6 @@ mod probe {
     }
   }
 
-  fn exact_hit(expected: Tier, what: &str) {
-    let hits = __tier_probe::snapshot();
-    for tier in Tier::ALL {
-      assert_eq!(
-        hits[tier as usize],
-        usize::from(tier == expected),
-        "{what}: expected {}, counted {}",
-        expected.name(),
-        tier.name()
-      );
-    }
-  }
-
-  fn triple_tier(kind: TierKind) -> Tier {
-    match kind {
-      TierKind::Scalar => Tier::Scalar,
-      TierKind::Sse2 if cfg!(memspan_disable_sse2) => Tier::Scalar,
-      TierKind::Sse2 => Tier::Sse2,
-      TierKind::Avx2 => Tier::Avx2,
-      TierKind::Avx512 => Tier::Avx512,
-      TierKind::Neon => Tier::Neon,
-      TierKind::Simd128 => Tier::Simd128,
-      _ => unreachable!("unknown tier"),
-    }
-  }
-
-  fn prefix_tier(kind: TierKind) -> Tier {
-    match kind {
-      TierKind::Avx512 => Tier::Avx512,
-      TierKind::Avx2 if cfg!(all(target_arch = "x86_64", target_feature = "pclmulqdq")) => {
-        Tier::Avx2
-      }
-      TierKind::Sse2
-        if cfg!(all(
-          target_arch = "x86_64",
-          target_feature = "pclmulqdq",
-          not(memspan_disable_sse2)
-        )) =>
-      {
-        Tier::Sse2
-      }
-      TierKind::Neon if cfg!(all(target_arch = "aarch64", target_feature = "aes")) => Tier::Neon,
-      _ => Tier::Scalar,
-    }
-  }
-
   /// The tier `MEMSPAN_EXPECT_TIER` names.
   fn expected() -> Tier {
     let Some(value) = std::env::var_os("MEMSPAN_EXPECT_TIER") else {
@@ -451,70 +375,6 @@ mod probe {
     let admits = admitted(expected);
     let mut total = [0usize; TIERS];
     let mut outside = Vec::new();
-
-    let baseline = short_baseline();
-    __tier_probe::reset();
-    assert_eq!(memspan::first_of_class_16::<Word>(&[b'.'; 16]), 16);
-    let hits = __tier_probe::snapshot();
-    for tier in Tier::ALL {
-      assert_eq!(
-        hits[tier as usize],
-        usize::from(tier == baseline),
-        "16-byte search at {}",
-        tier.name()
-      );
-    }
-
-    for len in [15, 16, 17, 31, 32, 63] {
-      let mut buf = [std::mem::MaybeUninit::uninit(); 63];
-      let mut room = memspan::ByteRoom::new(&mut buf);
-      __tier_probe::reset();
-      assert_eq!(room.push_until::<Word>(&[b'.'; 63][..len]), len);
-      let hits = __tier_probe::snapshot();
-      for tier in Tier::ALL {
-        let want = usize::from(tier == Tier::Scalar) + usize::from(tier == baseline) * (len / 16);
-        assert_eq!(
-          hits[tier as usize],
-          want,
-          "room len {len} at {}",
-          tier.name()
-        );
-      }
-    }
-
-    let mut block = [b'.'; 64];
-    block[0] = b'a';
-    block[16] = b'!';
-    block[63] = 0xff;
-    let kinds = [
-      TierKind::Scalar,
-      TierKind::Sse2,
-      TierKind::Avx2,
-      TierKind::Avx512,
-      TierKind::Neon,
-      TierKind::Simd128,
-    ];
-    let mut tiers = Vec::new();
-    for root in [
-      memspan::Tier::scalar(),
-      memspan::Tier::baseline(),
-      memspan::Tier::current(),
-    ] {
-      for kind in kinds {
-        let tier = root.at_most(kind);
-        if !tiers.contains(&tier) {
-          tiers.push(tier);
-        }
-      }
-    }
-    for tier in tiers {
-      __tier_probe::reset();
-      assert_eq!(tier.dispatch(Triple(&block)), [1, 1 << 16, 1 << 63]);
-      exact_hit(triple_tier(tier.kind()), "three class masks");
-      __tier_probe::reset();
-      assert_eq!(tier.dispatch(Prefix(5)), 3);
-      exact_hit(prefix_tier(tier.kind()), "prefix XOR");
-    }
 
     for len in [SHORT, LONG] {
       for &Scan { name, run } in SCANS {
@@ -645,5 +505,45 @@ mod probe {
       scalar_dispatch_hits[Tier::Scalar as usize] > 0,
       "Tier::scalar().dispatch entered no scalar kernel"
     );
+
+    let baseline = short_baseline();
+    __tier_probe::reset();
+    assert_eq!(memspan::first_of_class_16::<Word>(&[b'.'; 16]), 16);
+    let hits = __tier_probe::snapshot();
+    for tier in Tier::ALL {
+      assert_eq!(
+        hits[tier as usize],
+        usize::from(tier == baseline),
+        "16-byte search at {}",
+        tier.name()
+      );
+    }
+
+    let short_chunks = !cfg!(target_vendor = "apple")
+      && matches!(memspan::Tier::baseline().kind(), TierKind::Avx512);
+    for len in [0, 15, 16, 17, 31, 32, 47, 48, 63] {
+      let mut buf = [std::mem::MaybeUninit::uninit(); 63];
+      let mut room = memspan::ByteRoom::new(&mut buf);
+      __tier_probe::reset();
+      assert_eq!(room.push_until::<Word>(&[b'.'; 63][..len]), len);
+      let hits = __tier_probe::snapshot();
+      let chunks = if short_chunks { len / 16 } else { 0 };
+      // The AVX-512 scanner hands a 16..64 byte tail to its AVX2 kernels.
+      let tail = match expected {
+        _ if len - chunks * 16 < 16 => Tier::Scalar,
+        Tier::Avx512 => Tier::Avx2,
+        Tier::Sse2 if cfg!(memspan_disable_sse2) => Tier::Scalar,
+        tier => tier,
+      };
+      for tier in Tier::ALL {
+        let want = usize::from(tier == tail) + usize::from(tier == baseline) * chunks;
+        assert_eq!(
+          hits[tier as usize],
+          want,
+          "room len {len} at {}",
+          tier.name()
+        );
+      }
+    }
   }
 }
