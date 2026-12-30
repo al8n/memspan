@@ -124,6 +124,15 @@ jobs:
           bash ci/must_fail.sh "the probe of a misspelt probe cfg"
           'but this build lacks' 'so it counts nothing'
           -- bash ci/tier_probe.sh scalar cargo test --target x86_64-unknown-linux-gnu
+      - name: StrRoom rejects non-ASCII classes (MUST FAIL)
+        shell: bash
+        run: |
+          for kind in byte range; do
+            bash ci/must_fail.sh "StrRoom with a non-ASCII $kind" \
+              'E0080' 'StrRoom requires an ASCII class' \
+              -- cargo rustc --test rooms --target x86_64-unknown-linux-gnu -- \
+              --cfg "memspan_room_non_ascii=\"$kind\""
+          done
 
   # Static proof that every x86_64 tier set member is required and consistent
   # across `src/tier.rs`, `ci/cpu_tier.sh`, rustc's own feature implications
@@ -887,6 +896,13 @@ jobs:
               'running 1 test' \
               'WARNING: MemorySanitizer: use-of-uninitialized-value' \
               -- cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --test tier_probe || return 1
+            RUSTFLAGS="-Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memspan_tier_probe --cfg memspan_canary_uninit ${cfgs}" \
+            MEMSPAN_EXPECT_TIER="$tier" \
+              bash ci/must_fail.sh "the unwritten room byte under MSan" \
+              'reading the unwritten room byte' \
+              'WARNING: MemorySanitizer: use-of-uninitialized-value' \
+              -- cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --lib \
+              room::unwritten_room_byte -- --exact --nocapture || return 1
           }
 
           for tier in $TIERS; do
@@ -974,6 +990,17 @@ jobs:
           'running 1 test'
           'WARNING: MemorySanitizer: use-of-uninitialized-value'
           -- cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --test tier_probe
+      - name: A room counting one unwritten byte under MSan (MUST FAIL)
+        if: env.HOLDS_TIER == 'yes'
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memspan_tier_probe --cfg memspan_canary_uninit
+          MEMSPAN_EXPECT_TIER: avx512
+        run: >-
+          bash ci/must_fail.sh "the unwritten room byte under MSan"
+          'reading the unwritten room byte'
+          'WARNING: MemorySanitizer: use-of-uninitialized-value'
+          -- cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --lib
+          room::unwritten_room_byte -- --exact --nocapture
       - name: Keep the probe's counts, for `avx512-ran`
         if: env.HOLDS_TIER == 'yes'
         uses: actions/upload-artifact@v7

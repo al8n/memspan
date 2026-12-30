@@ -94,6 +94,7 @@ TIER_DIFF_TESTS=(
   alignment_differential
   block_mask
   ascii_str
+  rooms
 )
 
 run_one_tier() {

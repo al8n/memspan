@@ -129,6 +129,27 @@ assert_eq!(memspan::ascii_str(b"content-type"), Some("content-type"));
 assert_eq!(memspan::ascii_str("caf\u{e9}".as_bytes()), None);
 ```
 
+## Writing into spare capacity
+
+`ByteRoom` and `StrRoom` write into a caller's `&mut [MaybeUninit<u8>]`.
+`push` appends the whole input or leaves the room unchanged. `push_until`
+copies as much as fits before the first byte of a class. For `StrRoom`
+the class must be ASCII and only whole characters count. The scan may
+overwrite spare bytes.
+
+```rust
+use core::mem::MaybeUninit;
+use memspan::ByteRoom;
+
+let mut buf = [MaybeUninit::uninit(); 4];
+let mut room = ByteRoom::new(&mut buf);
+assert!(room.push(b"\xff\x00"));
+assert!(!room.push(b"abc"));
+let (bytes, spare) = room.into_parts();
+assert_eq!(bytes, b"\xff\x00");
+assert_eq!(spare.len(), 2);
+```
+
 ## Tiers
 
 The scans above run at `Tier::current()`. Under `std` that is the highest tier

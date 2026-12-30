@@ -1,3 +1,14 @@
+# 0.2.2 (unreleased)
+
+FEATURES
+
+1. Add `ByteRoom` and `StrRoom`: append directly into a caller's `&mut [MaybeUninit<u8>]`
+   - `push` appends a whole slice or leaves the room unchanged if it does not fit.
+   - `push_until` copies up to the first byte in a `ClassSpec` or the available capacity,
+     splitting out the initialized prefix and remaining spare slice via `into_parts`.
+   - `StrRoom` rejects non-ASCII classes at compile time and keeps whole UTF-8 characters on
+     both `push_until` and `truncate`.
+
 # 0.2.1 (December 24th, 2026)
 
 FEATURES

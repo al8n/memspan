@@ -1,0 +1,155 @@
+//! The initialized prefix and its boundary, through the public API.
+
+use std::mem::MaybeUninit;
+
+use memspan::{ByteRoom, Class, ClassSpec, StrRoom};
+
+struct Separator;
+
+impl ClassSpec for Separator {
+  const CLASS: Class = Class::new(b",\x7f", &[(0, 31)]).unwrap();
+}
+
+struct High;
+
+impl ClassSpec for High {
+  const CLASS: Class = Class::new(&[0xff], &[(0x80, 0xbf)]).unwrap();
+}
+
+#[test]
+fn an_empty_room_accepts_only_empty_input() {
+  let mut bytes = ByteRoom::new(&mut []);
+  assert!(bytes.is_empty());
+  assert!(bytes.push(b""));
+  assert!(!bytes.push(b"x"));
+  assert_eq!(bytes.push_until::<High>(b"x"), 0);
+  assert!(bytes.truncate(0));
+  assert!(!bytes.truncate(1));
+  let (written, spare) = bytes.into_parts();
+  assert!(written.is_empty() && spare.is_empty());
+
+  let mut text = StrRoom::new(&mut []);
+  assert!(text.is_empty());
+  assert!(text.push(""));
+  assert!(!text.push("é"));
+  assert_eq!(text.push_until::<Separator>("é"), 0);
+  assert!(text.truncate(0));
+  assert!(!text.truncate(1));
+  let (written, spare) = text.into_parts();
+  assert!(written.is_empty() && spare.is_empty());
+}
+
+#[test]
+fn bytes_accept_any_class_and_cannot_regrow_by_truncating() {
+  let mut buf = [MaybeUninit::uninit(); 6];
+  let mut room = ByteRoom::new(&mut buf);
+  assert!(room.push(b"\xff"));
+  assert_eq!(room.push_until::<High>(b"\xc3\xa9!"), 1);
+  assert_eq!(room.push_until::<High>(b"\xff"), 0);
+  assert_eq!(room.as_bytes(), b"\xff\xc3");
+  assert_eq!(room.spare(), 4);
+  assert!(!room.push(b"12345"));
+  assert_eq!(room.as_bytes(), b"\xff\xc3");
+  assert!(room.push(b"abcd"));
+  assert_eq!(room.len(), 6);
+  assert_eq!(room.spare(), 0);
+  assert!(room.truncate(6));
+  assert!(room.truncate(1));
+  assert!(!room.truncate(2));
+  assert!(!room.truncate(usize::MAX));
+  assert_eq!(room.as_bytes(), b"\xff");
+  assert_eq!(room.push_until::<High>(b"xy"), 2);
+  let (first, spare) = room.into_parts();
+  assert_eq!(spare.len(), 3);
+  let mut second = ByteRoom::new(spare);
+  assert_eq!(second.push_until::<High>(b"1234"), 3);
+  first[0] = b'!';
+  assert_eq!(first, b"!xy");
+  assert_eq!(second.as_bytes(), b"123");
+}
+
+#[test]
+fn only_whole_appends_and_character_boundaries_change_the_text() {
+  let mut buf = [MaybeUninit::uninit(); 9];
+  let mut room = StrRoom::new(&mut buf);
+  assert!(room.push("aé"));
+  assert!(!room.push("€🦀"));
+  assert_eq!(room.as_str(), "aé");
+  assert_eq!(room.spare(), 6);
+  assert!(room.push("🦀!?"));
+  assert!(!room.is_empty());
+  assert_eq!(room.len(), 9);
+  assert_eq!(room.spare(), 0);
+  assert!(room.truncate(9));
+  for invalid in [2, 4, 5, 6, 10, usize::MAX] {
+    assert!(!room.truncate(invalid));
+    assert_eq!(room.as_str(), "aé🦀!?");
+  }
+  assert!(room.truncate(3));
+  assert!(!room.truncate(7));
+  assert_eq!(room.push_until::<Separator>("€\nmore"), 3);
+  let (first, spare) = room.into_parts();
+  let mut second = StrRoom::new(spare);
+  assert_eq!(second.spare(), 3);
+  assert!(second.push("end"));
+  first.make_ascii_uppercase();
+  assert_eq!(first, "Aé€");
+  assert_eq!(second.as_str(), "end");
+}
+
+#[test]
+fn a_capacity_cut_inside_a_character_leaves_it_out() {
+  // Place 2-, 3- and 4-byte characters across scalar, vector and block ends.
+  for before in [0, 14, 30, 61, 62, 63, 64, 125, 126, 127, 128] {
+    let start = "a".repeat(before);
+    let input = format!("{start}é€🦀,more");
+    for (extra, whole) in [0, 0, 2, 2, 2, 5, 5, 5, 5, 9, 9].into_iter().enumerate() {
+      let mut buf = Box::<[u8]>::new_uninit_slice(before + extra + 1);
+      let mut room = StrRoom::new(&mut buf);
+      assert!(room.push("/"));
+      assert_eq!(room.push_until::<Separator>(&input), before + whole);
+      assert_eq!(room.spare(), extra - whole);
+      let want = format!("/{}", &input[..before + whole]);
+      assert_eq!(room.as_str(), want);
+      let (text, spare) = room.into_parts();
+      assert_eq!(text, want.as_str());
+      assert_eq!(spare.len(), extra - whole);
+    }
+  }
+}
+
+#[test]
+fn first_delimiter_in_every_lane_and_in_the_tail() {
+  for at in 0..=135 {
+    let mut input = [b'x'; 137];
+    input[at] = [b',', 0, 31, 127][at % 4];
+    input[136] = b',';
+    let text = std::str::from_utf8(&input).unwrap();
+    let mut buf = [MaybeUninit::uninit(); 138];
+    let mut room = StrRoom::new(&mut buf);
+    assert!(room.push("!"));
+    assert_eq!(room.push_until::<Separator>(text), at);
+    assert_eq!(room.as_str(), format!("!{}", "x".repeat(at)));
+    assert!(room.push("y"));
+    assert_eq!(room.as_str(), format!("!{}y", "x".repeat(at)));
+
+    input[at] = 0x80;
+    let mut bytes = ByteRoom::new(&mut buf);
+    assert_eq!(bytes.push_until::<High>(&input), at);
+    assert_eq!(bytes.as_bytes(), &input[..at]);
+  }
+}
+
+#[cfg(any(memspan_room_non_ascii = "byte", memspan_room_non_ascii = "range"))]
+#[test]
+fn a_non_ascii_class_must_fail_to_compile() {
+  struct NonAscii;
+  impl ClassSpec for NonAscii {
+    #[cfg(memspan_room_non_ascii = "byte")]
+    const CLASS: Class = Class::new(&[0xff], &[]).unwrap();
+    #[cfg(memspan_room_non_ascii = "range")]
+    const CLASS: Class = Class::new(&[], &[(0x7f, 0x80)]).unwrap();
+  }
+  let mut buf = [MaybeUninit::uninit(); 2];
+  StrRoom::new(&mut buf).push_until::<NonAscii>("Ā");
+}
