@@ -22,195 +22,34 @@ on:
 env:
   CARGO_TERM_COLOR: always
 
-# Matrix dimensions covered for Codecov to reflect the full SIMD tier
-# cascade:
+# Matrix dimensions covered for Codecov to reflect the full SIMD tier cascade:
 #
-# - aarch64 NEON (macOS): covers src/skip/neon.rs plus the NEON branch
-#   of the dispatcher.
-# - aarch64 scalar-forced: covers the scalar fallback branch of the
-#   dispatcher on aarch64 (reached only when `memspan_force_scalar` is
-#   set, since NEON is mandatory on Apple Silicon otherwise).
-# - x86_64 default (Linux): covers whichever top tier the runner CPU
-#   supports (`ci/cpu_tier.sh`: AVX-512 on Ice Lake-class runners, AVX2 on
-#   earlier runners).
-# - x86_64 AVX2-max: `--cfg memspan_disable_avx512` forces the AVX2
-#   dispatcher branch regardless of runner CPU.
-# - x86_64 SSE2-max: `--cfg memspan_disable_avx512 --cfg
-#   memspan_disable_avx2` forces the SSE2 dispatcher branch.
-# - x86_64 scalar-forced: `--cfg memspan_force_scalar` forces the scalar
-#   dispatcher branch on x86_64.
-# - x86_64 Windows: validates the MSVC toolchain compiles the
-#   intrinsic-heavy modules and reports coverage of their default runtime
-#   path.
+# - linux-aarch64 (ubuntu-24.04-arm): NEON + forced-scalar tiers cover
+#   src/skip/neon.rs and the scalar fallback on aarch64 without consuming scarce
+#   macOS runners (the crate has no macOS-specific code paths).
+# - linux-x86_64 (ubuntu-latest): default, AVX2-max, SSE2-max, forced-scalar,
+#   and deterministic Ice Lake AVX-512 under Intel SDE (`-icx`).
+# - windows-x86_64 (windows-latest): MSVC coverage of the default runtime path.
 #
-# Each platform excludes SIMD files it cannot compile (gated behind
-# `#[cfg(target_arch)]`), so each platform's number covers the code it
-# builds. After Codecov merges, every arch file is covered by its native
-# host.
-#
-# wasm32 simd128 (`src/skip/simd128.rs`, `src/needles/arch/wasm32.rs`)
-# is intentionally excluded from every entry: rustc cannot emit LLVM
-# coverage data for any wasm target on stable (rust-lang/rust#81684 —
-# `profiler_builtins` is not shipped for wasm), and `cargo-llvm-cov`
-# rejects `--target wasm32-*` for the same reason
-# (taiki-e/cargo-llvm-cov#221). The simd128 backend's correctness is
-# instead verified end-to-end by the `test-wasm-simd128` job in
-# `ci.yml`, which runs the test suite under wasmtime with
-# `+simd128`. Revisit when rust-lang/rust#81684 is resolved.
+# Each platform excludes SIMD files it cannot compile (`#[cfg(target_arch)]`).
+# wasm32 simd128 is verified by `test-wasm-simd128` in `ci.yml` because rustc
+# does not ship `profiler_builtins` for wasm targets.
 
 concurrency:
-  # A new run on a branch cancels the old one; every commit on a trunk keeps its own verdict.
-  #
-  # Both halves are load-bearing. The sha enters the group key ONLY on a trunk, so each
-  # trunk commit gets its own group; `cancel-in-progress: false` alone would not protect
-  # it, because a run queued into a group that already holds one in progress cancels
-  # whichever run was PENDING there regardless of that setting.
-  #
-  # The predicate names both `main` and `dev`: the trunk is `main` here, `dev` in pql and
-  # painty. One identical block across every workflow in every repo -- the recorded failure
-  # mode is a fix landing in one file and dying there. The unused name costs nothing.
-  #
-  # It keys on the REF, not on `github.event_name`. An event-keyed predicate leaves direct
-  # pushes uncancelled, which is how these repositories accumulated a seventy-deep queue.
-  group: ${{ github.workflow }}-${{ github.ref }}-${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.sha || '' }}
-  cancel-in-progress: ${{ !(github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') }}
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.head_ref || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
-  coverage:
-    name: coverage (${{ matrix.label }})
-    strategy:
-      matrix:
-        include:
-          # ---- aarch64 (macOS) ----
-          # `ignore_regex` excludes SIMD files this platform cannot run
-          # (would otherwise count as 0/N uncovered, dragging the
-          # per-platform number down). After Codecov merges, every arch
-          # file is covered by its native host.
-          - os: macos-latest
-            label: macos-aarch64
-            rustflags: ''
-            ignore_regex: '(benches/|src/skip/sse2\.rs|src/skip/avx2\.rs|src/skip/avx512\.rs|src/skip/simd128\.rs|src/needles/arch/x86\.rs|src/needles/arch/wasm32\.rs)'
-          - os: macos-latest
-            label: macos-aarch64-scalar
-            rustflags: '--cfg memspan_force_scalar'
-            ignore_regex: '(benches/|src/skip/sse2\.rs|src/skip/avx2\.rs|src/skip/avx512\.rs|src/skip/simd128\.rs|src/needles/arch/x86\.rs|src/needles/arch/wasm32\.rs)'
-
-          # ---- x86_64 (Linux) ----
-          # Hosted `ubuntu-latest` allocates a mix of CPUs (28 of 40 sampled
-          # Benchmarks jobs held the Ice Lake set; 12 did not), so
-          # `linux-x86_64` runs whichever top tier (`ci/cpu_tier.sh`) the
-          # runner provides. Deterministic AVX-512
-          # coverage is guaranteed by the separate `coverage-sde` job below,
-          # which executes the test binaries under Intel SDE `-icx`, an Ice
-          # Lake server whose CPUID satisfies the full 34-feature Ice Lake
-          # set.
-          - os: ubuntu-latest
-            label: linux-x86_64
-            rustflags: ''
-            ignore_regex: '(benches/|src/skip/neon\.rs|src/skip/simd128\.rs|src/needles/arch/wasm32\.rs)'
-          - os: ubuntu-latest
-            label: linux-x86_64-avx2-max
-            rustflags: '--cfg memspan_disable_avx512'
-            ignore_regex: '(benches/|src/skip/neon\.rs|src/skip/simd128\.rs|src/needles/arch/wasm32\.rs)'
-          - os: ubuntu-latest
-            label: linux-x86_64-sse2-max
-            rustflags: '--cfg memspan_disable_avx512 --cfg memspan_disable_avx2'
-            ignore_regex: '(benches/|src/skip/neon\.rs|src/skip/simd128\.rs|src/needles/arch/wasm32\.rs)'
-          - os: ubuntu-latest
-            label: linux-x86_64-scalar
-            rustflags: '--cfg memspan_force_scalar'
-            ignore_regex: '(benches/|src/skip/neon\.rs|src/skip/simd128\.rs|src/needles/arch/wasm32\.rs)'
-
-          # ---- x86_64 (Windows) ----
-          - os: windows-latest
-            label: windows-x86_64
-            rustflags: ''
-            ignore_regex: '(benches/|src/skip/neon\.rs|src/skip/simd128\.rs|src/needles/arch/wasm32\.rs)'
-    runs-on: ${{ matrix.os }}
-    env:
-      RUSTFLAGS: ${{ matrix.rustflags }}
-    steps:
-      - uses: actions/checkout@v7
-
-      - name: Install Rust + llvm-tools-preview
-        # `cargo-llvm-cov` requires the `llvm-tools-preview` rustup
-        # component for `llvm-profdata` / `llvm-cov`. `--no-self-update`
-        # is necessary because the windows environment cannot
-        # self-update rustup.exe.
-        shell: bash
-        run: |
-          rustup update stable --no-self-update
-          rustup default stable
-          rustup component add llvm-tools-preview
-
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-coverage-${{ matrix.label }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-coverage-${{ matrix.label }}-
-
-      - name: Install cargo-llvm-cov
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-llvm-cov
-
-      - name: Generate coverage
-        # `cargo-llvm-cov` is preferred over `cargo-tarpaulin` because
-        # llvm's source-based instrumentation reports coverage at the
-        # subexpression level (chained iterator calls, closing braces of
-        # match arms, etc.), whereas tarpaulin's line table omits many
-        # of those; a tarpaulin scalar function shows L230 covered but
-        # leaves L232/L234 (its `.iter()` / `.count()` continuations)
-        # unmentioned, which the merged Codecov report then attributes
-        # as misses against the AVX-512-SDE entry's more granular line
-        # table. Using llvm-cov uniformly across the matrix gives every
-        # entry the same line table, so any-hit merging works as
-        # intended.
-        shell: bash
-        run: |
-          mkdir -p coverage
-          cargo llvm-cov \
-            --all-features \
-            --tests \
-            --ignore-filename-regex '${{ matrix.ignore_regex }}' \
-            --cobertura \
-            --output-path coverage/cobertura.xml
-
-      - name: Upload coverage artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: coverage-${{ matrix.label }}
-          path: coverage/cobertura.xml
-
-  # Deterministic AVX-512 coverage on x86_64 Linux. Because hosted
-  # `ubuntu-latest` does not guarantee an AVX-512 runner (12 of 40 sampled
-  # Benchmarks jobs lacked AVX-512), running under Intel SDE `-icx` ensures
-  # `src/skip/avx512.rs` is always exercised. The emulated chip must hold the
-  # full Ice Lake set (`ci/cpu_tier.sh`): on a Skylake-SP or Cascade Lake chip
-  # (`-skx`, `-clx`), which lacks Ice Lake extensions, the dispatcher runs the
-  # AVX2 tier.
-  #
-  # We use `cargo-llvm-cov` here instead of `cargo-tarpaulin` because
-  # tarpaulin invokes test binaries directly via `std::process::Command`
-  # and ignores `CARGO_TARGET_<TRIPLE>_RUNNER` (xd009642/tarpaulin#1690,
-  # closed without implementation). `cargo-llvm-cov` shells out through
-  # `cargo test`, which honors the runner, so SDE intercepts CPUID and
-  # the AVX-512 dispatch branch executes.
-  #
-  # Output is cobertura XML so the existing `upload-codecov` job can
-  # ingest it the same way as the other matrix entries.
-  coverage-sde:
-    name: coverage (linux-x86_64-avx512-sde)
+  coverage-linux-x86_64:
+    name: coverage (linux-x86_64)
     runs-on: ubuntu-latest
+    env:
+      IGNORE_REGEX: '(benches/|src/skip/neon\.rs|src/skip/simd128\.rs|src/needles/arch/wasm32\.rs)'
     steps:
       - uses: actions/checkout@v7
 
       - name: Install Rust + llvm-tools-preview
+        shell: bash
         run: |
           rustup update stable --no-self-update
           rustup default stable
@@ -223,9 +62,9 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-coverage-sde-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-coverage-x86_64-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-coverage-sde-
+            ${{ runner.os }}-coverage-x86_64-
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
@@ -233,76 +72,212 @@ jobs:
           tool: cargo-llvm-cov
 
       - name: Install Intel SDE
-        # Kept in step with the identical block in `ci.yml`. No `sdeVersion:`
-        # on purpose — take the action's default.
-        #
-        # This job was green until 2026-07-14, when dependabot bumped the
-        # action 4.0 -> 5.0 (#6). v4.0 accepted `9.33.0`; v5.0 dropped it,
-        # accepting only 10.8.0 and 9.58.0, so the pinned input became invalid
-        # and every run since has failed with
-        # `SDE version '9.33.0' is not supported in this context.`
-        #
-        # `ci.yml` was fixed first and this copy was missed, so the coverage
-        # leg stayed red after the CI leg went green. Two workflows install SDE;
-        # a change to either belongs in both.
+        # Kept in step with `ci.yml`: no pinned `sdeVersion:` so the action's
+        # default tracks whichever SDE release its mirrors currently serve.
         uses: petarpetrovt/setup-sde@v6.0
         with:
           environmentVariableName: SDE_PATH
 
-      - name: Generate coverage under SDE (-icx, Ice Lake AVX-512)
-        # `cargo-llvm-cov` invokes the test binaries via `cargo test`,
-        # which honors `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER`.
-        # `--target x86_64-unknown-linux-gnu` is required to make cargo
-        # apply the runner config (it only kicks in when an explicit
-        # target triple is set).
+      - name: Generate coverage (default, avx2-max, sse2-max, scalar, avx512-sde)
         shell: bash
         run: |
+          set -euo pipefail
           mkdir -p coverage
-          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -icx --"
-          cargo llvm-cov \
-            --all-features \
-            --target x86_64-unknown-linux-gnu \
-            --ignore-filename-regex '(benches/|src/skip/neon\.rs|src/skip/simd128\.rs|src/needles/arch/wasm32\.rs)' \
-            --cobertura \
-            --output-path coverage/cobertura.xml
 
-      - name: Upload coverage artifact
-        uses: actions/upload-artifact@v7
+          run_tier() {
+            local label="$1"
+            local flags="$2"
+            echo "::group::coverage ${label}"
+            RUSTFLAGS="$flags" cargo llvm-cov \
+              --all-features \
+              --tests \
+              --ignore-filename-regex "$IGNORE_REGEX" \
+              --cobertura \
+              --output-path "coverage/${label}.xml"
+            echo "::endgroup::"
+          }
+
+          run_tier linux-x86_64 ""
+          run_tier linux-x86_64-avx2-max "--cfg memspan_disable_avx512"
+          run_tier linux-x86_64-sse2-max "--cfg memspan_disable_avx512 --cfg memspan_disable_avx2"
+          run_tier linux-x86_64-scalar "--cfg memspan_force_scalar"
+
+          echo "::group::coverage linux-x86_64-avx512-sde"
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUNNER="$SDE_PATH/sde64 -icx --" \
+            cargo llvm-cov \
+              --all-features \
+              --target x86_64-unknown-linux-gnu \
+              --ignore-filename-regex "$IGNORE_REGEX" \
+              --cobertura \
+              --output-path coverage/linux-x86_64-avx512-sde.xml
+          echo "::endgroup::"
+
+      - name: Upload linux-x86_64 to Codecov
+        uses: codecov/codecov-action@v7
         with:
-          name: coverage-linux-x86_64-avx512-sde
-          path: coverage/cobertura.xml
+          files: coverage/linux-x86_64.xml
+          flags: linux-x86_64
+          fail_ci_if_error: true
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
 
-  upload-codecov:
-    name: Upload merged coverage to Codecov
-    needs: [coverage, coverage-sde]
-    runs-on: ubuntu-latest
-    if: always()
-    strategy:
-      fail-fast: false
-      matrix:
-        label:
-          - macos-aarch64
-          - macos-aarch64-scalar
-          - linux-x86_64
-          - linux-x86_64-avx2-max
-          - linux-x86_64-sse2-max
-          - linux-x86_64-scalar
-          - linux-x86_64-avx512-sde
-          - windows-x86_64
+      - name: Upload linux-x86_64-avx2-max to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage/linux-x86_64-avx2-max.xml
+          flags: linux-x86_64-avx2-max
+          fail_ci_if_error: true
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload linux-x86_64-sse2-max to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage/linux-x86_64-sse2-max.xml
+          flags: linux-x86_64-sse2-max
+          fail_ci_if_error: true
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload linux-x86_64-scalar to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage/linux-x86_64-scalar.xml
+          flags: linux-x86_64-scalar
+          fail_ci_if_error: true
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload linux-x86_64-avx512-sde to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage/linux-x86_64-avx512-sde.xml
+          flags: linux-x86_64-avx512-sde
+          fail_ci_if_error: true
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  coverage-linux-aarch64:
+    name: coverage (linux-aarch64)
+    runs-on: ubuntu-24.04-arm
+    env:
+      IGNORE_REGEX: '(benches/|src/skip/sse2\.rs|src/skip/avx2\.rs|src/skip/avx512\.rs|src/skip/simd128\.rs|src/needles/arch/x86\.rs|src/needles/arch/wasm32\.rs)'
     steps:
       - uses: actions/checkout@v7
 
-      - name: Download ${{ matrix.label }} report
-        uses: actions/download-artifact@v8
-        with:
-          name: coverage-${{ matrix.label }}
-          path: coverage/
+      - name: Install Rust + llvm-tools-preview
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add llvm-tools-preview
 
-      - name: Upload ${{ matrix.label }} to Codecov
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-coverage-aarch64-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-coverage-aarch64-
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Generate coverage (neon, scalar)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p coverage
+
+          echo "::group::coverage linux-aarch64"
+          RUSTFLAGS="" cargo llvm-cov \
+            --all-features \
+            --tests \
+            --ignore-filename-regex "$IGNORE_REGEX" \
+            --cobertura \
+            --output-path coverage/linux-aarch64.xml
+          echo "::endgroup::"
+
+          echo "::group::coverage linux-aarch64-scalar"
+          RUSTFLAGS="--cfg memspan_force_scalar" cargo llvm-cov \
+            --all-features \
+            --tests \
+            --ignore-filename-regex "$IGNORE_REGEX" \
+            --cobertura \
+            --output-path coverage/linux-aarch64-scalar.xml
+          echo "::endgroup::"
+
+      - name: Upload linux-aarch64 to Codecov
         uses: codecov/codecov-action@v7
         with:
-          files: coverage/cobertura.xml
-          flags: ${{ matrix.label }}
+          files: coverage/linux-aarch64.xml
+          flags: linux-aarch64
+          fail_ci_if_error: true
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+      - name: Upload linux-aarch64-scalar to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage/linux-aarch64-scalar.xml
+          flags: linux-aarch64-scalar
+          fail_ci_if_error: true
+        env:
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
+
+  coverage-windows-x86_64:
+    name: coverage (windows-x86_64)
+    runs-on: windows-latest
+    env:
+      IGNORE_REGEX: '(benches/|src/skip/neon\.rs|src/skip/simd128\.rs|src/needles/arch/wasm32\.rs)'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Install Rust + llvm-tools-preview
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add llvm-tools-preview
+
+      - name: Cache cargo build and registry
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-coverage-windows-x86_64-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-coverage-windows-x86_64-
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-llvm-cov
+
+      - name: Generate coverage (windows-x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p coverage
+          cargo llvm-cov \
+            --all-features \
+            --tests \
+            --ignore-filename-regex "$IGNORE_REGEX" \
+            --cobertura \
+            --output-path coverage/windows-x86_64.xml
+
+      - name: Upload windows-x86_64 to Codecov
+        uses: codecov/codecov-action@v7
+        with:
+          files: coverage/windows-x86_64.xml
+          flags: windows-x86_64
           fail_ci_if_error: true
         env:
           CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
