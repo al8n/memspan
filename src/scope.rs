@@ -1891,7 +1891,7 @@ macro_rules! sse2_builtin_classes {
         // SAFETY: `Sse2Scanner` is only constructed inside `enter_sse2` after
         // `Tier::dispatch` proves `Kind::Sse2` (and `target_feature = "sse2"`
         // holds for the whole build); the callee carries `#[target_feature]`.
-        unsafe { sse2::$method(input) }
+        unsafe { sse2::$method::<0>(input) }
       }
     )+
   };
@@ -2160,7 +2160,7 @@ macro_rules! avx2_builtin_classes {
           // `Tier::dispatch` proves the x86-64-v3 set (`Tier`'s invariant);
           // those features hold for the process lifetime and the callee carries
           // `#[target_feature]` for them.
-          return unsafe { avx2::$method(input) };
+          return unsafe { avx2::$method::<0>(input) };
         }
         if cfg!(memspan_disable_sse2) {
           #[cfg(memspan_tier_probe)]
@@ -2171,7 +2171,7 @@ macro_rules! avx2_builtin_classes {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
         // SAFETY: `Avx2Scanner` proves the x86-64-v3 set, which includes SSE2,
         // and the callee carries `#[target_feature(enable = "sse2")]`.
-        unsafe { sse2::$method(input) }
+        unsafe { sse2::$method::<0>(input) }
       }
     )+
   };
@@ -2447,7 +2447,7 @@ macro_rules! avx512_builtin_classes {
           // after `Tier::dispatch` proves the Ice Lake set (`Tier`'s
           // invariant); those features hold for the process lifetime and the
           // callee carries `#[target_feature]` for them.
-          return unsafe { avx512::$method(input) };
+          return unsafe { avx512::$method::<0>(input) };
         }
         if input.len() >= 32 {
           #[cfg(memspan_tier_probe)]
@@ -2455,7 +2455,7 @@ macro_rules! avx512_builtin_classes {
           // SAFETY: `Avx512Scanner` proves the Ice Lake set, which is a
           // superset of x86-64-v3, and the callee carries `#[target_feature]`
           // for x86-64-v3.
-          return unsafe { avx2::$method(input) };
+          return unsafe { avx2::$method::<0>(input) };
         }
         if cfg!(memspan_disable_sse2) {
           #[cfg(memspan_tier_probe)]
@@ -2466,7 +2466,7 @@ macro_rules! avx512_builtin_classes {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
         // SAFETY: `Avx512Scanner` proves the Ice Lake set, which includes SSE2,
         // and the callee carries `#[target_feature(enable = "sse2")]`.
-        unsafe { sse2::$method(input) }
+        unsafe { sse2::$method::<0>(input) }
       }
     )+
   };
