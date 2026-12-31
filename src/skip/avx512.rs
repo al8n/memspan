@@ -101,9 +101,9 @@ const _: () = assert!(
   "AVX-512 TABLE_PROBE is pinned at 0 (see doc comment)."
 );
 
-/// Bytes classified scalar before the vector loop, kept at one chunk (`64`).
+/// Bytes classified scalar before the vector loop (`32`).
 ///
-/// See [`crate::skip::class_probe`]. Measured across all three AVX-512 model
+/// See [`crate::skip::class_probe`]. Measured across all four AVX-512 model
 /// families by `.github/workflows/probe-sweep.yml`,
 /// as ratios to a plain scalar `position` loop on `max(skip_ident, skip_ident_start)`:
 ///
@@ -114,21 +114,19 @@ const _: () = assert!(
 /// | 16    | 1.12              | **1.10–1.12**              | 1.14             | 0.92               |
 /// | 8     | 1.10              | 1.14                       | 1.13             | 0.83               |
 ///
-/// Zen 4 and both Intel Xeons select 32 while Zen 5 selects 16; because the
-/// measured AVX-512 model families do not agree on one narrower width, this
-/// backend keeps `CHUNK` (64).
-const CLASS_PROBE: usize = super::class_probe(CHUNK, CHUNK);
+/// Width `32` beats `64` on every measured AVX-512 family and lets 64-byte
+/// slices execute AVX-512 instead of finishing entirely in the scalar probe.
+const CLASS_PROBE: usize = super::class_probe(32, CHUNK);
 
 // The safety bound holds in every build, sweep legs included: the kernels slice
 // `&input[..CLASS_PROBE]` behind a `len >= CHUNK` guard. The second assertion
-// pins the shipped width `CHUNK`; a sweep leg deliberately changes the width
+// pins the shipped width `32`; a sweep leg deliberately changes the width
 // via `super::CLASS_PROBE_OVERRIDE`.
 const _: () = assert!(CLASS_PROBE > 0 && CLASS_PROBE <= CHUNK);
 
 const _: () = assert!(
-  super::CLASS_PROBE_OVERRIDE != 0 || CLASS_PROBE == CHUNK,
-  "AVX-512 keeps CLASS_PROBE == CHUNK because Zen 4 / Intel (32) and Zen 5 \
-   (16) disagreed in probe-sweep run 50624543490 (probe-sweeps.md)."
+  super::CLASS_PROBE_OVERRIDE != 0 || CLASS_PROBE == 32,
+  "AVX-512 pins CLASS_PROBE == 32 (see doc comment)."
 );
 
 /// Range check [lo, hi] for AVX-512BW (2 ops, same cost as NEON).
