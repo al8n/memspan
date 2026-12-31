@@ -1,4 +1,4 @@
-//! `Scanner::class_mask` and `class_mask_32` against a plain loop, for a class
+//! Class masks and the 16-byte search against plain loops, for a class
 //! of each kind the kernels tell apart: compares, nibble tables, and the second
 //! form of those tables.
 //!
@@ -88,29 +88,98 @@ fn oracle(block: &[u8; 64]) -> [u64; 6] {
   masks
 }
 
+/// A single-byte delimiter class.
+struct Backslash;
+
+impl ClassSpec for Backslash {
+  const CLASS: Class = match Class::new(b"\\", &[]) {
+    Some(class) => class,
+    None => panic!("no range, so none has lo > hi"),
+  };
+}
+
+struct RoomsIn<'a> {
+  input: &'a [u8],
+  text: &'a str,
+  capacity: usize,
+  want_nine: usize,
+  want_backslash: usize,
+  want_delim: usize,
+}
+
+impl WithTier for RoomsIn<'_> {
+  type Output = ();
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) {
+    let mut buf = Box::<[u8]>::new_uninit_slice(self.capacity);
+
+    let mut bytes = ByteRoom::new(&mut buf);
+    assert_eq!(
+      bytes.push_until_in::<NineRows, _>(scan, self.input),
+      self.want_nine
+    );
+    assert_eq!(bytes.as_bytes(), &self.input[..self.want_nine]);
+
+    let mut bytes = ByteRoom::new(&mut buf);
+    assert_eq!(
+      bytes.push_until_in::<Backslash, _>(scan, self.input),
+      self.want_backslash
+    );
+    assert_eq!(bytes.as_bytes(), &self.input[..self.want_backslash]);
+
+    let mut text = StrRoom::new(&mut buf);
+    assert_eq!(
+      text.push_until_in::<Delimiter, _>(scan, self.text),
+      self.want_delim
+    );
+    let (written, spare) = text.into_parts();
+    assert_eq!(written, &self.text[..self.want_delim]);
+    assert_eq!(spare.len(), self.capacity - self.want_delim);
+  }
+}
+
 /// The prefix before a match, subject to a byte limit. Use characters for
 /// the text oracle so the limit can fall partway through a UTF-8 encoding.
 fn rooms(input: &[u8], capacity: usize) {
   let mut buf = Box::<[u8]>::new_uninit_slice(capacity);
   let mut bytes = ByteRoom::new(&mut buf);
-  let n = input
+  let want_nine = input
     .iter()
     .take(capacity)
     .take_while(|&&byte| !in_nine_rows(byte))
     .count();
-  assert_eq!(bytes.push_until::<NineRows>(input), n);
-  assert_eq!(bytes.as_bytes(), &input[..n]);
+  assert_eq!(bytes.push_until::<NineRows>(input), want_nine);
+  assert_eq!(bytes.as_bytes(), &input[..want_nine]);
 
-  let input = String::from_utf8_lossy(input);
+  let want_backslash = input
+    .iter()
+    .take(capacity)
+    .take_while(|&&byte| byte != b'\\')
+    .count();
+  let mut bytes = ByteRoom::new(&mut buf);
+  assert_eq!(bytes.push_until::<Backslash>(input), want_backslash);
+  assert_eq!(bytes.as_bytes(), &input[..want_backslash]);
+
+  let text_input = String::from_utf8_lossy(input);
   let mut text = StrRoom::new(&mut buf);
-  let n = input
+  let want_delim = text_input
     .char_indices()
     .find(|&(i, c)| i + c.len_utf8() > capacity || matches!(c, ':' | '\r' | '\n'))
-    .map_or(input.len(), |(i, _)| i);
-  assert_eq!(text.push_until::<Delimiter>(&input), n);
+    .map_or(text_input.len(), |(i, _)| i);
+  assert_eq!(text.push_until::<Delimiter>(&text_input), want_delim);
   let (written, spare) = text.into_parts();
-  assert_eq!(written, &input[..n]);
-  assert_eq!(spare.len(), capacity - n);
+  assert_eq!(written, &text_input[..want_delim]);
+  assert_eq!(spare.len(), capacity - want_delim);
+
+  memspan::dispatch(RoomsIn {
+    input,
+    text: &text_input,
+    capacity,
+    want_nine,
+    want_backslash,
+    want_delim,
+  });
 }
 
 fuzz_target!(|data: &[u8]| {
@@ -119,6 +188,9 @@ fuzz_target!(|data: &[u8]| {
     *slot = byte;
   }
   assert_eq!(memspan::dispatch(Masks(&block)), oracle(&block));
+  let first = block.first_chunk::<16>().unwrap();
+  let want_first = first.iter().position(|&b| in_nine_rows(b)).unwrap_or(16);
+  assert_eq!(memspan::first_of_class_16::<NineRows>(first), want_first);
   if let Some((&capacity, input)) = data.split_first() {
     rooms(input, usize::from(capacity));
   }
