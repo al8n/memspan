@@ -192,37 +192,37 @@ jobs:
             isolate: --cfg memspan_disable_avx512
           - tier: avx512
             slot: 1
-            default_probe: 64
+            default_probe: 32
             probes: "64,32,16,8"
             required_measurement: false
             isolate: ""
           - tier: avx512
             slot: 2
-            default_probe: 64
+            default_probe: 32
             probes: "64,32,16,8"
             required_measurement: false
             isolate: ""
           - tier: avx512
             slot: 3
-            default_probe: 64
+            default_probe: 32
             probes: "64,32,16,8"
             required_measurement: false
             isolate: ""
           - tier: avx512
             slot: 4
-            default_probe: 64
+            default_probe: 32
             probes: "64,32,16,8"
             required_measurement: false
             isolate: ""
           - tier: avx512
             slot: 5
-            default_probe: 64
+            default_probe: 32
             probes: "64,32,16,8"
             required_measurement: false
             isolate: ""
           - tier: avx512
             slot: 6
-            default_probe: 64
+            default_probe: 32
             probes: "64,32,16,8"
             required_measurement: false
             isolate: ""
