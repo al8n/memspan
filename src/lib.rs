@@ -24,7 +24,7 @@ mod tier;
 pub use tier::{Tier, TierKind};
 
 mod scope;
-pub use scope::{Scanner, WithTier, dispatch};
+pub use scope::{Scanner, WithTier, dispatch, first_of_class_16};
 
 mod class;
 pub use class::{Class, ClassSpec};

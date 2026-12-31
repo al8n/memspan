@@ -7,9 +7,10 @@ use crate::{ClassSpec, Scanner, WithTier, class::table::ClassTable, dispatch};
 /// A buffer that lends out just the bytes written so far.
 ///
 /// [`push`](Self::push) appends a whole slice or nothing.
-/// [`push_until`](Self::push_until) stops at a byte of a given class or
-/// when the buffer is full. Both write into the caller's storage directly.
-/// Keep nothing in the spare part of the buffer, which a scan may overwrite.
+/// [`push_until`](Self::push_until) and [`push_until_in`](Self::push_until_in)
+/// stop at a byte of a given class or when the buffer is full. All write into
+/// the caller's storage directly. Keep nothing in the spare part of the buffer,
+/// which a scan may overwrite.
 ///
 /// For UTF-8, see [`StrRoom`].
 pub struct ByteRoom<'b> {
@@ -65,6 +66,14 @@ impl<'b> ByteRoom<'b> {
     n
   }
 
+  /// [`push_until`](Self::push_until) inside a region, at the tier of `scan`.
+  #[inline(always)]
+  pub fn push_until_in<C: ClassSpec, S: Scanner>(&mut self, scan: S, bytes: &[u8]) -> usize {
+    let n = self.copy_until_in::<C, S>(scan, bytes);
+    self.len += n;
+    n
+  }
+
   // Write first, leaving the caller to count only whole bytes or characters.
   #[inline]
   fn copy_until<C: ClassSpec>(&mut self, bytes: &[u8]) -> usize {
@@ -76,6 +85,19 @@ impl<'b> ByteRoom<'b> {
       dst,
       class: PhantomData,
     })
+  }
+
+  #[inline(always)]
+  fn copy_until_in<C: ClassSpec, S: Scanner>(&mut self, scan: S, bytes: &[u8]) -> usize {
+    let Some(dst) = self.buf.get_mut(self.len..) else {
+      return 0;
+    };
+    CopyUntil::<C> {
+      bytes,
+      dst,
+      class: PhantomData,
+    }
+    .call(scan)
   }
 
   /// Keeps the first `len` bytes. Returns `false` without changing anything
@@ -181,6 +203,15 @@ impl<'b> StrRoom<'b> {
     n
   }
 
+  /// [`push_until`](Self::push_until) inside a region, at the tier of `scan`.
+  #[inline(always)]
+  pub fn push_until_in<C: ClassSpec, S: Scanner>(&mut self, scan: S, text: &str) -> usize {
+    const { assert!(C::TABLE.ascii_only, "StrRoom requires an ASCII class") };
+    let n = text.floor_char_boundary(self.0.copy_until_in::<C, S>(scan, text.as_bytes()));
+    self.0.len += n;
+    n
+  }
+
   /// Keeps the first `len` bytes. Returns `false` without changing anything
   /// if `len` lies beyond the text or inside a character.
   #[inline]
@@ -218,22 +249,176 @@ impl<C: ClassSpec> WithTier for CopyUntil<'_, C> {
   #[inline(always)]
   fn call<S: Scanner>(self, scan: S) -> usize {
     let n = self.bytes.len().min(self.dst.len());
-    let (blocks, tail) = self.bytes[..n].as_chunks::<64>();
-    let (slots, rest) = self.dst[..n].as_chunks_mut::<64>();
-    let mut copied = 0;
-    for (block, slot) in blocks.iter().zip(slots) {
-      // A full store need not wait for the mask. Only the prefix before
-      // its first set bit counts, even if the store reaches into the spare.
-      let mask = scan.class_mask::<C>(block);
-      slot.write_copy_of_slice(block);
-      if mask != 0 {
-        return copied + mask.trailing_zeros() as usize;
-      }
-      copied += 64;
+    if n == 0 {
+      return 0;
     }
-    rest.write_copy_of_slice(tail);
-    let end = scan.skip_until_class::<C>(tail).unwrap_or(tail.len());
-    copied + end.min(tail.len())
+    let (Some(src), Some(dst)) = (self.bytes.get(..n), self.dst.get_mut(..n)) else {
+      return 0;
+    };
+
+    // Every store writes a fixed-size chunk before returning the match index,
+    // so the caller's length never counts an unwritten byte.
+    if n >= 32 {
+      let (Some((first_src, rest_src)), Some((first_dst, rest_dst))) = (
+        src.split_first_chunk::<32>(),
+        dst.split_first_chunk_mut::<32>(),
+      ) else {
+        return 0;
+      };
+      let mask = scan.class_mask_32::<C>(first_src);
+      first_dst.write_copy_of_slice(first_src);
+      if mask != 0 {
+        return mask.trailing_zeros() as usize;
+      }
+
+      let mut copied = 32;
+      let (blocks, mut tail_src) = rest_src.as_chunks::<64>();
+      let (slots, tail_dst) = rest_dst.as_chunks_mut::<64>();
+      for (block, slot) in blocks.iter().zip(slots) {
+        let mask = scan.class_mask::<C>(block);
+        slot.write_copy_of_slice(block);
+        if mask != 0 {
+          return copied + mask.trailing_zeros() as usize;
+        }
+        copied += 64;
+      }
+
+      if let (Some((mid_src, rem_src)), Some((mid_dst, _))) = (
+        tail_src.split_first_chunk::<32>(),
+        tail_dst.split_first_chunk_mut::<32>(),
+      ) {
+        let mask = scan.class_mask_32::<C>(mid_src);
+        mid_dst.write_copy_of_slice(mid_src);
+        if mask != 0 {
+          return copied + mask.trailing_zeros() as usize;
+        }
+        copied += 32;
+        tail_src = rem_src;
+      }
+
+      if !tail_src.is_empty() {
+        let (Some(last_src), Some(last_dst)) = (src.last_chunk::<32>(), dst.last_chunk_mut::<32>())
+        else {
+          return copied;
+        };
+        let mask = scan.class_mask_32::<C>(last_src);
+        last_dst.write_copy_of_slice(last_src);
+        if mask != 0 {
+          // Every byte before the overlapping tail already had no match, so
+          // the first set bit here is still the first match overall.
+          return (n - 32) + mask.trailing_zeros() as usize;
+        }
+      }
+      return n;
+    }
+
+    if n >= 16 {
+      let (Some(first_src), Some(first_dst)) =
+        (src.first_chunk::<16>(), dst.first_chunk_mut::<16>())
+      else {
+        return 0;
+      };
+      first_dst.write_copy_of_slice(first_src);
+      let first = crate::first_of_class_16::<C>(first_src);
+      if first < 16 || n == 16 {
+        return first;
+      }
+      let (Some(last_src), Some(last_dst)) = (src.last_chunk::<16>(), dst.last_chunk_mut::<16>())
+      else {
+        return 16;
+      };
+      last_dst.write_copy_of_slice(last_src);
+      let last = crate::first_of_class_16::<C>(last_src);
+      if last < 16 {
+        return (n - 16) + last;
+      }
+      return n;
+    }
+
+    if n >= 8 {
+      let (Some(&first_src), Some(&last_src)) = (src.first_chunk::<8>(), src.last_chunk::<8>())
+      else {
+        return 0;
+      };
+      let Some(first_dst) = dst.first_chunk_mut::<8>() else {
+        return 0;
+      };
+      first_dst.write_copy_of_slice(&first_src);
+      let Some(last_dst) = dst.last_chunk_mut::<8>() else {
+        return 0;
+      };
+      last_dst.write_copy_of_slice(&last_src);
+      let mut block = [0u8; 16];
+      if let ([low, high], _) = block.as_chunks_mut::<8>() {
+        *low = first_src;
+        *high = last_src;
+      }
+      let lane = crate::first_of_class_16::<C>(&block);
+      return if lane < 8 {
+        lane
+      } else if lane < 16 {
+        (n - 8) + (lane - 8)
+      } else {
+        n
+      };
+    }
+
+    if n >= 4 {
+      let (Some(&first_src), Some(&last_src)) = (src.first_chunk::<4>(), src.last_chunk::<4>())
+      else {
+        return 0;
+      };
+      let Some(first_dst) = dst.first_chunk_mut::<4>() else {
+        return 0;
+      };
+      first_dst.write_copy_of_slice(&first_src);
+      let Some(last_dst) = dst.last_chunk_mut::<4>() else {
+        return 0;
+      };
+      last_dst.write_copy_of_slice(&last_src);
+      let mut block = [0u8; 16];
+      if let ([a, b, c, d], _) = block.as_chunks_mut::<4>() {
+        *a = first_src;
+        *b = last_src;
+        *c = first_src;
+        *d = last_src;
+      }
+      let lane = crate::first_of_class_16::<C>(&block);
+      return if lane < 4 {
+        lane
+      } else if lane < 8 {
+        (n - 4) + (lane - 4)
+      } else {
+        n
+      };
+    }
+
+    let mid = n / 2;
+    let last = n - 1;
+    let (Some(&b0), Some(&b1), Some(&b2)) = (src.first(), src.get(mid), src.last()) else {
+      return 0;
+    };
+    let Some(slot) = dst.first_mut() else {
+      return 0;
+    };
+    slot.write(b0);
+    let Some(slot) = dst.get_mut(mid) else {
+      return 0;
+    };
+    slot.write(b1);
+    let Some(slot) = dst.last_mut() else {
+      return 0;
+    };
+    slot.write(b2);
+    let mut block = [b0; 16];
+    block[1] = b1;
+    block[2] = b2;
+    match crate::first_of_class_16::<C>(&block) {
+      0 => 0,
+      1 => mid,
+      2 => last,
+      _ => n,
+    }
   }
 }
 
