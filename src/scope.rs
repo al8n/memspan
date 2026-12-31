@@ -589,7 +589,7 @@ fn cold_sse2_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize>
 #[inline]
 #[target_feature(enable = "sse2")]
 fn cold_sse2_skip_while<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
-  sse2::skip_while(input, needles)
+  sse2::skip_while::<false, _>(input, needles)
 }
 
 #[cfg(all(
@@ -964,7 +964,7 @@ fn cold_avx2_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize>
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn cold_avx2_skip_while<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
-  avx2::skip_while(input, needles)
+  avx2::skip_while::<false, _>(input, needles)
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -1492,7 +1492,7 @@ fn cold_avx512_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
   enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
 )]
 fn cold_avx512_skip_while<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
-  avx512::skip_while(input, needles)
+  avx512::skip_while::<false, _>(input, needles)
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -2835,7 +2835,7 @@ impl Scanner for tokens::NeonScanner {
     }
     #[cfg(memspan_tier_probe)]
     crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
-    neon::skip_while(input, needles)
+    neon::skip_while::<false, _>(input, needles)
   }
 
   neon_builtin_classes!(

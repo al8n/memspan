@@ -1421,7 +1421,7 @@ where
 #[cfg_attr(debug_assertions, inline)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg(target_feature = "neon")]
-pub(crate) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
+pub(crate) fn skip_while<const HEAD_PROBED: bool, Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
@@ -1438,45 +1438,87 @@ where
   } else {
     SHORT_NEEDLE_PROBE
   };
-  if probe != 0 {
-    let Some(head) = input.get(..probe) else {
+  let pre_probed = if HEAD_PROBED && super::NEEDLE_PROBE_OVERRIDE.is_none() {
+    8usize
+  } else {
+    0usize
+  };
+  if probe > pre_probed {
+    let Some(head) = input.get(pre_probed..probe) else {
       return super::cold_prefix_len(input, &needles);
     };
     let first_chunk_len = needles.prefix_len(head);
-    if first_chunk_len != probe {
-      return first_chunk_len;
+    if first_chunk_len != probe - pre_probed {
+      return pre_probed + first_chunk_len;
     }
   }
 
+  let (base_off, scan) = if probe == NEON_CHUNK_SIZE {
+    if len == NEON_CHUNK_SIZE {
+      return len;
+    }
+    if len <= 2 * NEON_CHUNK_SIZE {
+      let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+        return super::cold_prefix_len(input, &needles);
+      };
+      let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(last)));
+      return if miss != 0 {
+        (len - NEON_CHUNK_SIZE) + (miss.trailing_zeros() / 4) as usize
+      } else {
+        len
+      };
+    }
+    (0usize, input)
+  } else if probe > 0 {
+    if len < NEON_CHUNK_SIZE + probe {
+      let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
+        return super::cold_prefix_len(input, &needles);
+      };
+      let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(last)));
+      return if miss != 0 {
+        (len - NEON_CHUNK_SIZE) + (miss.trailing_zeros() / 4) as usize
+      } else {
+        len
+      };
+    }
+    let Some(body) = input.get(probe..) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    (probe, body)
+  } else {
+    (0usize, input)
+  };
+  let scan_len = scan.len();
   if probe != NEON_CHUNK_SIZE {
-    let Some(first) = input.first_chunk::<NEON_CHUNK_SIZE>() else {
+    let Some(first) = scan.first_chunk::<NEON_CHUNK_SIZE>() else {
       return super::cold_prefix_len(input, &needles);
     };
     let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(first)));
     if miss != 0 {
-      return (miss.trailing_zeros() / 4) as usize;
+      return base_off + (miss.trailing_zeros() / 4) as usize;
     }
-  }
-  if len == NEON_CHUNK_SIZE {
-    return len;
-  }
-  if len <= 2 * NEON_CHUNK_SIZE {
-    let Some(last) = input.last_chunk::<NEON_CHUNK_SIZE>() else {
-      return super::cold_prefix_len(input, &needles);
-    };
-    let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(last)));
-    return if miss != 0 {
-      (len - NEON_CHUNK_SIZE) + (miss.trailing_zeros() / 4) as usize
-    } else {
-      len
-    };
+    if scan_len == NEON_CHUNK_SIZE {
+      return len;
+    }
+    if scan_len <= 2 * NEON_CHUNK_SIZE {
+      let Some(last) = scan.last_chunk::<NEON_CHUNK_SIZE>() else {
+        return super::cold_prefix_len(input, &needles);
+      };
+      let miss = !nibble_mask(eq_any_mask_neon(set, load_chunk(last)));
+      return if miss != 0 {
+        (len - NEON_CHUNK_SIZE) + (miss.trailing_zeros() / 4) as usize
+      } else {
+        len
+      };
+    }
   }
 
   let base_addr = input.as_ptr().addr();
+  let scan_addr = scan.as_ptr().addr();
   // Above 8 underlying needles, each chunk runs a linear compare chain; scan
   // one chunk at a time so early exits do not pay extra full reductions.
   if set.bytes().len() > 8 {
-    let Some(rem) = input.get(NEON_CHUNK_SIZE..) else {
+    let Some(rem) = scan.get(NEON_CHUNK_SIZE..) else {
       return super::cold_prefix_len(input, &needles);
     };
     let (chunks, tail) = rem.as_chunks::<NEON_CHUNK_SIZE>();
@@ -1498,8 +1540,8 @@ where
     return len;
   }
 
-  let align_off = NEON_CHUNK_SIZE - (base_addr & (NEON_CHUNK_SIZE - 1));
-  let Some(aligned) = input.get(align_off..) else {
+  let align_off = NEON_CHUNK_SIZE - (scan_addr & (NEON_CHUNK_SIZE - 1));
+  let Some(aligned) = scan.get(align_off..) else {
     return super::cold_prefix_len(input, &needles);
   };
   let (chunks, tail) = aligned.as_chunks::<NEON_CHUNK_SIZE>();

@@ -1192,7 +1192,7 @@ where
 #[target_feature(
   enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
 )]
-pub(crate) fn skip_while<Nd>(input: &[u8], needles: Nd) -> usize
+pub(crate) fn skip_while<const HEAD_PROBED: bool, Nd>(input: &[u8], needles: Nd) -> usize
 where
   Nd: Needles,
 {
@@ -1208,45 +1208,87 @@ where
   } else {
     SHORT_NEEDLE_PROBE
   };
-  if probe != 0 {
-    let Some(head) = input.get(..probe) else {
+  let pre_probed = if HEAD_PROBED && super::NEEDLE_PROBE_OVERRIDE.is_none() {
+    8usize
+  } else {
+    0usize
+  };
+  if probe > pre_probed {
+    let Some(head) = input.get(pre_probed..probe) else {
       return super::cold_prefix_len(input, &needles);
     };
     let first = needles.prefix_len(head);
-    if first != probe {
-      return first;
+    if first != probe - pre_probed {
+      return pre_probed + first;
     }
   }
 
+  let (base_off, scan) = if probe == CHUNK {
+    if len == CHUNK {
+      return len;
+    }
+    if len <= 2 * CHUNK {
+      let Some(last) = input.last_chunk::<CHUNK>() else {
+        return super::cold_prefix_len(input, &needles);
+      };
+      let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
+      return if bits != !0u64 {
+        (len - CHUNK) + (!bits).trailing_zeros() as usize
+      } else {
+        len
+      };
+    }
+    (0usize, input)
+  } else if probe > 0 {
+    if len < CHUNK + probe {
+      let Some(last) = input.last_chunk::<CHUNK>() else {
+        return super::cold_prefix_len(input, &needles);
+      };
+      let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
+      return if bits != !0u64 {
+        (len - CHUNK) + (!bits).trailing_zeros() as usize
+      } else {
+        len
+      };
+    }
+    let Some(body) = input.get(probe..) else {
+      return super::cold_prefix_len(input, &needles);
+    };
+    (probe, body)
+  } else {
+    (0usize, input)
+  };
+  let scan_len = scan.len();
   if probe != CHUNK {
-    let Some(first) = input.first_chunk::<CHUNK>() else {
+    let Some(first) = scan.first_chunk::<CHUNK>() else {
       return super::cold_prefix_len(input, &needles);
     };
     let bits = eq_any_mask_avx512(avx512, set, load_chunk(first));
     if bits != !0u64 {
-      return (!bits).trailing_zeros() as usize;
+      return base_off + (!bits).trailing_zeros() as usize;
     }
-  }
-  if len == CHUNK {
-    return len;
-  }
-  if len <= 2 * CHUNK {
-    let Some(last) = input.last_chunk::<CHUNK>() else {
-      return super::cold_prefix_len(input, &needles);
-    };
-    let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
-    return if bits != !0u64 {
-      (len - CHUNK) + (!bits).trailing_zeros() as usize
-    } else {
-      len
-    };
+    if scan_len == CHUNK {
+      return len;
+    }
+    if scan_len <= 2 * CHUNK {
+      let Some(last) = scan.last_chunk::<CHUNK>() else {
+        return super::cold_prefix_len(input, &needles);
+      };
+      let bits = eq_any_mask_avx512(avx512, set, load_chunk(last));
+      return if bits != !0u64 {
+        (len - CHUNK) + (!bits).trailing_zeros() as usize
+      } else {
+        len
+      };
+    }
   }
 
   let base_addr = input.as_ptr().addr();
+  let scan_addr = scan.as_ptr().addr();
   // Above 8 underlying needles, each chunk runs a linear compare chain; scan
   // one chunk at a time so early exits do not pay extra full reductions.
   if set.bytes().len() > 8 {
-    let Some(rem) = input.get(CHUNK..) else {
+    let Some(rem) = scan.get(CHUNK..) else {
       return super::cold_prefix_len(input, &needles);
     };
     let (chunks, tail) = rem.as_chunks::<CHUNK>();
@@ -1268,8 +1310,8 @@ where
     return len;
   }
 
-  let align_off = CHUNK - (base_addr & (CHUNK - 1));
-  let Some(aligned) = input.get(align_off..) else {
+  let align_off = CHUNK - (scan_addr & (CHUNK - 1));
+  let Some(aligned) = scan.get(align_off..) else {
     return super::cold_prefix_len(input, &needles);
   };
   let (chunks, tail) = aligned.as_chunks::<CHUNK>();

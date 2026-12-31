@@ -636,7 +636,7 @@ fn dispatch_skip_while_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd) ->
       // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof (`Proven`),
       // and that tier proves the Ice Lake set, the features this kernel is
       // compiled with (`Tier`'s invariant).
-      return unsafe { avx512::skip_while(input, needles) };
+      return unsafe { avx512::skip_while::<true, _>(input, needles) };
     }
     if p.avx2() && input.len() >= 32 {
       #[cfg(memspan_tier_probe)]
@@ -644,7 +644,7 @@ fn dispatch_skip_while_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd) ->
       // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's proof,
       // and both prove the x86-64-v3 set, the features this kernel is compiled
       // with (`Tier`'s invariant).
-      return unsafe { avx2::skip_while(input, needles) };
+      return unsafe { avx2::skip_while::<true, _>(input, needles) };
     }
   }
   // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
@@ -669,13 +669,13 @@ fn dispatch_skip_while_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd) ->
       // this kernel is compiled with (`Tier`'s invariant). `cold_run` runs this
       // closure once, at once, on this thread, so that still holds when it
       // runs. `ColdNeedles` only forwards: the kernel reads the same set.
-      unsafe { sse2::skip_while(input, crate::needles::ColdNeedles(needles)) }
+      unsafe { sse2::skip_while::<true, _>(input, crate::needles::ColdNeedles(needles)) }
     });
   }
   // SAFETY: `p.sse2()` holds here, since the scalar arm returned otherwise, and
   // every tier with SSE2's bit proves SSE2, the feature this kernel is
   // compiled with (`Tier`'s invariant).
-  unsafe { sse2::skip_while(input, needles) }
+  unsafe { sse2::skip_while::<true, _>(input, needles) }
 }
 
 #[inline]
@@ -1343,10 +1343,20 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.prefix_len(input);
       }
+      if NEEDLE_PROBE_OVERRIDE.is_none()
+        && let Some(head) = input.first_chunk::<8>()
+      {
+        let first = needles.prefix_len(head);
+        if first != 8 {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+          return first;
+        }
+      }
       if tier().neon() {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
-        return neon::skip_while(input, needles);
+        return neon::skip_while::<true, _>(input, needles);
       }
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -1358,6 +1368,16 @@ where
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.prefix_len(input);
+      }
+      if NEEDLE_PROBE_OVERRIDE.is_none()
+        && let Some(head) = input.first_chunk::<8>()
+      {
+        let first = needles.prefix_len(head);
+        if first != 8 {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+          return first;
+        }
       }
       #[cfg(target_arch = "x86_64")]
       if PLAIN
@@ -1372,12 +1392,12 @@ where
             // SAFETY: `target_feature = "sse2"` is compile-time enabled on this
             // target (`x86_64` baseline), and `cold_run` runs this closure once
             // on this thread.
-            unsafe { sse2::skip_while(input, crate::needles::ColdNeedles(needles)) }
+            unsafe { sse2::skip_while::<true, _>(input, crate::needles::ColdNeedles(needles)) }
           });
         }
         // SAFETY: `target_feature = "sse2"` is compile-time enabled on this
         // target (`x86_64` baseline).
-        return unsafe { sse2::skip_while(input, needles) };
+        return unsafe { sse2::skip_while::<true, _>(input, needles) };
       }
       dispatch_skip_while_x86(tier(), input, needles)
     }

@@ -110,10 +110,20 @@ mod sealed {
         [a, b, c, d, e, f, g] => super::probe_find7(tail, *a, *b, *c, *d, *e, *f, *g),
         [a, b, c, d, e, f, g, h] => super::probe_find8(tail, *a, *b, *c, *d, *e, *f, *g, *h),
         needles => {
-          for (idx, &byte) in tail.iter().enumerate() {
-            if super::holds(needles, byte) {
-              core::hint::cold_path();
-              return Some(idx);
+          if tail.len() >= 8 {
+            let bits = super::build_bitmap(needles);
+            for (idx, &byte) in tail.iter().enumerate() {
+              if super::bitmap_contains(&bits, byte) {
+                core::hint::cold_path();
+                return Some(idx);
+              }
+            }
+          } else {
+            for (idx, &byte) in tail.iter().enumerate() {
+              if super::holds(needles, byte) {
+                core::hint::cold_path();
+                return Some(idx);
+              }
             }
           }
           None
@@ -151,10 +161,20 @@ mod sealed {
         [a, b, c, d, e, f, g] => super::probe_find7(tail, *a, *b, *c, *d, *e, *f, *g),
         [a, b, c, d, e, f, g, h] => super::probe_find8(tail, *a, *b, *c, *d, *e, *f, *g, *h),
         needles => {
-          for (idx, &byte) in tail.iter().enumerate() {
-            if super::holds(needles, byte) {
-              core::hint::cold_path();
-              return Some(idx);
+          if tail.len() >= 8 {
+            let bits = super::build_bitmap(needles);
+            for (idx, &byte) in tail.iter().enumerate() {
+              if super::bitmap_contains(&bits, byte) {
+                core::hint::cold_path();
+                return Some(idx);
+              }
+            }
+          } else {
+            for (idx, &byte) in tail.iter().enumerate() {
+              if super::holds(needles, byte) {
+                core::hint::cold_path();
+                return Some(idx);
+              }
             }
           }
           None
@@ -259,6 +279,25 @@ fn holds(needles: &[u8], byte: u8) -> bool {
     }
   }
   rest.iter().any(|&needle| needle == byte)
+}
+
+/// Builds a 256-bit membership bitmap over `needles`.
+///
+/// For a fixed-size constant `[u8; N]`, LLVM folds the loop into four
+/// compile-time `u64` constants.
+#[inline(always)]
+fn build_bitmap(needles: &[u8]) -> [u64; 4] {
+  let mut bits = [0u64; 4];
+  for &byte in needles {
+    bits[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+  }
+  bits
+}
+
+/// Whether `byte` is present in `bits` (built by [`build_bitmap`]).
+#[inline(always)]
+fn bitmap_contains(bits: &[u64; 4], byte: u8) -> bool {
+  (bits[(byte >> 6) as usize] >> (byte & 63)) & 1 != 0
 }
 
 macro_rules! tail_find_fixed {
@@ -415,7 +454,14 @@ impl Needles for [u8] {
       [a, b, c, d, e, f] => tail_find6(tail, *a, *b, *c, *d, *e, *f),
       [a, b, c, d, e, f, g] => tail_find7(tail, *a, *b, *c, *d, *e, *f, *g),
       [a, b, c, d, e, f, g, h] => tail_find8(tail, *a, *b, *c, *d, *e, *f, *g, *h),
-      _ => tail.iter().position(|&byte| holds(self, byte)),
+      _ => {
+        if tail.len() >= 8 {
+          let bits = build_bitmap(self);
+          tail.iter().position(|&byte| bitmap_contains(&bits, byte))
+        } else {
+          tail.iter().position(|&byte| holds(self, byte))
+        }
+      }
     }
   }
 
@@ -431,10 +477,20 @@ impl Needles for [u8] {
       [a, b, c, d, e, f] => prefix_len6(input, *a, *b, *c, *d, *e, *f),
       [a, b, c, d, e, f, g] => prefix_len7(input, *a, *b, *c, *d, *e, *f, *g),
       [a, b, c, d, e, f, g, h] => prefix_len8(input, *a, *b, *c, *d, *e, *f, *g, *h),
-      _ => input
-        .iter()
-        .position(|&byte| !holds(self, byte))
-        .unwrap_or(input.len()),
+      _ => {
+        if input.len() >= 8 {
+          let bits = build_bitmap(self);
+          input
+            .iter()
+            .position(|&byte| !bitmap_contains(&bits, byte))
+            .unwrap_or(input.len())
+        } else {
+          input
+            .iter()
+            .position(|&byte| !holds(self, byte))
+            .unwrap_or(input.len())
+        }
+      }
     }
   }
 }
@@ -457,7 +513,13 @@ impl<const N: usize> Needles for [u8; N] {
       [a, b, c, d, e, f] => tail_find6(tail, *a, *b, *c, *d, *e, *f),
       [a, b, c, d, e, f, g] => tail_find7(tail, *a, *b, *c, *d, *e, *f, *g),
       [a, b, c, d, e, f, g, h] => tail_find8(tail, *a, *b, *c, *d, *e, *f, *g, *h),
-      _ => tail.iter().position(|&byte| holds(self, byte)),
+      _ => {
+        if tail.is_empty() {
+          return None;
+        }
+        let bits = build_bitmap(self);
+        tail.iter().position(|&byte| bitmap_contains(&bits, byte))
+      }
     }
   }
 
@@ -473,10 +535,16 @@ impl<const N: usize> Needles for [u8; N] {
       [a, b, c, d, e, f] => prefix_len6(input, *a, *b, *c, *d, *e, *f),
       [a, b, c, d, e, f, g] => prefix_len7(input, *a, *b, *c, *d, *e, *f, *g),
       [a, b, c, d, e, f, g, h] => prefix_len8(input, *a, *b, *c, *d, *e, *f, *g, *h),
-      _ => input
-        .iter()
-        .position(|&byte| !holds(self, byte))
-        .unwrap_or(input.len()),
+      _ => {
+        if input.is_empty() {
+          return 0;
+        }
+        let bits = build_bitmap(self);
+        input
+          .iter()
+          .position(|&byte| !bitmap_contains(&bits, byte))
+          .unwrap_or(input.len())
+      }
     }
   }
 }
