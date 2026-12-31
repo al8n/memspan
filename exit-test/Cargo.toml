@@ -7,5 +7,5 @@ description = "P3 exit-test timing harness comparing memspan against its opponen
 
 [dependencies]
 memspan = { path = ".." }
-memchr = "=2.8.4"
-fearless_simd = "=1.4.0"
+memchr = "2"
+fearless_simd = "1"
