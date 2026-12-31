@@ -571,6 +571,85 @@ fn randomized_property_sweep_matches_oracle() {
   }
 }
 
+/// Exercises the AVX-512 4×-unrolled `a_quads` loop (`m0..m3`) and `a_rem`
+/// remainder loop (which require `len - 1 >= align_off + 64 + 256`, i.e.
+/// `len >= 322..=385` for 1 quad and `>= 450` for `a_rem`), including under Miri.
+#[test]
+fn avx512_quad_loop_and_remainder_match_every_chunk() {
+  let _guard = lock();
+  let all_tiers = tiers();
+  let lens: &[usize] = if cfg!(miri) {
+    &[450, 520]
+  } else {
+    &[385, 450, 520, 640]
+  };
+  let offsets: &[usize] = if cfg!(miri) {
+    &[0, 1, 31, 63]
+  } else {
+    &[0, 1, 7, 15, 16, 31, 32, 47, 63]
+  };
+
+  for &len in lens {
+    for &offset in offsets {
+      let mut backing = end_aligned(&vec![b'x'; len], offset);
+      for (i, slot) in backing[..offset].iter_mut().enumerate() {
+        *slot = if (i & 1) == 0 { b'\r' } else { b'\n' };
+      }
+      assert_all_entry_points(
+        &backing[offset..],
+        b'\r',
+        b'\n',
+        &all_tiers,
+        &format!("quad no-match len={len} offset={offset}"),
+      );
+
+      let base_candidates: &[usize] = if cfg!(miri) {
+        &[0, 63, 127, 191, 255, 319, 383, 447]
+      } else {
+        &[
+          0, 63, 64, 127, 128, 191, 192, 255, 256, 319, 320, 383, 384, 447, 448, 511, 512, 576,
+        ]
+      };
+      let mut spots = Vec::new();
+      for p in base_candidates.iter().copied().chain([len - 3, len - 2]) {
+        if p + 1 < len && !spots.contains(&p) {
+          spots.push(p);
+        }
+      }
+      for pos in spots {
+        backing[offset + pos] = b'\r';
+        backing[offset + pos + 1] = b'\n';
+        assert_all_entry_points(
+          &backing[offset..],
+          b'\r',
+          b'\n',
+          &all_tiers,
+          &format!("quad match@{pos} len={len} offset={offset}"),
+        );
+        backing[offset + pos] = b'x';
+        backing[offset + pos + 1] = b'x';
+      }
+    }
+  }
+
+  // Same-byte pair `(0xAA, 0xAA)` across `a_quads` and `a_rem` at an unaligned start.
+  let mut same = end_aligned(&[0x55u8; 520], 1);
+  same[0] = 0xAA;
+  for pos in [64usize, 130, 195, 260, 325, 390, 455, 518] {
+    same[1 + pos] = 0xAA;
+    same[1 + pos + 1] = 0xAA;
+    assert_all_entry_points(
+      &same[1..],
+      0xAA,
+      0xAA,
+      &all_tiers,
+      &format!("quad same-byte @{pos}"),
+    );
+    same[1 + pos] = 0x55;
+    same[1 + pos + 1] = 0x55;
+  }
+}
+
 #[cfg(memspan_tier_probe)]
 mod probe {
   use std::hint::black_box;

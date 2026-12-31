@@ -18,11 +18,92 @@ const KINDS: [TierKind; 6] = [
   TierKind::Simd128,
 ];
 
-/// The current tier and all below it, each once.
+#[cfg(feature = "std")]
+fn detected() -> Option<Tier> {
+  Some(Tier::detect())
+}
+
+#[cfg(not(feature = "std"))]
+fn detected() -> Option<Tier> {
+  None
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+macro_rules! all_detected {
+  ($($feature:tt),+ $(,)?) => {
+    true $(&& std::arch::is_x86_feature_detected!($feature))+
+  };
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn assumed() -> Vec<Tier> {
+  let mut out = Vec::new();
+  let has_v3 = all_detected!(
+    "avx",
+    "avx2",
+    "bmi1",
+    "bmi2",
+    "cmpxchg16b",
+    "f16c",
+    "fma",
+    "fxsr",
+    "lzcnt",
+    "movbe",
+    "popcnt",
+    "sse",
+    "sse2",
+    "sse3",
+    "sse4.1",
+    "sse4.2",
+    "ssse3",
+    "xsave",
+  );
+  if has_v3 {
+    // SAFETY: all 18 features of `x86-64-v3` were just confirmed via
+    // `is_x86_feature_detected!` on the CPU running this test.
+    out.push(unsafe { Tier::assume_x86_64_v3() });
+  }
+  let has_ice_lake = has_v3
+    && all_detected!(
+      "aes",
+      "avx512bitalg",
+      "avx512bw",
+      "avx512cd",
+      "avx512dq",
+      "avx512f",
+      "avx512ifma",
+      "avx512vbmi",
+      "avx512vbmi2",
+      "avx512vl",
+      "avx512vnni",
+      "avx512vpopcntdq",
+      "gfni",
+      "pclmulqdq",
+      "vaes",
+      "vpclmulqdq",
+    );
+  if has_ice_lake {
+    // SAFETY: all 34 features of the Ice Lake set were just confirmed via
+    // `is_x86_feature_detected!` on the CPU running this test.
+    out.push(unsafe { Tier::assume_ice_lake() });
+  }
+  out
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+fn assumed() -> Vec<Tier> {
+  Vec::new()
+}
+
+/// Every tier this host can run, including `detect` and guarded `assume_*`.
 fn tiers() -> Vec<Tier> {
+  let roots = [Tier::scalar(), Tier::baseline(), Tier::current()]
+    .into_iter()
+    .chain(detected())
+    .chain(assumed());
   let mut tiers = Vec::new();
-  for root in [Tier::scalar(), Tier::baseline(), Tier::current()] {
-    for tier in KINDS.map(|kind| root.at_most(kind)) {
+  for root in roots {
+    for tier in std::iter::once(root).chain(KINDS.map(|kind| root.at_most(kind))) {
       if !tiers.contains(&tier) {
         tiers.push(tier);
       }
@@ -261,4 +342,179 @@ fn both_steps_find_every_index_of_a_text() {
   check::<FourBytes>(&text);
   check::<Tchar>(&text);
   check::<Every>(&text);
+}
+
+struct Cost25;
+impl ClassSpec for Cost25 {
+  const CLASS: Class = match Class::new(b"abcdefghijklmnopqrstuvwxy", &[]) {
+    Some(class) => class,
+    None => panic!("invalid Cost25"),
+  };
+}
+
+fn check_unaligned_class<C: ClassSpec>(name: &str, tiers: &[Tier], offsets: &[usize]) {
+  let sample: [u8; 64] = std::array::from_fn(|i| (i as u8).wrapping_mul(37).wrapping_add(5));
+  let want64 = mask_of::<C>(&sample);
+  let want32_lo = want64 as u32;
+  let want32_hi = (want64 >> 32) as u32;
+
+  for &offset in offsets {
+    // End-aligned heap slice with poisoned bytes before `offset`.
+    let mut buf64 = vec![0xFFu8; offset + 64].into_boxed_slice();
+    for (i, slot) in buf64[..offset].iter_mut().enumerate() {
+      *slot = [0x00, 0xFF, b':', b'a'][i % 4];
+    }
+    buf64[offset..].copy_from_slice(&sample);
+    let block64 = buf64[offset..].first_chunk::<64>().unwrap();
+
+    let mut buf32_lo = vec![0xFFu8; offset + 32].into_boxed_slice();
+    buf32_lo[offset..].copy_from_slice(&sample[..32]);
+    let block32_lo = buf32_lo[offset..].first_chunk::<32>().unwrap();
+
+    let mut buf32_hi = vec![0x00u8; offset + 32].into_boxed_slice();
+    buf32_hi[offset..].copy_from_slice(&sample[32..]);
+    let block32_hi = buf32_hi[offset..].first_chunk::<32>().unwrap();
+
+    for &tier in tiers {
+      assert_eq!(
+        tier.dispatch(Mask64::<C>(block64, PhantomData)),
+        want64,
+        "{name} class_mask unaligned offset={offset} at {tier:?}"
+      );
+      assert_eq!(
+        tier.dispatch(Mask32::<C>(block32_lo, PhantomData)),
+        want32_lo,
+        "{name} class_mask_32 lo unaligned offset={offset} at {tier:?}"
+      );
+      assert_eq!(
+        tier.dispatch(Mask32::<C>(block32_hi, PhantomData)),
+        want32_hi,
+        "{name} class_mask_32 hi unaligned offset={offset} at {tier:?}"
+      );
+    }
+  }
+}
+
+#[test]
+fn unaligned_class_masks_with_poisoned_prefix() {
+  let tiers = tiers();
+  let offsets: Vec<usize> = if cfg!(miri) {
+    vec![0, 1, 3, 7, 15, 16, 31, 32, 63]
+  } else {
+    (0..64).collect()
+  };
+  check_unaligned_class::<OneByte>("OneByte", &tiers, &offsets);
+  check_unaligned_class::<FourBytes>("FourBytes", &tiers, &offsets);
+  check_unaligned_class::<Tchar>("Tchar", &tiers, &offsets);
+  check_unaligned_class::<EightRows>("EightRows", &tiers, &offsets);
+  check_unaligned_class::<NineRows>("NineRows", &tiers, &offsets);
+  check_unaligned_class::<Cost25>("Cost25", &tiers, &offsets);
+  check_unaligned_class::<Empty>("Empty", &tiers, &offsets);
+  check_unaligned_class::<Every>("Every", &tiers, &offsets);
+}
+
+#[test]
+fn unaligned_positions_count_seams_and_base_wraparound() {
+  const GUARD: u16 = 0xBEEF;
+  const COUNTS: [u32; 14] = [0, 1, 5, 6, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64];
+  const BASES: [u16; 6] = [0, 64, 0xFFC0, 0xFFE0, 0xFFF0, 0xFFFF];
+
+  let tiers = tiers();
+  let offsets: Vec<usize> = if cfg!(miri) {
+    vec![0, 1, 3, 7, 8, 15, 16, 31, 32]
+  } else {
+    (0..=32).collect()
+  };
+
+  let mut seam_masks = Vec::new();
+  for count in COUNTS {
+    let low_mask = if count == 64 {
+      u64::MAX
+    } else {
+      (1u64 << count) - 1
+    };
+    seam_masks.push(low_mask);
+    if count > 0 && count < 64 {
+      // High-packed and spread-out masks with the exact same popcount.
+      seam_masks.push(low_mask << (64 - count));
+      let mut spread = 0u64;
+      let mut bit = 0u32;
+      let mut remaining = count;
+      while remaining > 0 {
+        spread |= 1u64 << (bit % 64);
+        bit += 5;
+        while (spread >> (bit % 64)) & 1 != 0 && remaining > 1 {
+          bit += 1;
+        }
+        remaining -= 1;
+      }
+      seam_masks.push(spread);
+    }
+  }
+  seam_masks.sort_unstable();
+  seam_masks.dedup();
+
+  let mut slots = Box::new([GUARD; 128]);
+  for &tier in &tiers {
+    // Every count seam at every unaligned `u16` offset (including odd element
+    // offsets, which are only 2-byte aligned and exercise unaligned vector stores).
+    for &offset in &offsets {
+      for (idx, &mask) in seam_masks.iter().enumerate() {
+        let base = BASES[idx % BASES.len()];
+        let want: Vec<u16> = (0..64u16)
+          .filter(|&bit| (mask >> bit) & 1 == 1)
+          .map(|bit| base.wrapping_add(bit))
+          .collect();
+
+        slots.fill(GUARD);
+        let out = slots[offset..].first_chunk_mut::<64>().unwrap();
+        let got = tier.dispatch(Positions { mask, base, out });
+        assert_eq!(
+          got,
+          want.len(),
+          "count mismatch mask={mask:#018x} base={base:#06x} off={offset} tier={tier:?}"
+        );
+        assert_eq!(
+          &slots[offset..offset + got],
+          want.as_slice(),
+          "positions mismatch mask={mask:#018x} base={base:#06x} off={offset} tier={tier:?}"
+        );
+        assert!(
+          slots[..offset]
+            .iter()
+            .chain(&slots[offset + 64..])
+            .all(|&slot| slot == GUARD),
+          "guard overwritten mask={mask:#018x} base={base:#06x} off={offset} tier={tier:?}"
+        );
+      }
+    }
+
+    // Explicit `base` wraparound across every boundary count at unaligned offset 1.
+    for &base in &BASES {
+      for count in [0u32, 1, 6, 7, 16, 17, 63, 64] {
+        let mask = if count == 64 {
+          u64::MAX
+        } else {
+          (1u64 << count) - 1
+        };
+        let want: Vec<u16> = (0..64u16)
+          .filter(|&bit| (mask >> bit) & 1 == 1)
+          .map(|bit| base.wrapping_add(bit))
+          .collect();
+        slots.fill(GUARD);
+        let out = slots[1..].first_chunk_mut::<64>().unwrap();
+        let got = tier.dispatch(Positions { mask, base, out });
+        assert_eq!(got, want.len());
+        assert_eq!(
+          &slots[1..1 + got],
+          want.as_slice(),
+          "wraparound mismatch count={count} base={base:#06x} tier={tier:?}"
+        );
+        assert!(
+          slots[..1].iter().chain(&slots[65..]).all(|&s| s == GUARD),
+          "guard overwritten wraparound count={count} base={base:#06x} tier={tier:?}"
+        );
+      }
+    }
+  }
 }
