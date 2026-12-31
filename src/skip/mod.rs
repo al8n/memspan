@@ -932,7 +932,15 @@ fn dispatch_find_last_x86<Nd: Needles>(p: Proven, input: &[u8], needles: Nd) -> 
   target_feature = "sse2"
 ))]
 macro_rules! x86_class_dispatch {
-  ($plain:expr, $tier:expr, $input:expr, $scalar:expr, $sse2_fn:path, $avx2_fn:path, $avx512_fn:path) => {{
+  (
+    $plain:expr,
+    $tier:expr,
+    $input:expr,
+    $scalar:expr,
+    $sse2_mod:ident :: $sse2_fn:ident,
+    $avx2_mod:ident :: $avx2_fn:ident,
+    $avx512_mod:ident :: $avx512_fn:ident
+  ) => {{
     if $input.len() < 16 {
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
@@ -956,7 +964,7 @@ macro_rules! x86_class_dispatch {
       // SAFETY: `target_feature = "sse2"` is compile-time enabled on this
       // target (`x86_64` baseline), and `Tier::current()` is always at least
       // SSE2 when neither `memspan_force_scalar` nor `memspan_disable_sse2` is set.
-      return unsafe { $sse2_fn::<INLINE_PROBE>($input) };
+      return unsafe { $sse2_mod::$sse2_fn::<INLINE_PROBE>($input) };
     }
     let p = $tier();
     #[cfg(target_arch = "x86_64")]
@@ -967,7 +975,7 @@ macro_rules! x86_class_dispatch {
         // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof
         // (`Proven`), and that tier proves the Ice Lake set, the features this
         // kernel is compiled with (`Tier`'s invariant).
-        return unsafe { $avx512_fn::<INLINE_PROBE>($input) };
+        return unsafe { $avx512_mod::$avx512_fn::<INLINE_PROBE>($input) };
       }
       if p.avx2() && $input.len() >= 32 {
         #[cfg(memspan_tier_probe)]
@@ -975,7 +983,7 @@ macro_rules! x86_class_dispatch {
         // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's
         // proof, and both prove the x86-64-v3 set, the features this kernel is
         // compiled with (`Tier`'s invariant).
-        return unsafe { $avx2_fn::<INLINE_PROBE>($input) };
+        return unsafe { $avx2_mod::$avx2_fn::<INLINE_PROBE>($input) };
       }
     }
     // `memspan_disable_sse2` keeps every input off the SSE2 kernels, whatever
@@ -991,7 +999,7 @@ macro_rules! x86_class_dispatch {
     // SAFETY: `p.sse2()` holds here, since the scalar arm returned otherwise,
     // and every tier with SSE2's bit proves SSE2, the feature this kernel is
     // compiled with (`Tier`'s invariant).
-    unsafe { $sse2_fn::<INLINE_PROBE>($input) }
+    unsafe { $sse2_mod::$sse2_fn::<INLINE_PROBE>($input) }
   }};
 }
 
