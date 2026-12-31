@@ -1080,16 +1080,19 @@ jobs:
         run: bash ci/miri.sh targets tb ${{ matrix.specs }}
 
   # x86_64 SIMD-tier Miri legs (SSE2, AVX2, AVX-512 under Stacked and Tree
-  # Borrows, plus the two must-not-rise controls), packed into 3 jobs.
+  # Borrows, plus the two must-not-rise controls), packed into 4 jobs.
   miri-tier:
     name: miri-tier-${{ matrix.group }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - group: sb
+          - group: sb-sse2-avx2
             model: sb
-            specs: 'sse2 avx2 avx512 control-avx2-alone control-old-ice-lake'
+            specs: 'sse2 avx2'
+          - group: sb-avx512
+            model: sb
+            specs: 'avx512 control-avx2-alone control-old-ice-lake'
           - group: tb-sse2-avx2
             model: tb
             specs: 'sse2 avx2'
