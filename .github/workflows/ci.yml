@@ -1019,8 +1019,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: x86
-            specs: 'x86_64-unknown-linux-gnu:sse2 i686-unknown-linux-gnu:sse2'
+          - group: x86_64
+            specs: 'x86_64-unknown-linux-gnu:sse2'
+          - group: i686
+            specs: 'i686-unknown-linux-gnu:sse2'
           - group: aarch64
             specs: 'aarch64-unknown-linux-gnu:neon'
           - group: powerpc64
