@@ -321,6 +321,33 @@ mod probe {
     Tier::ALL.map(Tier::name).join(", ")
   }
 
+  /// The compile-time 16-byte search does not use the current dispatch tier.
+  fn short_baseline() -> Tier {
+    if cfg!(memspan_force_scalar) {
+      Tier::Scalar
+    } else if cfg!(all(
+      any(target_arch = "x86", target_arch = "x86_64"),
+      target_feature = "sse2",
+      not(memspan_disable_sse2)
+    )) {
+      Tier::Sse2
+    } else if cfg!(all(
+      target_arch = "aarch64",
+      target_feature = "neon",
+      target_endian = "little"
+    )) {
+      Tier::Neon
+    } else if cfg!(all(
+      target_arch = "wasm32",
+      target_feature = "simd128",
+      not(memspan_disable_simd128)
+    )) {
+      Tier::Simd128
+    } else {
+      Tier::Scalar
+    }
+  }
+
   /// The tier `MEMSPAN_EXPECT_TIER` names.
   fn expected() -> Tier {
     let Some(value) = std::env::var_os("MEMSPAN_EXPECT_TIER") else {
@@ -478,5 +505,50 @@ mod probe {
       scalar_dispatch_hits[Tier::Scalar as usize] > 0,
       "Tier::scalar().dispatch entered no scalar kernel"
     );
+
+    let baseline = short_baseline();
+    __tier_probe::reset();
+    assert_eq!(memspan::first_of_class_16::<Word>(&[b'.'; 16]), 16);
+    let hits = __tier_probe::snapshot();
+    for tier in Tier::ALL {
+      assert_eq!(
+        hits[tier as usize],
+        usize::from(tier == baseline),
+        "16-byte search at {}",
+        tier.name()
+      );
+    }
+
+    let mask_tier = match expected {
+      Tier::Sse2 if cfg!(memspan_disable_sse2) => Tier::Scalar,
+      tier => tier,
+    };
+    for len in [0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 97] {
+      let mut buf = [std::mem::MaybeUninit::uninit(); 128];
+      let mut room = memspan::ByteRoom::new(&mut buf);
+      __tier_probe::reset();
+      assert_eq!(room.push_until::<Word>(&[b'.'; 128][..len]), len);
+      let hits = __tier_probe::snapshot();
+      let (want_tier, want_hits) = if len == 0 {
+        (baseline, 0)
+      } else if len <= 16 {
+        (baseline, 1)
+      } else if len < 32 {
+        (baseline, 2)
+      } else {
+        let rem = len - 32;
+        let blocks = 1 + rem / 64 + usize::from(rem % 64 >= 32) + usize::from(rem % 32 != 0);
+        (mask_tier, blocks)
+      };
+      for tier in Tier::ALL {
+        let want = if tier == want_tier { want_hits } else { 0 };
+        assert_eq!(
+          hits[tier as usize],
+          want,
+          "room len {len} at {}",
+          tier.name()
+        );
+      }
+    }
   }
 }
