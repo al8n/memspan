@@ -72,11 +72,11 @@ jobs:
           tool: cargo-llvm-cov
 
       - name: Install Intel SDE
-        # Kept in step with `ci.yml`: no pinned `sdeVersion:` so the action's
-        # default tracks whichever SDE release its mirrors currently serve.
+        # Kept in step with `ci.yml`: pin 10.13.1 to avoid SDE 10.17.0 Pin mmap conflicts.
         uses: petarpetrovt/setup-sde@v7.0
         with:
           environmentVariableName: SDE_PATH
+          sdeVersion: 10.13.1
 
       - name: Generate coverage (default, avx2-max, sse2-max, scalar, avx512-sde)
         shell: bash

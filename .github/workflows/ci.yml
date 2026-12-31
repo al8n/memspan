@@ -567,10 +567,11 @@ jobs:
           sudo apt-get install -y musl-tools
           musl-gcc --version
       - name: Install Intel SDE
-        # No `sdeVersion:` on purpose — track the action's default.
+        # Pin 10.13.1: SDE 10.17.0 hits Pin pinmman.cpp:398 mmap conflicts on dynamic glibc binaries.
         uses: petarpetrovt/setup-sde@v7.0
         with:
           environmentVariableName: SDE_PATH
+          sdeVersion: 10.13.1
       - name: Run SDE tier probes and test suites (${{ matrix.group }})
         shell: bash
         env:
@@ -1020,8 +1021,10 @@ jobs:
         include:
           - group: x86
             specs: 'x86_64-unknown-linux-gnu:sse2 i686-unknown-linux-gnu:sse2'
-          - group: arm-ppc
-            specs: 'aarch64-unknown-linux-gnu:neon powerpc64-unknown-linux-gnu:scalar'
+          - group: aarch64
+            specs: 'aarch64-unknown-linux-gnu:neon'
+          - group: powerpc64
+            specs: 'powerpc64-unknown-linux-gnu:scalar'
           - group: s390x-riscv
             specs: 's390x-unknown-linux-gnu:scalar riscv64gc-unknown-linux-gnu:scalar'
     runs-on: ubuntu-latest
@@ -1051,8 +1054,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - group: x86_64-riscv
-            specs: 'x86_64-unknown-linux-gnu:sse2 riscv64gc-unknown-linux-gnu:scalar'
+          - group: x86_64
+            specs: 'x86_64-unknown-linux-gnu:sse2'
+          - group: riscv
+            specs: 'riscv64gc-unknown-linux-gnu:scalar'
           - group: aarch64
             specs: 'aarch64-unknown-linux-gnu:neon'
           - group: i686
