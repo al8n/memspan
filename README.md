@@ -133,7 +133,8 @@ assert_eq!(memspan::ascii_str("caf\u{e9}".as_bytes()), None);
 
 `ByteRoom` and `StrRoom` write into a caller's `&mut [MaybeUninit<u8>]`.
 `push` appends the whole input or leaves the room unchanged. `push_until`
-copies as much as fits before the first byte of a class. For `StrRoom`
+and `push_until_in` copy as much as fits before the first byte of a class,
+either standalone or inside an entered region. For `StrRoom`
 the class must be ASCII and only whole characters count. The scan may
 overwrite spare bytes.
 
