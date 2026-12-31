@@ -74,7 +74,7 @@ jobs:
       - name: Install Intel SDE
         # Kept in step with `ci.yml`: no pinned `sdeVersion:` so the action's
         # default tracks whichever SDE release its mirrors currently serve.
-        uses: petarpetrovt/setup-sde@v6.0
+        uses: petarpetrovt/setup-sde@v7.0
         with:
           environmentVariableName: SDE_PATH
 
