@@ -249,10 +249,12 @@ nibble-table lookup kernels on AVX-512, AVX2 (including 16–31 byte inputs via
 and SSE2 paths.
 
 `skip_while_class::<C>` returns the length of the leading run of bytes in `C`,
-and `skip_until_class::<C>` the index of the first byte in `C`:
+`skip_until_class::<C>` returns the index of the first byte in `C`, and
+`first_of_class_16::<C>` does the same over a fixed 16-byte block at the
+build's baseline without runtime dispatch:
 
 ```rust
-use memspan::{Class, ClassSpec, skip_until_class, skip_while_class};
+use memspan::{Class, ClassSpec, first_of_class_16, skip_until_class, skip_while_class};
 
 struct Ident;
 
@@ -266,6 +268,8 @@ impl ClassSpec for Ident {
 assert_eq!(skip_while_class::<Ident>(b"snake_case = 1"), 10);
 assert_eq!(skip_until_class::<Ident>(b"  = x1"), Some(4));
 assert_eq!(skip_until_class::<Ident>(b" = "), None);
+assert_eq!(first_of_class_16::<Ident>(b"  = x1          "), 4);
+assert_eq!(first_of_class_16::<Ident>(b"                "), 16);
 ```
 
 `skip_tchar` and `skip_field_content` are two classes an HTTP parser needs:

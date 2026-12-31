@@ -1,4 +1,4 @@
-# 0.2.2 (unreleased)
+# 0.2.2 (January 1st, 2027)
 
 FEATURES
 
@@ -10,6 +10,9 @@ FEATURES
      with fixed-width stores and 16-byte SIMD classification for short runs.
    - `StrRoom` rejects non-ASCII classes at compile time and keeps whole UTF-8 characters on
      `push_until`, `push_until_in`, and `truncate`.
+2. Add `first_of_class_16`: find the first byte in a 16-byte block belonging to a `ClassSpec`
+   - Runs at the build's baseline (SSE2, NEON, WASM SIMD128, or scalar) without runtime
+     dispatch, for fixed-width short-token scanners.
 
 # 0.2.1 (December 24th, 2026)
 
