@@ -2180,25 +2180,49 @@ fn skip_ascii_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return prefix_len_ascii(input);
       }
-      if input.len() > 256
+      let (offset, scan) = if input.len() > 256
         && CLASS_PROBE_OVERRIDE == 0
-        && let Some(first16) = input.first_chunk::<16>()
+        && let Some(&b0) = input.first()
       {
-        let hi = u128::from_le_bytes(*first16) & 0x8080_8080_8080_8080_8080_8080_8080_8080;
-        if hi != 0 {
+        if b0 >= 0x80 {
           #[cfg(memspan_tier_probe)]
           crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-          return (hi.trailing_zeros() / 8) as usize;
+          return 0;
         }
-      }
+        const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+        if let Some(first8) = input.first_chunk::<8>() {
+          let hi0 = u64::from_le_bytes(*first8) & HIGH_BITS;
+          if hi0 != 0 {
+            #[cfg(memspan_tier_probe)]
+            crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+            return (hi0.trailing_zeros() / 8) as usize;
+          }
+        }
+        if let Some(after8) = input.get(8..)
+          && let Some(second8) = after8.first_chunk::<8>()
+        {
+          let hi1 = u64::from_le_bytes(*second8) & HIGH_BITS;
+          if hi1 != 0 {
+            #[cfg(memspan_tier_probe)]
+            crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+            return 8 + (hi1.trailing_zeros() / 8) as usize;
+          }
+        }
+        match input.get(16..) {
+          Some(rest) => (16usize, rest),
+          None => (0usize, input),
+        }
+      } else {
+        (0usize, input)
+      };
       if tier().neon() {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
-        return neon::skip_ascii(input);
+        return offset.wrapping_add(neon::skip_ascii(scan));
       }
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-      prefix_len_ascii(input)
+      offset.wrapping_add(prefix_len_ascii(scan))
     }
     all(any(target_arch = "x86", target_arch = "x86_64"), target_feature = "sse2") => {
       if input.len() < 16 {
@@ -2222,62 +2246,90 @@ fn skip_ascii_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input: &[u
       // On long slices (e.g. lexer cursors over a whole document), reject a
       // non-ASCII byte in the first 16 bytes before taking an out-of-line AVX2
       // or AVX-512 call and its `vzeroupper` transition.
-      if input.len() > 256
+      let (offset, scan) = if input.len() > 256
         && CLASS_PROBE_OVERRIDE == 0
-        && let Some(first16) = input.first_chunk::<16>()
+        && let Some(&b0) = input.first()
       {
-        let hi = u128::from_le_bytes(*first16) & 0x8080_8080_8080_8080_8080_8080_8080_8080;
-        if hi != 0 {
+        if b0 >= 0x80 {
           #[cfg(memspan_tier_probe)]
           crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-          return (hi.trailing_zeros() / 8) as usize;
+          return 0;
         }
-      }
+        const HIGH_BITS: u64 = 0x8080_8080_8080_8080;
+        if let Some(first8) = input.first_chunk::<8>() {
+          let hi0 = u64::from_le_bytes(*first8) & HIGH_BITS;
+          if hi0 != 0 {
+            #[cfg(memspan_tier_probe)]
+            crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+            return (hi0.trailing_zeros() / 8) as usize;
+          }
+        }
+        if let Some(after8) = input.get(8..)
+          && let Some(second8) = after8.first_chunk::<8>()
+        {
+          let hi1 = u64::from_le_bytes(*second8) & HIGH_BITS;
+          if hi1 != 0 {
+            #[cfg(memspan_tier_probe)]
+            crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+            return 8 + (hi1.trailing_zeros() / 8) as usize;
+          }
+        }
+        match input.get(16..) {
+          Some(rest) => (16usize, rest),
+          None => (0usize, input),
+        }
+      } else {
+        (0usize, input)
+      };
       let p = tier();
       #[cfg(target_arch = "x86_64")]
       {
         // Below 64 bytes (4 SSE2 lanes), inline SSE2 runs in 1, 2 or 4 loads
         // with no cross-feature call and no `vzeroupper` transition.
-        if input.len() < 64 && !cfg!(memspan_disable_sse2) {
+        if scan.len() < 64 && !cfg!(memspan_disable_sse2) {
           if p.sse2() {
             #[cfg(memspan_tier_probe)]
             crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
             // SAFETY: `p.sse2()` holds here, and every tier with SSE2's bit
             // proves SSE2, the feature `sse2::skip_ascii` is compiled with.
-            return unsafe { sse2::skip_ascii(input) };
+            let n = unsafe { sse2::skip_ascii(scan) };
+            return offset.wrapping_add(n);
           }
           #[cfg(memspan_tier_probe)]
           crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-          return cold_run(|| prefix_len_ascii(input));
+          return offset.wrapping_add(cold_run(|| prefix_len_ascii(scan)));
         }
-        if p.avx512() && input.len() >= 64 {
+        if p.avx512() && scan.len() >= 64 {
           #[cfg(memspan_tier_probe)]
           crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx512);
           // SAFETY: `p.avx512()` holds only for an AVX-512 tier's proof
           // (`Proven`), and that tier proves the Ice Lake set, the features
           // this kernel is compiled with (`Tier`'s invariant).
-          return unsafe { avx512::skip_ascii(input) };
+          let n = unsafe { avx512::skip_ascii(scan) };
+          return offset.wrapping_add(n);
         }
-        if p.avx2() && input.len() >= 32 {
+        if p.avx2() && scan.len() >= 32 {
           #[cfg(memspan_tier_probe)]
           crate::__tier_probe::hit(crate::__tier_probe::Tier::Avx2);
           // SAFETY: `p.avx2()` holds only for an AVX2 or an AVX-512 tier's
           // proof, and both prove the x86-64-v3 set, the features this kernel
           // is compiled with (`Tier`'s invariant).
-          return unsafe { avx2::skip_ascii(input) };
+          let n = unsafe { avx2::skip_ascii(scan) };
+          return offset.wrapping_add(n);
         }
       }
       if !p.sse2() || cfg!(memspan_disable_sse2) {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-        return cold_run(|| prefix_len_ascii(input));
+        return offset.wrapping_add(cold_run(|| prefix_len_ascii(scan)));
       }
       #[cfg(memspan_tier_probe)]
       crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
       // SAFETY: `p.sse2()` holds here, since the scalar arm returned otherwise,
       // and every tier with SSE2's bit proves SSE2, the feature this kernel is
       // compiled with (`Tier`'s invariant).
-      unsafe { sse2::skip_ascii(input) }
+      let n = unsafe { sse2::skip_ascii(scan) };
+      offset.wrapping_add(n)
     }
     target_arch = "wasm32" => {
       #[cfg(not(target_feature = "simd128"))]
