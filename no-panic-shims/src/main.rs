@@ -10,10 +10,10 @@
 //! class of both single bytes and ranges declared here, and the RFC 9110
 //! classes `skip_tchar_with` and `skip_field_content_with` are prefix scans
 //! like the other built-in classes. `ascii_str_with`, which gives text, has a
-//! shim of its own. The scan shims take their `Tier`, input and needles through
+//! shim of its own, as does `first_of_class_16`. The scan shims take their `Tier`, input and needles through
 //! `black_box`, so every dispatch arm is compiled in. No shim calls `Tier::detect`
-//! or `Tier::current`. The room shim covers only the methods without dispatch,
-//! leaving the scans in `push_until` to the class mask and search shims.
+//! or `Tier::current`. `shim_rooms` covers the methods without dispatch, and the
+//! `push_until_in` shims cover both rooms inside a dispatched region.
 //!
 //! A link proves something only about the shims the linker was handed, so:
 //!
@@ -106,6 +106,7 @@ macro_rules! shims {
       "shim_skip_until_pair",
       "shim_ascii_str",
       "shim_rooms",
+      "shim_first_of_class_16",
       "shim_dispatch_skip_until_pair",
       "shim_dispatch_http_header_loop",
       "shim_dispatch_skip_ascii",
@@ -124,12 +125,16 @@ macro_rules! shims {
       "shim_dispatch_class_masks",
       "shim_dispatch_positions",
       "shim_dispatch_ascii_str",
+      "shim_dispatch_room_push_until_in",
+      "shim_dispatch_str_room_push_until_in",
     ];
 
     /// Calls every shim once, each argument through `black_box`, and returns
     /// their answers in `SHIMS`'s order.
     fn call_every_shim(tier: Tier, input: &[u8]) -> Vec<usize> {
       let mut buf = [MaybeUninit::uninit(); 130];
+      let text = std::str::from_utf8(input).unwrap_or("ab\\cdé€🦀");
+      let block = std::array::from_fn(|i| input.get(i).copied().unwrap_or(0));
       vec![
         $($(
           Answer::code($needle_shim(
@@ -163,9 +168,10 @@ macro_rules! shims {
         shim_rooms(
           black_box(&mut buf),
           black_box(input),
-          black_box(std::str::from_utf8(input).unwrap_or("é")),
+          black_box(text),
           black_box(input.len() / 2),
         ),
+        shim_first_of_class_16(black_box(&block)),
         Answer::code(shim_dispatch_skip_until_pair(
           ::std::hint::black_box(tier),
           ::std::hint::black_box(input),
@@ -241,6 +247,16 @@ macro_rules! shims {
           ::std::hint::black_box(tier),
           ::std::hint::black_box(input),
         )),
+        Answer::code(shim_dispatch_room_push_until_in(
+          ::std::hint::black_box(tier),
+          black_box(&mut buf),
+          ::std::hint::black_box(input),
+        )),
+        Answer::code(shim_dispatch_str_room_push_until_in(
+          ::std::hint::black_box(tier),
+          black_box(&mut buf),
+          ::std::hint::black_box(text),
+        )),
       ]
     }
   };
@@ -275,6 +291,16 @@ impl ClassSpec for UniversalClass {
   const CLASS: Class = match Class::new(b"\x00\x11\x22\x33\x44\x55\x66\x77\x88", &[]) {
     Some(class) => class,
     None => panic!("UniversalClass has no ranges"),
+  };
+}
+
+/// A single-octet class, for checking `push_until_in` codegen and panic freedom.
+struct Backslash;
+
+impl ClassSpec for Backslash {
+  const CLASS: Class = match Class::new(b"\\", &[]) {
+    Some(class) => class,
+    None => panic!("Backslash has no ranges"),
   };
 }
 
@@ -634,6 +660,36 @@ impl WithTier for DispatchAsciiStr<'_> {
   }
 }
 
+struct DispatchRoomPushUntilIn<'a> {
+  buf: &'a mut [MaybeUninit<u8>],
+  bytes: &'a [u8],
+}
+
+impl WithTier for DispatchRoomPushUntilIn<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let mut room = ByteRoom::new(self.buf);
+    room.push_until_in::<Backslash, _>(scan, self.bytes)
+  }
+}
+
+struct DispatchStrRoomPushUntilIn<'a> {
+  buf: &'a mut [MaybeUninit<u8>],
+  text: &'a str,
+}
+
+impl WithTier for DispatchStrRoomPushUntilIn<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    let mut room = StrRoom::new(self.buf);
+    room.push_until_in::<Backslash, _>(scan, self.text)
+  }
+}
+
 struct DispatchSkipUntilPair<'a> {
   input: &'a [u8],
   first: u8,
@@ -675,6 +731,12 @@ shim! {
     let (second, spare) = utf8.into_parts();
     black_box((first, second));
     spare.len()
+  }
+}
+
+shim! {
+  fn shim_first_of_class_16(block: &[u8; 16]) -> usize {
+    memspan::first_of_class_16::<ShimClass>(block)
   }
 }
 
@@ -795,6 +857,26 @@ shim! {
 shim! {
   fn shim_dispatch_ascii_str(tier: Tier, input: &[u8]) -> Option<usize> {
     tier.dispatch(DispatchAsciiStr(input))
+  }
+}
+
+shim! {
+  fn shim_dispatch_room_push_until_in(
+    tier: Tier,
+    buf: &mut [MaybeUninit<u8>],
+    bytes: &[u8],
+  ) -> usize {
+    tier.dispatch(DispatchRoomPushUntilIn { buf, bytes })
+  }
+}
+
+shim! {
+  fn shim_dispatch_str_room_push_until_in(
+    tier: Tier,
+    buf: &mut [MaybeUninit<u8>],
+    text: &str,
+  ) -> usize {
+    tier.dispatch(DispatchStrRoomPushUntilIn { buf, text })
   }
 }
 

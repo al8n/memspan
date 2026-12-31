@@ -95,6 +95,7 @@ TIER_DIFF_TESTS=(
   block_mask
   ascii_str
   rooms
+  first_of_class_16
 )
 
 run_one_tier() {
