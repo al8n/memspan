@@ -578,7 +578,7 @@ fn sse2_class_mask<C: ClassSpec>(chunk: __m128i) -> __m128i {
 #[inline]
 #[target_feature(enable = "sse2")]
 fn cold_sse2_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
-  sse2::skip_until(input, needles)
+  sse2::skip_until(input, crate::needles::UnprobedNeedles(needles))
 }
 
 #[cfg(all(
@@ -956,7 +956,7 @@ fn sse2_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn cold_avx2_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
-  avx2::skip_until(input, needles)
+  avx2::skip_until(input, crate::needles::UnprobedNeedles(needles))
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -1482,7 +1482,7 @@ fn avx2_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
   enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
 )]
 fn cold_avx512_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
-  avx512::skip_until(input, needles)
+  avx512::skip_until(input, crate::needles::UnprobedNeedles(needles))
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]

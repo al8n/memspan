@@ -1061,6 +1061,21 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.tail_find(input);
       }
+      if NEEDLE_PROBE_OVERRIDE.is_none()
+        && input.len() > 64
+        && crate::needles::fixed_count(&needles)
+      {
+        let set = NeedleSet::of(&needles);
+        if !set.non_ascii()
+          && (2..=8).contains(&set.bytes().len())
+          && let Some(head) = input.first_chunk::<4>()
+          && let Some(hit) = needles.tail_find(head)
+        {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+          return Some(hit);
+        }
+      }
       if tier().neon() {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
@@ -1076,6 +1091,29 @@ where
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.tail_find(input);
+      }
+      if NEEDLE_PROBE_OVERRIDE.is_none() {
+        let set = NeedleSet::of(&needles);
+        let n = set.bytes().len();
+        if !crate::needles::fixed_count(&needles) {
+          if n <= 8
+            && let Some(head) = input.first_chunk::<8>()
+            && let Some(hit) = needles.tail_find(head)
+          {
+            #[cfg(memspan_tier_probe)]
+            crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+            return Some(hit);
+          }
+        } else if input.len() > 64
+          && !set.non_ascii()
+          && (2..=8).contains(&n)
+          && let Some(head) = input.first_chunk::<4>()
+          && let Some(hit) = needles.tail_find(head)
+        {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+          return Some(hit);
+        }
       }
       #[cfg(target_arch = "x86_64")]
       if PLAIN
