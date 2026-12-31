@@ -1210,13 +1210,19 @@ where
   } else {
     SHORT_NEEDLE_PROBE
   };
-  if probe != 0 {
-    let Some(head) = input.get(..probe) else {
+  let pre_probed =
+    if crate::needles::head_probed(&needles) && super::NEEDLE_PROBE_OVERRIDE.is_none() {
+      8usize
+    } else {
+      0usize
+    };
+  if probe > pre_probed {
+    let Some(head) = input.get(pre_probed..probe) else {
       return super::cold_prefix_len(input, &needles);
     };
     let first = needles.prefix_len(head);
-    if first != probe {
-      return first;
+    if first != probe - pre_probed {
+      return pre_probed + first;
     }
   }
 
