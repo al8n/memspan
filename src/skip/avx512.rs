@@ -452,8 +452,8 @@ macro_rules! skip_ascii_class {
   ($name:ident, $prefix_len:ident, $mask:ident) => {
     #[inline]
     #[target_feature(enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr")]
-    pub(crate) fn $name(input: &[u8]) -> usize {
-      skip_ascii_class!(@while input, super::$prefix_len, $mask; true)
+    pub(crate) fn $name<const PROBED: usize>(input: &[u8]) -> usize {
+      skip_ascii_class!(@while input, super::$prefix_len, $mask; true; PROBED)
     }
   };
   (generic_while $name:ident) => {
@@ -643,19 +643,23 @@ macro_rules! skip_ascii_class {
       }
     }
   };
-  (@while $input:ident, $prefix_len:expr, $mask:expr; $unroll:expr) => {{
+  (@while $input:ident, $prefix_len:expr, $mask:expr; $unroll:expr) => {
+    skip_ascii_class!(@while $input, $prefix_len, $mask; $unroll; 0usize)
+  };
+  (@while $input:ident, $prefix_len:expr, $mask:expr; $unroll:expr; $probed:expr) => {{
     let input = $input;
     let len = input.len();
     if len < CHUNK {
       return $prefix_len(input);
     }
-    if CLASS_PROBE > 0 {
-      let Some(head) = input.get(..CLASS_PROBE) else {
+    let probed: usize = $probed;
+    if CLASS_PROBE > probed {
+      let Some(head) = input.get(probed..CLASS_PROBE) else {
         return super::cold_prefix_len_with(input, $prefix_len);
       };
       let first = $prefix_len(head);
-      if first != CLASS_PROBE {
-        return first;
+      if first != CLASS_PROBE - probed {
+        return probed + first;
       }
     }
 
