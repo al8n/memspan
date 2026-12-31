@@ -1324,95 +1324,111 @@ pub(crate) fn skip_until_pair(input: &[u8], first: u8, second: u8) -> Option<usi
   if len <= CHUNK {
     return super::scalar_skip_until_pair(input, first, second);
   }
-  let n = len - 1;
-  let (Some(a), Some(b)) = (input.get(..n), input.get(1..)) else {
-    return super::cold_find_pair(input, first, second);
-  };
   let s0 = _mm512_set1_epi8(first as i8);
   let s1 = _mm512_set1_epi8(second as i8);
 
-  let (Some(a_first), Some(b_first)) = (a.first_chunk::<CHUNK>(), b.first_chunk::<CHUNK>()) else {
+  macro_rules! check_chunk {
+    ($v:expr, $m0:expr, $off:expr) => {{
+      let m0: u64 = $m0;
+      let off: usize = $off;
+      let m1 = _mm512_cmpeq_epi8_mask($v, s1);
+      let pair = m0 & (m1 >> 1);
+      if pair != 0 {
+        return Some(off.wrapping_add(pair.trailing_zeros() as usize));
+      }
+      if (m0 >> 63) != 0 && input.get(off.wrapping_add(CHUNK)) == Some(&second) {
+        return Some(off.wrapping_add(CHUNK - 1));
+      }
+    }};
+  }
+
+  let Some(first_c) = input.first_chunk::<CHUNK>() else {
     return super::cold_find_pair(input, first, second);
   };
-  let bits = _mm512_cmpeq_epi8_mask(load_chunk(a_first), s0)
-    & _mm512_cmpeq_epi8_mask(load_chunk(b_first), s1);
-  if bits != 0 {
-    return Some(bits.trailing_zeros() as usize);
+  let v = load_chunk(first_c);
+  let m0 = _mm512_cmpeq_epi8_mask(v, s0);
+  if m0 != 0 {
+    check_chunk!(v, m0, 0);
   }
-  if n == CHUNK {
+  if len == CHUNK + 1 {
     return None;
   }
-  if n <= 2 * CHUNK {
-    let (Some(a_last), Some(b_last)) = (a.last_chunk::<CHUNK>(), b.last_chunk::<CHUNK>()) else {
+  if len <= 2 * CHUNK {
+    let Some(last_c) = input.last_chunk::<CHUNK>() else {
       return super::cold_find_pair(input, first, second);
     };
-    let bits = _mm512_cmpeq_epi8_mask(load_chunk(a_last), s0)
-      & _mm512_cmpeq_epi8_mask(load_chunk(b_last), s1);
-    return if bits != 0 {
-      Some((n - CHUNK) + bits.trailing_zeros() as usize)
-    } else {
-      None
-    };
+    let v = load_chunk(last_c);
+    let m0 = _mm512_cmpeq_epi8_mask(v, s0);
+    if m0 != 0 {
+      let m1 = _mm512_cmpeq_epi8_mask(v, s1);
+      let pair = m0 & (m1 >> 1);
+      if pair != 0 {
+        return Some((len - CHUNK).wrapping_add(pair.trailing_zeros() as usize));
+      }
+    }
+    return None;
   }
 
   let base_addr = input.as_ptr().addr();
   let align_off = CHUNK - (base_addr & (CHUNK - 1));
-  let (Some(a_aligned), Some(b_aligned)) = (a.get(align_off..), b.get(align_off..)) else {
+  let Some(aligned) = input.get(align_off..) else {
     return super::cold_find_pair(input, first, second);
   };
-  let (a_chunks, a_tail) = a_aligned.as_chunks::<CHUNK>();
-  let (b_chunks, _) = b_aligned.as_chunks::<CHUNK>();
-  if let (Some((a_sec, a_after)), Some((b_sec, b_after))) =
-    (a_chunks.split_first(), b_chunks.split_first())
-  {
-    let bits =
-      _mm512_cmpeq_epi8_mask(load_chunk(a_sec), s0) & _mm512_cmpeq_epi8_mask(load_chunk(b_sec), s1);
-    if bits != 0 {
-      return Some(a_sec.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+  if let Some((sec, after)) = chunks.split_first() {
+    let v = load_chunk(sec);
+    let m0 = _mm512_cmpeq_epi8_mask(v, s0);
+    if m0 != 0 {
+      check_chunk!(v, m0, sec.as_ptr().addr().wrapping_sub(base_addr));
     }
 
-    let (a_quads, a_rem) = a_after.as_chunks::<4>();
-    let (b_quads, b_rem) = b_after.as_chunks::<4>();
-    for ([a0, a1, a2, a3], [b0, b1, b2, b3]) in a_quads.iter().zip(b_quads.iter()) {
-      let m0 =
-        _mm512_cmpeq_epi8_mask(load_chunk(a0), s0) & _mm512_cmpeq_epi8_mask(load_chunk(b0), s1);
-      let m1 =
-        _mm512_cmpeq_epi8_mask(load_chunk(a1), s0) & _mm512_cmpeq_epi8_mask(load_chunk(b1), s1);
-      let m2 =
-        _mm512_cmpeq_epi8_mask(load_chunk(a2), s0) & _mm512_cmpeq_epi8_mask(load_chunk(b2), s1);
-      let m3 =
-        _mm512_cmpeq_epi8_mask(load_chunk(a3), s0) & _mm512_cmpeq_epi8_mask(load_chunk(b3), s1);
+    let (quads, rem) = after.as_chunks::<4>();
+    for [c0, c1, c2, c3] in quads {
+      let v0 = load_chunk(c0);
+      let v1 = load_chunk(c1);
+      let v2 = load_chunk(c2);
+      let v3 = load_chunk(c3);
+      let m0 = _mm512_cmpeq_epi8_mask(v0, s0);
+      let m1 = _mm512_cmpeq_epi8_mask(v1, s0);
+      let m2 = _mm512_cmpeq_epi8_mask(v2, s0);
+      let m3 = _mm512_cmpeq_epi8_mask(v3, s0);
       if (m0 | m1) | (m2 | m3) != 0 {
         if m0 != 0 {
-          return Some(a0.as_ptr().addr().wrapping_sub(base_addr) + m0.trailing_zeros() as usize);
+          check_chunk!(v0, m0, c0.as_ptr().addr().wrapping_sub(base_addr));
         }
         if m1 != 0 {
-          return Some(a1.as_ptr().addr().wrapping_sub(base_addr) + m1.trailing_zeros() as usize);
+          check_chunk!(v1, m1, c1.as_ptr().addr().wrapping_sub(base_addr));
         }
         if m2 != 0 {
-          return Some(a2.as_ptr().addr().wrapping_sub(base_addr) + m2.trailing_zeros() as usize);
+          check_chunk!(v2, m2, c2.as_ptr().addr().wrapping_sub(base_addr));
         }
-        return Some(a3.as_ptr().addr().wrapping_sub(base_addr) + m3.trailing_zeros() as usize);
+        if m3 != 0 {
+          check_chunk!(v3, m3, c3.as_ptr().addr().wrapping_sub(base_addr));
+        }
       }
     }
 
-    for (ac, bc) in a_rem.iter().zip(b_rem.iter()) {
-      let bits =
-        _mm512_cmpeq_epi8_mask(load_chunk(ac), s0) & _mm512_cmpeq_epi8_mask(load_chunk(bc), s1);
-      if bits != 0 {
-        return Some(ac.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+    for c in rem {
+      let v = load_chunk(c);
+      let m0 = _mm512_cmpeq_epi8_mask(v, s0);
+      if m0 != 0 {
+        check_chunk!(v, m0, c.as_ptr().addr().wrapping_sub(base_addr));
       }
     }
   }
 
-  if !a_tail.is_empty() {
-    let (Some(a_last), Some(b_last)) = (a.last_chunk::<CHUNK>(), b.last_chunk::<CHUNK>()) else {
+  if !tail.is_empty() {
+    let Some(last_c) = input.last_chunk::<CHUNK>() else {
       return super::cold_find_pair(input, first, second);
     };
-    let bits = _mm512_cmpeq_epi8_mask(load_chunk(a_last), s0)
-      & _mm512_cmpeq_epi8_mask(load_chunk(b_last), s1);
-    if bits != 0 {
-      return Some((n - CHUNK) + bits.trailing_zeros() as usize);
+    let v = load_chunk(last_c);
+    let m0 = _mm512_cmpeq_epi8_mask(v, s0);
+    if m0 != 0 {
+      let m1 = _mm512_cmpeq_epi8_mask(v, s1);
+      let pair = m0 & (m1 >> 1);
+      if pair != 0 {
+        return Some((len - CHUNK).wrapping_add(pair.trailing_zeros() as usize));
+      }
     }
   }
   None
