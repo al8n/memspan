@@ -1283,7 +1283,7 @@ where
 #[cfg_attr(debug_assertions, inline)]
 #[cfg_attr(not(debug_assertions), inline(always))]
 #[cfg(target_feature = "neon")]
-pub(crate) fn skip_until<Nd>(input: &[u8], needles: Nd) -> Option<usize>
+pub(crate) fn skip_until<const HEAD_PROBED: bool, Nd>(input: &[u8], needles: Nd) -> Option<usize>
 where
   Nd: Needles,
 {
@@ -1299,6 +1299,8 @@ where
     LARGE_NEEDLE_PROBE
   } else if crate::needles::fixed_count(&needles) {
     NEEDLE_PROBE
+  } else if HEAD_PROBED && len > 64 && super::NEEDLE_PROBE_OVERRIDE.is_none() {
+    0
   } else {
     SHORT_NEEDLE_PROBE
   };

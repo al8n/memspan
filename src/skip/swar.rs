@@ -134,6 +134,67 @@ fn find<const N: usize>(input: &[u8], needles: [u8; N], non_ascii: bool) -> Opti
   Some(start + at)
 }
 
+/// Searches an eight-byte head slice in one `u64` word for `set` (up to eight
+/// needles, plus optional non-ASCII matching). Returns the lowest match index
+/// in `0..8`, or `None` when none of those eight bytes matches.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+))]
+#[inline(always)]
+pub(crate) fn probe_first8(first8: &[u8; 8], set: NeedleSet<'_>) -> Option<usize> {
+  let word = u64::from_le_bytes(*first8);
+  let mut flags = if set.non_ascii() { word & HI } else { 0 };
+  match *set.bytes() {
+    [] => {}
+    [a] => {
+      flags |= zero_flags(word ^ splat(a));
+    }
+    [a, b] => {
+      flags |= zero_flags(word ^ splat(a)) | zero_flags(word ^ splat(b));
+    }
+    [a, b, c] => {
+      flags |=
+        zero_flags(word ^ splat(a)) | zero_flags(word ^ splat(b)) | zero_flags(word ^ splat(c));
+    }
+    [a, b, c, d] => {
+      flags |= (zero_flags(word ^ splat(a)) | zero_flags(word ^ splat(b)))
+        | (zero_flags(word ^ splat(c)) | zero_flags(word ^ splat(d)));
+    }
+    [a, b, c, d, e] => {
+      flags |= (zero_flags(word ^ splat(a)) | zero_flags(word ^ splat(b)))
+        | (zero_flags(word ^ splat(c)) | zero_flags(word ^ splat(d)))
+        | zero_flags(word ^ splat(e));
+    }
+    [a, b, c, d, e, f] => {
+      flags |= (zero_flags(word ^ splat(a)) | zero_flags(word ^ splat(b)))
+        | (zero_flags(word ^ splat(c)) | zero_flags(word ^ splat(d)))
+        | (zero_flags(word ^ splat(e)) | zero_flags(word ^ splat(f)));
+    }
+    [a, b, c, d, e, f, g] => {
+      flags |= ((zero_flags(word ^ splat(a)) | zero_flags(word ^ splat(b)))
+        | (zero_flags(word ^ splat(c)) | zero_flags(word ^ splat(d))))
+        | ((zero_flags(word ^ splat(e)) | zero_flags(word ^ splat(f)))
+          | zero_flags(word ^ splat(g)));
+    }
+    [a, b, c, d, e, f, g, h] => {
+      flags |= ((zero_flags(word ^ splat(a)) | zero_flags(word ^ splat(b)))
+        | (zero_flags(word ^ splat(c)) | zero_flags(word ^ splat(d))))
+        | ((zero_flags(word ^ splat(e)) | zero_flags(word ^ splat(f)))
+          | (zero_flags(word ^ splat(g)) | zero_flags(word ^ splat(h))));
+    }
+    _ => return None,
+  }
+  if flags != 0 {
+    Some((flags.trailing_zeros() / 8) as usize)
+  } else {
+    None
+  }
+}
+
 /// The lowest index `i` with `i + 1 < input.len()` such that
 /// `input[i] == first && input[i + 1] == second`, or `None`.
 ///
