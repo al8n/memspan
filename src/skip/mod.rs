@@ -1359,6 +1359,16 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.prefix_len(input);
       }
+      if NEEDLE_PROBE_OVERRIDE.is_none()
+        && let Some(head) = input.first_chunk::<8>()
+      {
+        let first = needles.prefix_len(head);
+        if first != 8 {
+          #[cfg(memspan_tier_probe)]
+          crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+          return first;
+        }
+      }
       #[cfg(target_arch = "x86_64")]
       if PLAIN
         && input.len() < 32
