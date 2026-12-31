@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check the machine code of the mask step and of `ascii_str` in the shims' binary.
+"""Check the machine code of the mask step, `ascii_str` and `push_until_in` in the shims' binary.
 
     python3 ci/mask_code.py BINARY      after a release build of `no-panic-shims`
     python3 ci/mask_code.py --selftest  proves that every rule bites, with no build
@@ -8,7 +8,8 @@ The tests see a wrong answer. Each rule here is about code that answers right
 and is slow, so no test fails on it:
 
 - a scan that should stay in its caller's region has become a call, which for
-  `ascii_str` is the kernel for up to 64 bytes;
+  `ascii_str` is the kernel for up to 64 bytes and for `push_until_in` with a
+  single-octet class is any call (including `memcpy`);
 - positions are gathered in a vector register, to store several at once;
 - AVX-512's compression writes to memory, many times slower on Zen 4;
 - bits or zeros are counted in software;
@@ -65,6 +66,9 @@ RULES = {
         # Two classes for 64 bytes and one for 32.
         Rule(("enter_avx512", "DispatchClassMasks"), {r"vptestn?mb ": 2}, CALL_X86),
         Rule(("enter_avx2", "DispatchClassMasks"), {r"vpmovmskb ": 5}, CALL_X86),
+        # No call out of the region in `push_until_in` for a single-octet class at AVX2.
+        Rule(("enter_avx2", "DispatchRoomPushUntilIn"), {}, CALL_X86),
+        Rule(("enter_avx2", "DispatchStrRoomPushUntilIn"), {}, CALL_X86),
         Rule(("enter_avx512", "DispatchAsciiStr"), {}, SHORT_TEXT),
         Rule(("enter_avx2", "DispatchAsciiStr"), {}, SHORT_TEXT),
     ],
@@ -75,6 +79,8 @@ RULES = {
             {r"(?:ins|mov) +v\d+\.[hsd]\[": "positions gathered in a vector register"} | CALL_ARM,
         ),
         Rule(("shim_dispatch_class_masks",), {r"cmtst ": 10, r"addp +v": 11}, CALL_ARM),
+        Rule(("shim_dispatch_room_push_until_in",), {}, CALL_ARM),
+        Rule(("shim_dispatch_str_room_push_until_in",), {}, CALL_ARM),
         Rule(("shim_dispatch_ascii_str",), {}, SHORT_TEXT),
     ],
 }
@@ -134,6 +140,9 @@ def selftest() -> int:
         text = listing(f"enter_avx512::<{name}>", avx512) + listing(f"enter_avx2::<{name}>", avx2)
         return "\n".join(check(text, rules))
 
+    room_rules = [r for r in RULES["x86_64"] if "DispatchRoomPushUntilIn" in r.name]
+    room_ok = ["vmovdqu (%rsi),%ymm0", "vpcmpeqb %ymm1,%ymm0,%ymm2", "vpmovmskb %ymm2,%eax"]
+
     cases = {
         "good code": (verdict(compressed, written), ""),
         "the call for many positions": (
@@ -157,6 +166,19 @@ def selftest() -> int:
         "a merged store": (verdict(compressed, written[2:]), "is there 5 times, not 6"),
         "a software count": (verdict(compressed, [*written, "bsf %rax,%rcx"]), "counted in software"),
         "a call": (verdict([*compressed, "call 2000 <f>"], written), "a call out of the region"),
+        "push_until_in inline": (
+            "\n".join(check(listing("enter_avx2::<DispatchRoomPushUntilIn>", room_ok), room_rules)),
+            "",
+        ),
+        "push_until_in call": (
+            "\n".join(
+                check(
+                    listing("enter_avx2::<DispatchRoomPushUntilIn>", [*room_ok, "call 2000 <memcpy@plt>"]),
+                    room_rules,
+                )
+            ),
+            "a call out of the region",
+        ),
     }
     failed = [what for what, (got, want) in cases.items() if (want not in got) or (not want and got)]
     for what in failed:
