@@ -1034,11 +1034,6 @@ mod driver {
       build: build_crlf,
       run: run_dispatch_region,
     },
-    Case {
-      name: "first_of_class_16",
-      build: build_blocks,
-      run: run_first_of_class_16,
-    },
   ];
 
   fn find_case(name: &str) -> &'static Case {
