@@ -137,6 +137,12 @@ impl<'b> ByteRoom<'b> {
 /// and [`truncate`](Self::truncate) keep whole characters. A scan may
 /// overwrite bytes in the spare part, so keep nothing there.
 ///
+/// Every store into the backing buffer writes a copy of a byte from a pushed
+/// `&str`, never an uninitialized byte — including in the spare part behind
+/// the written text. Callers who lend an initialized `&mut [u8]` as
+/// `&mut [MaybeUninit<u8>]` may therefore read all of its bytes back once the
+/// `StrRoom` borrow ends.
+///
 /// ```
 /// use core::mem::MaybeUninit;
 /// use memspan::{Class, ClassSpec, StrRoom};
@@ -188,8 +194,12 @@ impl<'b> StrRoom<'b> {
   }
 
   /// Appends as many whole characters as fit up to, but excluding, the
-  /// first byte in `C`. Returns the number of bytes appended. The scan may
-  /// overwrite spare bytes.
+  /// first byte in `C`. Returns the number of bytes appended.
+  ///
+  /// The scan may write past the returned count into the spare part (for
+  /// instance, up to the end of a scanned block or bytes of a character cut
+  /// off by capacity), but every byte it stores is a copy of a byte from
+  /// `text` and never uninitialized.
   ///
   /// A class containing any non-ASCII byte is a compile-time error.
   /// An ASCII match always starts a character.
@@ -204,6 +214,10 @@ impl<'b> StrRoom<'b> {
   }
 
   /// [`push_until`](Self::push_until) inside a region, at the tier of `scan`.
+  ///
+  /// Like [`push_until`](Self::push_until), it may write past the returned
+  /// count into the spare part, storing only copies of bytes from `text` and
+  /// never uninitialized bytes.
   #[inline(always)]
   pub fn push_until_in<C: ClassSpec, S: Scanner>(&mut self, scan: S, text: &str) -> usize {
     const { assert!(C::TABLE.ascii_only, "StrRoom requires an ASCII class") };
