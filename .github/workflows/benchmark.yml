@@ -41,8 +41,121 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Deterministic Valgrind Callgrind instruction and branch counts across the F3
+  # workloads (`ci/ab_icount.py`). Runs on pull requests, `main`, and manual
+  # dispatches; wall-clock Criterion and A/B jobs below stay off pull requests.
+  icount:
+    name: icount-ubuntu-x86_64
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+
+      - name: Selftest icount tooling
+        run: python3 ci/ab_icount.py --selftest
+
+      - name: Resolve base revision and tier policy
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_INPUT: ${{ inputs.base || '' }}
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          set -euo pipefail
+          head_rev="$(git rev-parse HEAD)"
+          if [ "$EVENT_NAME" = "push" ]; then
+            base_rev="$head_rev"
+          elif [ -n "$BASE_INPUT" ]; then
+            if ! git cat-file -e "${BASE_INPUT}^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$BASE_INPUT"
+            fi
+            base_rev="$(git rev-parse --verify "${BASE_INPUT}^{commit}")"
+          else
+            if ! git rev-parse --verify "origin/$BASE_REF" >/dev/null 2>&1; then
+              git fetch --no-tags origin "$BASE_REF"
+            fi
+            base_rev="$(git merge-base HEAD "origin/$BASE_REF")"
+          fi
+
+          if git cat-file -e "${base_rev}:src/tier.rs" 2>/dev/null; then
+            if ! missing="$(bash ci/cpu_tier.sh missing avx2)"; then
+              echo "::error::this runner reports no ${missing:-flags line}, so icount cannot run at AVX2"
+              exit 1
+            fi
+            pin_rustflags="--cfg memspan_disable_avx512"
+          else
+            pin_rustflags=""
+          fi
+
+          {
+            echo "ICOUNT_BASE_REV=$base_rev"
+            echo "ICOUNT_HEAD_REV=$head_rev"
+            echo "ICOUNT_RUSTFLAGS=$pin_rustflags"
+          } >> "$GITHUB_ENV"
+
+          {
+            echo "## icount (Callgrind)"
+            echo ""
+            echo "- base \`${base_rev}\`, head \`${head_rev}\`"
+            echo "- rustflags: \`${pin_rustflags:-<none>}\`"
+            echo ""
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Cache cargo registry
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-bench-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bench-reg-
+
+      - name: Restore cargo registry cache
+        if: github.ref != 'refs/heads/main'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-bench-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bench-reg-
+
+      - name: Install Rust
+        run: rustup update stable --no-self-update && rustup default stable && rustc --version
+
+      - name: Install Valgrind
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends valgrind
+          valgrind --version
+
+      - name: Count instructions and branches under Callgrind
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/icount"
+          git worktree add --detach "$RUNNER_TEMP/icount/base" "$ICOUNT_BASE_REV"
+          icount_table="$RUNNER_TEMP/icount/icount-table.md"
+          python3 ci/ab_icount.py \
+            --base-tree "$RUNNER_TEMP/icount/base" \
+            --head-tree "$PWD" \
+            --work-dir "$RUNNER_TEMP/icount/work" \
+            --rustflags "$ICOUNT_RUSTFLAGS" \
+            | tee "$icount_table"
+          if ! grep -q '^|' "$icount_table"; then
+            echo "::error::ci/ab_icount.py produced an empty table"
+            exit 1
+          fi
+          cat "$icount_table" >> "$GITHUB_STEP_SUMMARY"
+
   benchmark:
     name: ${{ matrix.job_label }}
+    if: github.event_name != 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -147,17 +260,11 @@ jobs:
         run: |
           Get-CimInstance Win32_Processor | Select-Object Name, Manufacturer, NumberOfCores, NumberOfLogicalProcessors | Format-List
 
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-bench-${{ matrix.cache_key }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-bench-${{ matrix.cache_key }}-
-            ${{ runner.os }}-bench-
+          key: bench-${{ matrix.cache_key }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run benchmarks (${{ matrix.tier1_label }})
         shell: bash
@@ -247,7 +354,7 @@ jobs:
   # measures unpinned native tiers when both sides have `Tier`.
   ab:
     name: ab-ubuntu-x86_64
-    if: github.event_name != 'push'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 120
@@ -337,6 +444,16 @@ jobs:
             echo "- rule: ${rule}"
             echo ""
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore cargo registry cache
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-bench-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bench-reg-
 
       - name: Install Rust
         shell: bash
@@ -639,7 +756,7 @@ jobs:
 
   ab-native:
     name: ab-native-ubuntu-x86_64
-    if: github.event_name != 'push'
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     continue-on-error: true
     timeout-minutes: 120
@@ -706,6 +823,17 @@ jobs:
             echo "- rule: base has src/tier.rs -> unpinned native run (no memspan_disable_avx512) to compare native AVX-512 or native AVX2 kernels directly"
             echo ""
           } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Restore cargo registry cache
+        if: env.AB_NATIVE_SKIP != '1'
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-${{ runner.arch }}-bench-reg-${{ hashFiles('**/Cargo.toml') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-bench-reg-
 
       - name: Install Rust
         if: env.AB_NATIVE_SKIP != '1'

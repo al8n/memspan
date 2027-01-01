@@ -55,16 +55,11 @@ jobs:
           rustup default stable
           rustup component add llvm-tools-preview
 
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-coverage-x86_64-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-coverage-x86_64-
+          key: coverage-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
@@ -172,16 +167,11 @@ jobs:
           rustup default stable
           rustup component add llvm-tools-preview
 
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-coverage-aarch64-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-coverage-aarch64-
+          key: coverage-aarch64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
@@ -245,16 +235,11 @@ jobs:
           rustup default stable
           rustup component add llvm-tools-preview
 
-      - name: Cache cargo build and registry
-        uses: actions/cache@v6
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-coverage-windows-x86_64-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-coverage-windows-x86_64-
+          key: coverage-windows-x86_64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install cargo-llvm-cov
         uses: taiki-e/install-action@v2
