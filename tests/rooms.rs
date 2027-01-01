@@ -472,8 +472,8 @@ const _: () = {
 #[test]
 fn into_room_returns_the_whole_room() {
   // Pin the return types so `into_room` cannot regress to exposing `[MaybeUninit<u8>]`.
-  let _: fn(ByteWriter<'_>) -> &mut Room = ByteWriter::into_room;
-  let _: fn(StrWriter<'_>) -> &mut Room = StrWriter::into_room;
+  let _: fn(ByteWriter<'static>) -> &'static mut Room = ByteWriter::into_room;
+  let _: fn(StrWriter<'static>) -> &'static mut Room = StrWriter::into_room;
 
   let mut empty = [MaybeUninit::uninit(); 0];
   let room: &mut Room = ByteWriter::new(Room::uninit(&mut empty)).into_room();
