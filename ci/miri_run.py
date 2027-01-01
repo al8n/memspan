@@ -47,6 +47,11 @@ DEFAULT_HEAVY_ORDER = (
     "rooms",
 )
 
+# Binaries whose individual tests are scheduled one per batch (`size=1`) so
+# slow unit tests fan out across all available cores instead of serializing
+# inside a multi-test batch.
+SINGLE_TEST_BINARIES = frozenset({"lib"})
+
 
 def parse_terse_list(stdout: str) -> list[str]:
     clean = ANSI_RE.sub("", stdout)
@@ -88,11 +93,15 @@ def parse_batch_output(stdout: str, expected_count: int) -> tuple[int, int]:
     return passed, ignored
 
 
-def chunk_tests(tests: list[str], workers: int, heavy: bool) -> list[list[str]]:
+def chunk_tests(
+    tests: list[str], workers: int, heavy: bool, *, single: bool = False
+) -> list[list[str]]:
     """Split one binary's tests into balanced batches for the worker pool."""
     n = len(tests)
     if n == 0:
         return []
+    if single:
+        return [[t] for t in tests]
     if heavy:
         if n <= 10:
             size = 1
@@ -253,7 +262,9 @@ def run_suite(args: argparse.Namespace) -> int:
     work_items: list[tuple[str, list[str], list[str]]] = []
     for name, flags in binaries:
         tests = listed[name]
-        for batch in chunk_tests(tests, workers, name in heavy_set):
+        for batch in chunk_tests(
+            tests, workers, name in heavy_set, single=name in SINGLE_TEST_BINARIES
+        ):
             work_items.append((name, flags, batch))
 
     print(
@@ -281,8 +292,13 @@ def run_suite(args: argparse.Namespace) -> int:
             else:
                 passed_by_bin[name] += passed
                 ignored_by_bin[name] += ignored
+                detail = ""
+                if len(batch) == 1:
+                    detail = f": {batch[0]}"
+                elif elapsed >= 30.0:
+                    detail = f": {', '.join(batch)}"
                 print(
-                    f"[ok]   {name} ({passed} passed, {ignored} ignored, {elapsed:.1f}s)",
+                    f"[ok]   {name} ({passed} passed, {ignored} ignored, {elapsed:.1f}s){detail}",
                     flush=True,
                 )
 
@@ -322,7 +338,8 @@ def run_suite(args: argparse.Namespace) -> int:
         return 1
 
     print(
-        f"miri_run: ok ({total_passed} passed, {total_ignored} ignored in {total_elapsed:.1f}s)"
+        f"miri_run: ok ({total_passed} passed, {total_ignored} ignored, "
+        f"expected {total_listed} in {total_elapsed:.1f}s)"
     )
     return 0
 
@@ -361,13 +378,19 @@ def selftest() -> int:
         except ValueError:
             pass
 
-    # 4. Chunking preserves every element exactly once.
+    # 4. Chunking preserves every element exactly once; single=True uses size=1.
     for heavy in (False, True):
         for n in (0, 1, 5, 10, 18, 28, 40):
             items = [f"t{i}" for i in range(n)]
             chunks = chunk_tests(items, workers=4, heavy=heavy)
             flat = [x for c in chunks for x in c]
             assert flat == items, (heavy, n, flat)
+
+    assert "lib" in SINGLE_TEST_BINARIES
+    for n in (0, 1, 5, 10, 28, 40):
+        items = [f"t{i}" for i in range(n)]
+        chunks = chunk_tests(items, workers=4, heavy=True, single=True)
+        assert chunks == [[t] for t in items], (n, chunks)
 
     # 5. Ordering places heavy binaries first in priority order.
     ordered = order_binaries(
