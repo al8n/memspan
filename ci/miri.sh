@@ -36,7 +36,10 @@ case "$model" in
 esac
 
 setup_nightly() {
-  rustup toolchain install nightly --component miri --component rust-src || return 1
+  if ! rustup component list --installed --toolchain nightly 2>/dev/null | grep -q '^miri-' \
+     || ! rustup component list --installed --toolchain nightly 2>/dev/null | grep -q '^rust-src'; then
+    rustup toolchain install nightly --no-self-update --component miri --component rust-src || return 1
+  fi
   rustup override set nightly || return 1
 }
 

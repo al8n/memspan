@@ -140,7 +140,7 @@ on:
         required: false
         default: ubuntu-latest
   schedule:
-    - cron: "0 3 1 * *"
+    - cron: "0 6 26 * *"
 
 env:
   CARGO_TERM_COLOR: always
