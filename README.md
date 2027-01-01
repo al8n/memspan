@@ -51,14 +51,14 @@ available SIMD backend at runtime:
 
 ```toml
 [dependencies]
-memspan = "0.2"
+memspan = "0.3"
 ```
 
 For `no_std` without an allocator:
 
 ```toml
 [dependencies]
-memspan = { version = "0.2", default-features = false }
+memspan = { version = "0.3", default-features = false }
 ```
 
 ## Built-in classes
@@ -131,22 +131,25 @@ assert_eq!(memspan::ascii_str("caf\u{e9}".as_bytes()), None);
 
 ## Writing into spare capacity
 
-`ByteRoom` and `StrRoom` write into a caller's `&mut [MaybeUninit<u8>]`.
+`ByteWriter` and `StrWriter` write into a `Room`, which a caller lends with
+`Room::new` out of a `&mut [u8]`, or with `Room::uninit` out of a
+`&mut [MaybeUninit<u8>]`.
 `push` appends the whole input or leaves the room unchanged. `push_until`
 and `push_until_in` copy as much as fits before the first byte of a class,
-either standalone or inside an entered region. For `StrRoom`
+either standalone or inside an entered region. For `StrWriter`
 the class must be ASCII and only whole characters count. The scan may
-overwrite spare bytes.
+overwrite spare bytes, but it never makes one uninitialized, so whoever lent a
+`&mut [u8]` can read all of it again. Of bytes lent with `Room::uninit`, only
+the written part is initialized for sure.
 
 ```rust
-use core::mem::MaybeUninit;
-use memspan::ByteRoom;
+use memspan::{ByteWriter, Room};
 
-let mut buf = [MaybeUninit::uninit(); 4];
-let mut room = ByteRoom::new(&mut buf);
-assert!(room.push(b"\xff\x00"));
-assert!(!room.push(b"abc"));
-let (bytes, spare) = room.into_parts();
+let mut buf = [0; 4];
+let mut writer = ByteWriter::new(Room::new(&mut buf));
+assert!(writer.push(b"\xff\x00"));
+assert!(!writer.push(b"abc"));
+let (bytes, spare) = writer.into_parts();
 assert_eq!(bytes, b"\xff\x00");
 assert_eq!(spare.len(), 2);
 ```

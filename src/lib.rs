@@ -16,7 +16,7 @@ mod ascii;
 pub use ascii::{ascii_str, ascii_str_with};
 
 mod room;
-pub use room::{ByteRoom, StrRoom};
+pub use room::{ByteWriter, Room, StrWriter};
 
 mod needles;
 

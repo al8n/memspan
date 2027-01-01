@@ -8,7 +8,7 @@
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;
-use memspan::{ByteRoom, Class, ClassSpec, Scanner, StrRoom, WithTier};
+use memspan::{ByteWriter, Class, ClassSpec, Room, Scanner, StrWriter, WithTier};
 
 /// The delimiters of a header field.
 struct Delimiter;
@@ -114,21 +114,21 @@ impl WithTier for RoomsIn<'_> {
   fn call<S: Scanner>(self, scan: S) {
     let mut buf = Box::<[u8]>::new_uninit_slice(self.capacity);
 
-    let mut bytes = ByteRoom::new(&mut buf);
+    let mut bytes = ByteWriter::new(Room::uninit(&mut buf));
     assert_eq!(
       bytes.push_until_in::<NineRows, _>(scan, self.input),
       self.want_nine
     );
     assert_eq!(bytes.as_bytes(), &self.input[..self.want_nine]);
 
-    let mut bytes = ByteRoom::new(&mut buf);
+    let mut bytes = ByteWriter::new(Room::uninit(&mut buf));
     assert_eq!(
       bytes.push_until_in::<Backslash, _>(scan, self.input),
       self.want_backslash
     );
     assert_eq!(bytes.as_bytes(), &self.input[..self.want_backslash]);
 
-    let mut text = StrRoom::new(&mut buf);
+    let mut text = StrWriter::new(Room::uninit(&mut buf));
     assert_eq!(
       text.push_until_in::<Delimiter, _>(scan, self.text),
       self.want_delim
@@ -143,7 +143,7 @@ impl WithTier for RoomsIn<'_> {
 /// the text oracle so the limit can fall partway through a UTF-8 encoding.
 fn rooms(input: &[u8], capacity: usize) {
   let mut buf = Box::<[u8]>::new_uninit_slice(capacity);
-  let mut bytes = ByteRoom::new(&mut buf);
+  let mut bytes = ByteWriter::new(Room::uninit(&mut buf));
   let want_nine = input
     .iter()
     .take(capacity)
@@ -157,12 +157,12 @@ fn rooms(input: &[u8], capacity: usize) {
     .take(capacity)
     .take_while(|&&byte| byte != b'\\')
     .count();
-  let mut bytes = ByteRoom::new(&mut buf);
+  let mut bytes = ByteWriter::new(Room::uninit(&mut buf));
   assert_eq!(bytes.push_until::<Backslash>(input), want_backslash);
   assert_eq!(bytes.as_bytes(), &input[..want_backslash]);
 
   let text_input = String::from_utf8_lossy(input);
-  let mut text = StrRoom::new(&mut buf);
+  let mut text = StrWriter::new(Room::uninit(&mut buf));
   let want_delim = text_input
     .char_indices()
     .find(|&(i, c)| i + c.len_utf8() > capacity || matches!(c, ':' | '\r' | '\n'))

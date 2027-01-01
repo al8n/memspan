@@ -124,12 +124,12 @@ jobs:
           bash ci/must_fail.sh "the probe of a misspelt probe cfg"
           'but this build lacks' 'so it counts nothing'
           -- bash ci/tier_probe.sh scalar cargo test --target x86_64-unknown-linux-gnu
-      - name: StrRoom rejects non-ASCII classes (MUST FAIL)
+      - name: StrWriter rejects non-ASCII classes (MUST FAIL)
         shell: bash
         run: |
           for kind in byte range; do
-            bash ci/must_fail.sh "StrRoom with a non-ASCII $kind" \
-              'E0080' 'StrRoom requires an ASCII class' \
+            bash ci/must_fail.sh "StrWriter with a non-ASCII $kind" \
+              'E0080' 'StrWriter requires an ASCII class' \
               -- cargo rustc --test rooms --target x86_64-unknown-linux-gnu -- \
               --cfg "memspan_room_non_ascii=\"$kind\""
           done
@@ -904,6 +904,12 @@ jobs:
               'WARNING: MemorySanitizer: use-of-uninitialized-value' \
               -- cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --lib \
               room::unwritten_room_byte -- --exact --nocapture || return 1
+            RUSTFLAGS="-Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memspan_tier_probe --cfg memspan_canary_uninit ${cfgs}" \
+              bash ci/must_fail.sh "a copy that empties a plain byte under MSan" \
+              'running 1 test' \
+              'WARNING: MemorySanitizer: use-of-uninitialized-value' \
+              -- cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --test rooms \
+              -- --exact plain_bytes_stay_readable_behind_a_match_in_every_place || return 1
           }
 
           for tier in $TIERS; do
@@ -1002,6 +1008,16 @@ jobs:
           'WARNING: MemorySanitizer: use-of-uninitialized-value'
           -- cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --lib
           room::unwritten_room_byte -- --exact --nocapture
+      - name: A copy that empties a plain byte under MSan (MUST FAIL)
+        if: env.HOLDS_TIER == 'yes'
+        env:
+          RUSTFLAGS: -Dwarnings -Zsanitizer=memory -Zsanitizer-memory-track-origins --cfg memspan_tier_probe --cfg memspan_canary_uninit
+        run: >-
+          bash ci/must_fail.sh "a copy that empties a plain byte under MSan"
+          'running 1 test'
+          'WARNING: MemorySanitizer: use-of-uninitialized-value'
+          -- cargo test -Zbuild-std --target x86_64-unknown-linux-gnu --test rooms
+          -- --exact plain_bytes_stay_readable_behind_a_match_in_every_place
       - name: Keep the probe's counts, for `avx512-ran`
         if: env.HOLDS_TIER == 'yes'
         uses: actions/upload-artifact@v7
@@ -1032,7 +1048,7 @@ jobs:
           - group: riscv
             specs: 'riscv64gc-unknown-linux-gnu:scalar'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo build and registry
@@ -1050,7 +1066,7 @@ jobs:
         run: bash ci/miri.sh targets sb ${{ matrix.specs }}
 
   # Tree Borrows Miri over all 6 Linux targets (parallelized across all runner
-  # cores so every leg finishes in ~20-38 minutes, well under 60 minutes).
+  # cores). A leg takes 30 to 60 minutes.
   # `aarch64-apple-darwin` runs in `macos-miri-tb`.
   miri-tb:
     name: miri-tb-${{ matrix.group }}
@@ -1071,7 +1087,7 @@ jobs:
           - group: s390x
             specs: 's390x-unknown-linux-gnu:scalar'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo build and registry
