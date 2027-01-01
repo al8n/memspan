@@ -1,4 +1,4 @@
-# 0.3.0 (unreleased)
+# 0.3.0 (January 2nd, 2027)
 
 BREAKING
 
