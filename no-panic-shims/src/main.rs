@@ -37,7 +37,7 @@
 
 use std::{hint::black_box, mem::MaybeUninit, process::ExitCode};
 
-use memspan::{ByteRoom, Class, ClassSpec, Scanner, StrRoom, Tier, WithTier};
+use memspan::{ByteRoom, Class, ClassSpec, Room, Scanner, StrRoom, Tier, WithTier};
 
 /// One shim: `#[no_panic]` in a release build, never inlined, and its answer
 /// through `black_box`, so the call to it cannot be deleted.
@@ -661,7 +661,7 @@ impl WithTier for DispatchAsciiStr<'_> {
 }
 
 struct DispatchRoomPushUntilIn<'a> {
-  buf: &'a mut [MaybeUninit<u8>],
+  room: &'a mut Room,
   bytes: &'a [u8],
 }
 
@@ -670,13 +670,13 @@ impl WithTier for DispatchRoomPushUntilIn<'_> {
 
   #[inline(always)]
   fn call<S: Scanner>(self, scan: S) -> usize {
-    let mut room = ByteRoom::new(self.buf);
+    let mut room = ByteRoom::new(self.room);
     room.push_until_in::<Backslash, _>(scan, self.bytes)
   }
 }
 
 struct DispatchStrRoomPushUntilIn<'a> {
-  buf: &'a mut [MaybeUninit<u8>],
+  room: &'a mut Room,
   text: &'a str,
 }
 
@@ -685,7 +685,7 @@ impl WithTier for DispatchStrRoomPushUntilIn<'_> {
 
   #[inline(always)]
   fn call<S: Scanner>(self, scan: S) -> usize {
-    let mut room = StrRoom::new(self.buf);
+    let mut room = StrRoom::new(self.room);
     room.push_until_in::<Backslash, _>(scan, self.text)
   }
 }
@@ -719,7 +719,7 @@ shim! {
 
 shim! {
   fn shim_rooms(buf: &mut [MaybeUninit<u8>], bytes: &[u8], text: &str, len: usize) -> usize {
-    let mut raw = ByteRoom::new(buf);
+    let mut raw = ByteRoom::new(Room::uninit(buf));
     black_box(raw.push(bytes));
     black_box(raw.truncate(len));
     black_box((raw.len(), raw.is_empty(), raw.spare(), raw.as_bytes()));
@@ -729,6 +729,7 @@ shim! {
     black_box(utf8.truncate(len));
     black_box((utf8.len(), utf8.is_empty(), utf8.spare(), utf8.as_str()));
     let (second, spare) = utf8.into_parts();
+    black_box(Room::new(first).is_empty());
     black_box((first, second));
     spare.len()
   }
@@ -866,7 +867,7 @@ shim! {
     buf: &mut [MaybeUninit<u8>],
     bytes: &[u8],
   ) -> usize {
-    tier.dispatch(DispatchRoomPushUntilIn { buf, bytes })
+    tier.dispatch(DispatchRoomPushUntilIn { room: Room::uninit(buf), bytes })
   }
 }
 
@@ -876,7 +877,7 @@ shim! {
     buf: &mut [MaybeUninit<u8>],
     text: &str,
   ) -> usize {
-    tier.dispatch(DispatchStrRoomPushUntilIn { buf, text })
+    tier.dispatch(DispatchStrRoomPushUntilIn { room: Room::uninit(buf), text })
   }
 }
 

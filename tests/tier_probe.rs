@@ -525,7 +525,7 @@ mod probe {
     };
     for len in [0, 1, 3, 4, 7, 8, 15, 16, 17, 31, 32, 33, 63, 64, 65, 96, 97] {
       let mut buf = [std::mem::MaybeUninit::uninit(); 128];
-      let mut room = memspan::ByteRoom::new(&mut buf);
+      let mut room = memspan::ByteRoom::new(memspan::Room::uninit(&mut buf));
       __tier_probe::reset();
       assert_eq!(room.push_until::<Word>(&[b'.'; 128][..len]), len);
       let hits = __tier_probe::snapshot();
