@@ -1417,10 +1417,10 @@ where
         return needles.prefix_len(input);
       }
       if NEEDLE_PROBE_OVERRIDE.is_none()
-        && let Some(head) = input.first_chunk::<8>()
+        && let Some(head) = input.first_chunk::<4>()
       {
         let first = needles.prefix_len(head);
-        if first != 8 {
+        if first != 4 {
           #[cfg(memspan_tier_probe)]
           crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
           return first;

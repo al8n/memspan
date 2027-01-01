@@ -1214,7 +1214,7 @@ where
   };
   let pre_probed =
     if crate::needles::head_probed(&needles) && super::NEEDLE_PROBE_OVERRIDE.is_none() {
-      8usize
+      4usize
     } else {
       0usize
     };
