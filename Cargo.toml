@@ -108,7 +108,8 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   # which CI's memory gates must each report. Unset in every shipped build.
   'cfg(memspan_canary_overread)',
   # MemorySanitizer must catch both an unwritten haystack byte and a room
-  # whose length counts an unwritten byte.
+  # whose length counts an unwritten byte. It and Miri must catch a copy that
+  # takes the value from a plain byte behind the text.
   'cfg(memspan_canary_uninit)',
   # Each class must fail to compile when passed to StrRoom::push_until.
   'cfg(memspan_room_non_ascii, values("byte", "range"))',

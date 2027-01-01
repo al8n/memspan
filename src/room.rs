@@ -371,6 +371,12 @@ impl<C: ClassSpec> WithTier for CopyUntil<'_, C> {
     if n == 0 {
       return 0;
     }
+    // Deliberate defect for Miri and MemorySanitizer: the copy also reaches the
+    // byte behind `n`, for which it has no value. Unset in every shipped build.
+    #[cfg(memspan_canary_uninit)]
+    if let Some(slot) = self.dst.get_mut(n) {
+      *slot = MaybeUninit::uninit();
+    }
     let (Some(src), Some(dst)) = (self.bytes.get(..n), self.dst.get_mut(..n)) else {
       return 0;
     };
