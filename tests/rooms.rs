@@ -470,51 +470,6 @@ const _: () = {
 };
 
 #[test]
-fn into_room_returns_the_whole_room() {
-  // Pin the return types so `into_room` cannot regress to exposing `[MaybeUninit<u8>]`.
-  let _: fn(ByteWriter<'static>) -> &'static mut Room = ByteWriter::into_room;
-  let _: fn(StrWriter<'static>) -> &'static mut Room = StrWriter::into_room;
-
-  let mut empty = [MaybeUninit::uninit(); 0];
-  let room: &mut Room = ByteWriter::new(Room::uninit(&mut empty)).into_room();
-  assert_eq!(room.len(), 0);
-  let room: &mut Room = StrWriter::new(room).into_room();
-  assert_eq!(room.len(), 0);
-
-  let mut buf = [MaybeUninit::uninit(); 8];
-  let mut bytes = ByteWriter::new(Room::uninit(&mut buf));
-  assert!(bytes.push(b"abc"));
-  assert_eq!(bytes.len(), 3);
-  let whole: &mut Room = bytes.into_room();
-  assert_eq!(whole.len(), 8);
-  let mut reused = ByteWriter::new(whole);
-  assert!(reused.push(b"12345678"));
-  assert_eq!(reused.as_bytes(), b"12345678");
-  let whole: &mut Room = reused.into_room();
-  assert_eq!(whole.len(), 8);
-
-  let mut text = StrWriter::new(whole);
-  assert!(text.push("café"));
-  assert_eq!(text.len(), 5);
-  let whole: &mut Room = text.into_room();
-  assert_eq!(whole.len(), 8);
-  let mut reused = StrWriter::new(whole);
-  assert!(reused.push("abcdefgh"));
-  assert_eq!(reused.as_str(), "abcdefgh");
-  assert_eq!(reused.into_room().len(), 8);
-
-  let mut plain = [OLD; 8];
-  let mut bytes = ByteWriter::new(Room::new(&mut plain));
-  assert!(bytes.push(b"abc"));
-  let whole: &mut Room = bytes.into_room();
-  let mut text = StrWriter::new(whole);
-  assert!(text.push("café"));
-  assert_eq!(text.into_room().len(), 8);
-  assert_eq!(&plain[..5], "café".as_bytes());
-  assert_eq!(&plain[5..], &[OLD; 3]);
-}
-
-#[test]
 fn a_room_has_the_length_of_what_was_lent() {
   let mut plain = [0u8; 5];
   let mut blank = [MaybeUninit::uninit(); 5];

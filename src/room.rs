@@ -211,12 +211,6 @@ impl<'b> ByteWriter<'b> {
     };
     (written, Room::uninit(spare))
   }
-
-  /// Returns the whole room; what was written is forgotten.
-  #[inline]
-  pub fn into_room(self) -> &'b mut Room {
-    self.buf
-  }
 }
 
 /// A [`ByteWriter`] whose written bytes are always UTF-8.
@@ -321,12 +315,6 @@ impl<'b> StrWriter<'b> {
     // SAFETY: The same whole-character invariant as in as_str holds for
     // this prefix, and `spare` does not overlap it.
     (unsafe { str::from_utf8_unchecked_mut(written) }, spare)
-  }
-
-  /// Returns the whole room; what was written is forgotten.
-  #[inline]
-  pub fn into_room(self) -> &'b mut Room {
-    self.0.into_room()
   }
 }
 

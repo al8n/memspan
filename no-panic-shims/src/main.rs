@@ -721,15 +721,9 @@ shim! {
   fn shim_rooms(buf: &mut [MaybeUninit<u8>], bytes: &[u8], text: &str, len: usize) -> usize {
     let mut raw = ByteWriter::new(Room::uninit(buf));
     black_box(raw.push(bytes));
-    let room = raw.into_room();
-    let mut raw = ByteWriter::new(room);
-    black_box(raw.push(bytes));
     black_box(raw.truncate(len));
     black_box((raw.len(), raw.is_empty(), raw.spare(), raw.as_bytes()));
     let (first, spare) = raw.into_parts();
-    let mut utf8 = StrWriter::new(spare);
-    black_box(utf8.push(text));
-    let spare = utf8.into_room();
     let mut utf8 = StrWriter::new(spare);
     black_box(utf8.push(text));
     black_box(utf8.truncate(len));
