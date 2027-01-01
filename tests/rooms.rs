@@ -459,6 +459,35 @@ fn every_length_up_to_130_with_match_everywhere_and_none() {
   }
 }
 
+#[test]
+fn into_room_returns_the_whole_buffer() {
+  let mut empty = [MaybeUninit::uninit(); 0];
+  assert_eq!(ByteRoom::new(&mut empty).into_room().len(), 0);
+  assert_eq!(StrRoom::new(&mut empty).into_room().len(), 0);
+
+  let mut buf = [MaybeUninit::uninit(); 8];
+  let mut bytes = ByteRoom::new(&mut buf);
+  assert!(bytes.push(b"abc"));
+  assert_eq!(bytes.len(), 3);
+  let whole = bytes.into_room();
+  assert_eq!(whole.len(), 8);
+  let mut reused = ByteRoom::new(whole);
+  assert!(reused.push(b"12345678"));
+  assert_eq!(reused.as_bytes(), b"12345678");
+  let whole = reused.into_room();
+  assert_eq!(whole.len(), 8);
+
+  let mut text = StrRoom::new(whole);
+  assert!(text.push("café"));
+  assert_eq!(text.len(), 5);
+  let whole = text.into_room();
+  assert_eq!(whole.len(), 8);
+  let mut reused = StrRoom::new(whole);
+  assert!(reused.push("abcdefgh"));
+  assert_eq!(reused.as_str(), "abcdefgh");
+  assert_eq!(reused.into_room().len(), 8);
+}
+
 #[cfg(any(memspan_room_non_ascii = "byte", memspan_room_non_ascii = "range"))]
 #[test]
 fn a_non_ascii_class_must_fail_to_compile() {

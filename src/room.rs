@@ -129,6 +129,12 @@ impl<'b> ByteRoom<'b> {
       (written.assume_init_mut(), spare)
     }
   }
+
+  /// Returns the whole buffer; what was written is forgotten.
+  #[inline]
+  pub fn into_room(self) -> &'b mut [MaybeUninit<u8>] {
+    self.buf
+  }
 }
 
 /// A [`ByteRoom`] whose written bytes are always UTF-8.
@@ -234,6 +240,12 @@ impl<'b> StrRoom<'b> {
     // SAFETY: The same whole-character invariant as in as_str holds for
     // this prefix, and `spare` does not overlap it.
     (unsafe { str::from_utf8_unchecked_mut(written) }, spare)
+  }
+
+  /// Returns the whole buffer; what was written is forgotten.
+  #[inline]
+  pub fn into_room(self) -> &'b mut [MaybeUninit<u8>] {
+    self.0.into_room()
   }
 }
 
