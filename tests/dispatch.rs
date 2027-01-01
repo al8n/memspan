@@ -10,7 +10,9 @@ use std::{
 };
 
 use common::end_aligned;
-use memspan::{ByteRoom, Class, ClassSpec, Needles, Scanner, StrRoom, Tier, TierKind, WithTier};
+use memspan::{
+  ByteWriter, Class, ClassSpec, Needles, Room, Scanner, StrWriter, Tier, TierKind, WithTier,
+};
 
 const KINDS: [TierKind; 6] = [
   TierKind::Scalar,
@@ -882,14 +884,14 @@ impl WithTier for EscapeAllScanner {
       }
 
       let mut b_buf = [MaybeUninit::uninit(); 192];
-      let mut broom = ByteRoom::new(&mut b_buf);
+      let mut broom = ByteWriter::new(Room::uninit(&mut b_buf));
       let byte_room_pushed = broom.push_until_in::<MixedClass, _>(scan, buf);
       let (bw, _) = broom.into_parts();
       assert_eq!(bw, &buf[..byte_room_pushed]);
 
       let str_src = std::str::from_utf8(buf).unwrap_or("0123456789abcdef_hello:world");
       let mut s_buf = [MaybeUninit::uninit(); 192];
-      let mut sroom = StrRoom::new(&mut s_buf);
+      let mut sroom = StrWriter::new(Room::uninit(&mut s_buf));
       let str_room_pushed = sroom.push_until_in::<SmallClass, _>(scan_copy, str_src);
       let (sw, _) = sroom.into_parts();
       assert_eq!(sw, &str_src[..str_room_pushed]);

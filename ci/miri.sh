@@ -143,6 +143,13 @@ run_one_tier() {
     bash ci/must_fail.sh "the over-read canary under miri" \
     'Undefined Behavior' 'at or beyond the end of the allocation' \
     -- cargo miri test --target x86_64-unknown-linux-gnu --test tier_probe || return 1
+
+  # MUST FAIL: a copy into a room takes the value from a plain byte behind it.
+  RUSTFLAGS="-Dwarnings --cfg memspan_tier_probe --cfg memspan_canary_uninit ${feats}" \
+    bash ci/must_fail.sh "a copy that empties a plain byte under miri" \
+    'running 1 test' 'Undefined Behavior' 'uninitialized' \
+    -- cargo miri test --target x86_64-unknown-linux-gnu --test rooms \
+    -- --exact plain_bytes_stay_readable_behind_a_match_in_every_place || return 1
 }
 
 case "$mode" in

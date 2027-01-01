@@ -44,6 +44,7 @@ DEFAULT_HEAVY_ORDER = (
     "skip_class_macro",
     "skip_until_or_non_ascii",
     "skip_lexer_class",
+    "rooms",
 )
 
 
