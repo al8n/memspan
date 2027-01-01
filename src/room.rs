@@ -4,7 +4,7 @@ use core::{fmt, marker::PhantomData, mem::MaybeUninit, ptr, str};
 
 use crate::{ClassSpec, Scanner, WithTier, class::table::ClassTable, dispatch};
 
-/// Memory of a caller for a [`ByteRoom`] or a [`StrRoom`] to fill.
+/// Memory of a caller for a [`ByteWriter`] or a [`StrWriter`] to fill.
 ///
 /// [`new`](Self::new) lends a plain `&mut [u8]` and [`uninit`](Self::uninit) a
 /// `&mut [MaybeUninit<u8>]`. Like `str`, the type has no size of its own, so it
@@ -15,14 +15,14 @@ use crate::{ClassSpec, Scanner, WithTier, class::table::ClassTable, dispatch};
 /// read all of them afterwards, also those behind the text.
 ///
 /// ```
-/// use memspan::{ByteRoom, Room, StrRoom};
+/// use memspan::{ByteWriter, Room, StrWriter};
 ///
 /// let mut packet = [0; 12];
-/// let mut header = ByteRoom::new(Room::new(&mut packet));
+/// let mut header = ByteWriter::new(Room::new(&mut packet));
 /// assert!(header.push(b"\x01\xff"));
 /// let (header, rest) = header.into_parts();
 ///
-/// let mut body = StrRoom::new(rest);
+/// let mut body = StrWriter::new(rest);
 /// assert!(body.push("naïve"));
 /// let (body, rest) = body.into_parts();
 ///
@@ -51,7 +51,7 @@ impl Room {
     // values, and the new slice is as long and as unique as the old one. When
     // the borrow ends, its bytes count as `u8`s again. That holds by the
     // invariant of `Room`: all that is ever stored through one are `u8`s, by
-    // `ByteRoom::push` and `CopyUntil`, in the spare part as well, and by the
+    // `ByteWriter::push` and `CopyUntil`, in the spare part as well, and by the
     // caller through the `&mut [u8]` or `&mut str` of `into_parts`.
     Self::uninit(unsafe { &mut *(ptr::from_mut(bytes) as *mut [MaybeUninit<u8>]) })
   }
@@ -86,22 +86,21 @@ impl fmt::Debug for Room {
   }
 }
 
-/// A buffer that lends out just the bytes written so far.
+/// Writes into a caller's [`Room`] and lends out just the bytes written so far.
 ///
 /// [`push`](Self::push) appends a whole slice or nothing.
 /// [`push_until`](Self::push_until) and [`push_until_in`](Self::push_until_in)
-/// stop at a byte of a given class or when the buffer is full. All write into
-/// the caller's [`Room`] directly. Keep nothing in the spare part of the buffer,
-/// which a scan may overwrite.
+/// stop at a byte of a given class or when the room is full. Keep nothing in
+/// its spare part, which a scan may overwrite.
 ///
-/// For UTF-8, see [`StrRoom`].
-pub struct ByteRoom<'b> {
+/// For UTF-8, see [`StrWriter`].
+pub struct ByteWriter<'b> {
   buf: &'b mut Room,
   // buf.0[..len] is initialized. Only a copy into the spare part can grow it.
   len: usize,
 }
 
-impl<'b> ByteRoom<'b> {
+impl<'b> ByteWriter<'b> {
   /// Starts empty, regardless of the previous contents of `room`.
   #[inline]
   pub const fn new(room: &'b mut Room) -> Self {
@@ -214,14 +213,14 @@ impl<'b> ByteRoom<'b> {
   }
 }
 
-/// A [`ByteRoom`] whose written bytes are always UTF-8.
+/// A [`ByteWriter`] whose written bytes are always UTF-8.
 ///
 /// Lengths and counts are in bytes. Both [`push_until`](Self::push_until)
 /// and [`truncate`](Self::truncate) keep whole characters. A scan may
 /// overwrite bytes in the spare part, so keep nothing there.
 ///
 /// ```
-/// use memspan::{Class, ClassSpec, Room, StrRoom};
+/// use memspan::{Class, ClassSpec, Room, StrWriter};
 ///
 /// struct Comma;
 /// impl ClassSpec for Comma {
@@ -229,20 +228,20 @@ impl<'b> ByteRoom<'b> {
 /// }
 ///
 /// let mut buf = [0; 8];
-/// let mut room = StrRoom::new(Room::new(&mut buf));
-/// assert!(room.push("a="));
-/// assert_eq!(room.push_until::<Comma>("café,tea"), 5);
-/// let (text, spare) = room.into_parts();
+/// let mut writer = StrWriter::new(Room::new(&mut buf));
+/// assert!(writer.push("a="));
+/// assert_eq!(writer.push_until::<Comma>("café,tea"), 5);
+/// let (text, spare) = writer.into_parts();
 /// assert_eq!(text, "a=café");
 /// assert_eq!(spare.len(), 1);
 /// ```
-pub struct StrRoom<'b>(ByteRoom<'b>);
+pub struct StrWriter<'b>(ByteWriter<'b>);
 
-impl<'b> StrRoom<'b> {
+impl<'b> StrWriter<'b> {
   /// Starts empty, regardless of the previous contents of `room`.
   #[inline]
   pub const fn new(room: &'b mut Room) -> Self {
-    Self(ByteRoom::new(room))
+    Self(ByteWriter::new(room))
   }
 
   /// The number of bytes written.
@@ -277,7 +276,7 @@ impl<'b> StrRoom<'b> {
   /// An ASCII match always starts a character.
   #[inline]
   pub fn push_until<C: ClassSpec>(&mut self, text: &str) -> usize {
-    const { assert!(C::TABLE.ascii_only, "StrRoom requires an ASCII class") };
+    const { assert!(C::TABLE.ascii_only, "StrWriter requires an ASCII class") };
     // Capacity can end inside a character. Check the actual count too, so
     // even an incorrect match from a kernel cannot invalidate the text.
     let n = text.floor_char_boundary(self.0.copy_until::<C>(text.as_bytes()));
@@ -288,7 +287,7 @@ impl<'b> StrRoom<'b> {
   /// [`push_until`](Self::push_until) inside a region, at the tier of `scan`.
   #[inline(always)]
   pub fn push_until_in<C: ClassSpec, S: Scanner>(&mut self, scan: S, text: &str) -> usize {
-    const { assert!(C::TABLE.ascii_only, "StrRoom requires an ASCII class") };
+    const { assert!(C::TABLE.ascii_only, "StrWriter requires an ASCII class") };
     let n = text.floor_char_boundary(self.0.copy_until_in::<C, S>(scan, text.as_bytes()));
     self.0.len += n;
     n
@@ -305,7 +304,7 @@ impl<'b> StrRoom<'b> {
   #[inline]
   pub fn as_str(&self) -> &str {
     // SAFETY: push appends whole strings. Both push_until and truncate
-    // stop on character boundaries. The inner ByteRoom is private.
+    // stop on character boundaries. The inner ByteWriter is private.
     unsafe { str::from_utf8_unchecked(self.0.as_bytes()) }
   }
 
@@ -345,12 +344,12 @@ impl<'b> StrRoom<'b> {
 /// The fourth would write over a text that is still in use:
 ///
 /// ```compile_fail,E0499
-/// use memspan::{Room, StrRoom};
+/// use memspan::{Room, StrWriter};
 ///
 /// let mut plain = [0u8; 2];
 /// let room = Room::new(&mut plain);
-/// let (kept, _) = StrRoom::new(room).into_parts();
-/// assert!(StrRoom::new(room).push("no"));
+/// let (kept, _) = StrWriter::new(room).into_parts();
+/// assert!(StrWriter::new(room).push("no"));
 /// assert!(kept.is_empty());
 /// ```
 #[cfg(doctest)]
@@ -553,11 +552,11 @@ impl<C: ClassSpec> WithTier for CopyUntil<'_, C> {
 #[test]
 fn unwritten_room_byte() {
   let mut buf = std::boxed::Box::<[u8]>::new_uninit_slice(4);
-  let mut room = StrRoom::new(Room::uninit(&mut buf));
-  assert!(room.push("abc"));
+  let mut writer = StrWriter::new(Room::uninit(&mut buf));
+  assert!(writer.push("abc"));
   // Deliberate defect for MemorySanitizer. Count one byte never written.
-  room.0.len += 1;
+  writer.0.len += 1;
   std::eprintln!("reading the unwritten room byte");
-  let (text, _) = room.into_parts();
+  let (text, _) = writer.into_parts();
   assert_eq!(text.as_bytes().last(), Some(&0));
 }

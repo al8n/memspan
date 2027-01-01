@@ -13,7 +13,7 @@
 //! shim of its own, as does `first_of_class_16`. The scan shims take their `Tier`, input and needles through
 //! `black_box`, so every dispatch arm is compiled in. No shim calls `Tier::detect`
 //! or `Tier::current`. `shim_rooms` covers the methods without dispatch, and the
-//! `push_until_in` shims cover both rooms inside a dispatched region.
+//! `push_until_in` shims cover both writers inside a dispatched region.
 //!
 //! A link proves something only about the shims the linker was handed, so:
 //!
@@ -37,7 +37,7 @@
 
 use std::{hint::black_box, mem::MaybeUninit, process::ExitCode};
 
-use memspan::{ByteRoom, Class, ClassSpec, Room, Scanner, StrRoom, Tier, WithTier};
+use memspan::{ByteWriter, Class, ClassSpec, Room, Scanner, StrWriter, Tier, WithTier};
 
 /// One shim: `#[no_panic]` in a release build, never inlined, and its answer
 /// through `black_box`, so the call to it cannot be deleted.
@@ -670,8 +670,8 @@ impl WithTier for DispatchRoomPushUntilIn<'_> {
 
   #[inline(always)]
   fn call<S: Scanner>(self, scan: S) -> usize {
-    let mut room = ByteRoom::new(self.room);
-    room.push_until_in::<Backslash, _>(scan, self.bytes)
+    let mut writer = ByteWriter::new(self.room);
+    writer.push_until_in::<Backslash, _>(scan, self.bytes)
   }
 }
 
@@ -685,8 +685,8 @@ impl WithTier for DispatchStrRoomPushUntilIn<'_> {
 
   #[inline(always)]
   fn call<S: Scanner>(self, scan: S) -> usize {
-    let mut room = StrRoom::new(self.room);
-    room.push_until_in::<Backslash, _>(scan, self.text)
+    let mut writer = StrWriter::new(self.room);
+    writer.push_until_in::<Backslash, _>(scan, self.text)
   }
 }
 
@@ -719,12 +719,12 @@ shim! {
 
 shim! {
   fn shim_rooms(buf: &mut [MaybeUninit<u8>], bytes: &[u8], text: &str, len: usize) -> usize {
-    let mut raw = ByteRoom::new(Room::uninit(buf));
+    let mut raw = ByteWriter::new(Room::uninit(buf));
     black_box(raw.push(bytes));
     black_box(raw.truncate(len));
     black_box((raw.len(), raw.is_empty(), raw.spare(), raw.as_bytes()));
     let (first, spare) = raw.into_parts();
-    let mut utf8 = StrRoom::new(spare);
+    let mut utf8 = StrWriter::new(spare);
     black_box(utf8.push(text));
     black_box(utf8.truncate(len));
     black_box((utf8.len(), utf8.is_empty(), utf8.spare(), utf8.as_str()));

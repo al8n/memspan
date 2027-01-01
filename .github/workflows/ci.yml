@@ -124,12 +124,12 @@ jobs:
           bash ci/must_fail.sh "the probe of a misspelt probe cfg"
           'but this build lacks' 'so it counts nothing'
           -- bash ci/tier_probe.sh scalar cargo test --target x86_64-unknown-linux-gnu
-      - name: StrRoom rejects non-ASCII classes (MUST FAIL)
+      - name: StrWriter rejects non-ASCII classes (MUST FAIL)
         shell: bash
         run: |
           for kind in byte range; do
-            bash ci/must_fail.sh "StrRoom with a non-ASCII $kind" \
-              'E0080' 'StrRoom requires an ASCII class' \
+            bash ci/must_fail.sh "StrWriter with a non-ASCII $kind" \
+              'E0080' 'StrWriter requires an ASCII class' \
               -- cargo rustc --test rooms --target x86_64-unknown-linux-gnu -- \
               --cfg "memspan_room_non_ascii=\"$kind\""
           done

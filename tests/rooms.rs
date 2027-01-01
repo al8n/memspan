@@ -3,7 +3,7 @@
 
 use std::mem::MaybeUninit;
 
-use memspan::{ByteRoom, Class, ClassSpec, Room, Scanner, StrRoom, Tier, WithTier};
+use memspan::{ByteWriter, Class, ClassSpec, Room, Scanner, StrWriter, Tier, WithTier};
 
 struct Separator;
 
@@ -24,7 +24,7 @@ impl ClassSpec for Backslash {
 }
 
 struct PushBytesIn<'a, 'b, C> {
-  room: &'a mut ByteRoom<'b>,
+  writer: &'a mut ByteWriter<'b>,
   bytes: &'a [u8],
   _class: std::marker::PhantomData<C>,
 }
@@ -34,12 +34,12 @@ impl<C: ClassSpec> WithTier for PushBytesIn<'_, '_, C> {
 
   #[inline(always)]
   fn call<S: Scanner>(self, scan: S) -> usize {
-    self.room.push_until_in::<C, _>(scan, self.bytes)
+    self.writer.push_until_in::<C, _>(scan, self.bytes)
   }
 }
 
 struct PushStrIn<'a, 'b, C> {
-  room: &'a mut StrRoom<'b>,
+  writer: &'a mut StrWriter<'b>,
   text: &'a str,
   _class: std::marker::PhantomData<C>,
 }
@@ -49,7 +49,7 @@ impl<C: ClassSpec> WithTier for PushStrIn<'_, '_, C> {
 
   #[inline(always)]
   fn call<S: Scanner>(self, scan: S) -> usize {
-    self.room.push_until_in::<C, _>(scan, self.text)
+    self.writer.push_until_in::<C, _>(scan, self.text)
   }
 }
 
@@ -65,7 +65,7 @@ fn active_tiers() -> Vec<Tier> {
 
 #[test]
 fn an_empty_room_accepts_only_empty_input() {
-  let mut bytes = ByteRoom::new(Room::uninit(&mut []));
+  let mut bytes = ByteWriter::new(Room::uninit(&mut []));
   assert!(bytes.is_empty());
   assert!(bytes.push(b""));
   assert!(!bytes.push(b"x"));
@@ -73,7 +73,7 @@ fn an_empty_room_accepts_only_empty_input() {
   for tier in active_tiers() {
     assert_eq!(
       tier.dispatch(PushBytesIn::<High> {
-        room: &mut bytes,
+        writer: &mut bytes,
         bytes: b"x",
         _class: std::marker::PhantomData,
       }),
@@ -85,7 +85,7 @@ fn an_empty_room_accepts_only_empty_input() {
   let (written, spare) = bytes.into_parts();
   assert!(written.is_empty() && spare.is_empty());
 
-  let mut text = StrRoom::new(Room::uninit(&mut []));
+  let mut text = StrWriter::new(Room::uninit(&mut []));
   assert!(text.is_empty());
   assert!(text.push(""));
   assert!(!text.push("é"));
@@ -93,7 +93,7 @@ fn an_empty_room_accepts_only_empty_input() {
   for tier in active_tiers() {
     assert_eq!(
       tier.dispatch(PushStrIn::<Separator> {
-        room: &mut text,
+        writer: &mut text,
         text: "é",
         _class: std::marker::PhantomData,
       }),
@@ -109,26 +109,26 @@ fn an_empty_room_accepts_only_empty_input() {
 #[test]
 fn bytes_accept_any_class_and_cannot_regrow_by_truncating() {
   let mut buf = [MaybeUninit::uninit(); 6];
-  let mut room = ByteRoom::new(Room::uninit(&mut buf));
-  assert!(room.push(b"\xff"));
-  assert_eq!(room.push_until::<High>(b"\xc3\xa9!"), 1);
-  assert_eq!(room.push_until::<High>(b"\xff"), 0);
-  assert_eq!(room.as_bytes(), b"\xff\xc3");
-  assert_eq!(room.spare(), 4);
-  assert!(!room.push(b"12345"));
-  assert_eq!(room.as_bytes(), b"\xff\xc3");
-  assert!(room.push(b"abcd"));
-  assert_eq!(room.len(), 6);
-  assert_eq!(room.spare(), 0);
-  assert!(room.truncate(6));
-  assert!(room.truncate(1));
-  assert!(!room.truncate(2));
-  assert!(!room.truncate(usize::MAX));
-  assert_eq!(room.as_bytes(), b"\xff");
-  assert_eq!(room.push_until::<High>(b"xy"), 2);
-  let (first, spare) = room.into_parts();
+  let mut writer = ByteWriter::new(Room::uninit(&mut buf));
+  assert!(writer.push(b"\xff"));
+  assert_eq!(writer.push_until::<High>(b"\xc3\xa9!"), 1);
+  assert_eq!(writer.push_until::<High>(b"\xff"), 0);
+  assert_eq!(writer.as_bytes(), b"\xff\xc3");
+  assert_eq!(writer.spare(), 4);
+  assert!(!writer.push(b"12345"));
+  assert_eq!(writer.as_bytes(), b"\xff\xc3");
+  assert!(writer.push(b"abcd"));
+  assert_eq!(writer.len(), 6);
+  assert_eq!(writer.spare(), 0);
+  assert!(writer.truncate(6));
+  assert!(writer.truncate(1));
+  assert!(!writer.truncate(2));
+  assert!(!writer.truncate(usize::MAX));
+  assert_eq!(writer.as_bytes(), b"\xff");
+  assert_eq!(writer.push_until::<High>(b"xy"), 2);
+  let (first, spare) = writer.into_parts();
   assert_eq!(spare.len(), 3);
-  let mut second = ByteRoom::new(spare);
+  let mut second = ByteWriter::new(spare);
   assert_eq!(second.push_until::<High>(b"1234"), 3);
   first[0] = b'!';
   assert_eq!(first, b"!xy");
@@ -138,25 +138,25 @@ fn bytes_accept_any_class_and_cannot_regrow_by_truncating() {
 #[test]
 fn only_whole_appends_and_character_boundaries_change_the_text() {
   let mut buf = [MaybeUninit::uninit(); 9];
-  let mut room = StrRoom::new(Room::uninit(&mut buf));
-  assert!(room.push("aé"));
-  assert!(!room.push("€🦀"));
-  assert_eq!(room.as_str(), "aé");
-  assert_eq!(room.spare(), 6);
-  assert!(room.push("🦀!?"));
-  assert!(!room.is_empty());
-  assert_eq!(room.len(), 9);
-  assert_eq!(room.spare(), 0);
-  assert!(room.truncate(9));
+  let mut writer = StrWriter::new(Room::uninit(&mut buf));
+  assert!(writer.push("aé"));
+  assert!(!writer.push("€🦀"));
+  assert_eq!(writer.as_str(), "aé");
+  assert_eq!(writer.spare(), 6);
+  assert!(writer.push("🦀!?"));
+  assert!(!writer.is_empty());
+  assert_eq!(writer.len(), 9);
+  assert_eq!(writer.spare(), 0);
+  assert!(writer.truncate(9));
   for invalid in [2, 4, 5, 6, 10, usize::MAX] {
-    assert!(!room.truncate(invalid));
-    assert_eq!(room.as_str(), "aé🦀!?");
+    assert!(!writer.truncate(invalid));
+    assert_eq!(writer.as_str(), "aé🦀!?");
   }
-  assert!(room.truncate(3));
-  assert!(!room.truncate(7));
-  assert_eq!(room.push_until::<Separator>("€\nmore"), 3);
-  let (first, spare) = room.into_parts();
-  let mut second = StrRoom::new(spare);
+  assert!(writer.truncate(3));
+  assert!(!writer.truncate(7));
+  assert_eq!(writer.push_until::<Separator>("€\nmore"), 3);
+  let (first, spare) = writer.into_parts();
+  let mut second = StrWriter::new(spare);
   assert_eq!(second.spare(), 3);
   assert!(second.push("end"));
   first.make_ascii_uppercase();
@@ -173,29 +173,29 @@ fn a_capacity_cut_inside_a_character_leaves_it_out() {
     for (extra, whole) in [0, 0, 2, 2, 2, 5, 5, 5, 5, 9, 9].into_iter().enumerate() {
       let want = format!("/{}", &input[..before + whole]);
       let mut buf = Box::<[u8]>::new_uninit_slice(before + extra + 1);
-      let mut room = StrRoom::new(Room::uninit(&mut buf));
-      assert!(room.push("/"));
-      assert_eq!(room.push_until::<Separator>(&input), before + whole);
-      assert_eq!(room.spare(), extra - whole);
-      assert_eq!(room.as_str(), want);
-      let (text, spare) = room.into_parts();
+      let mut writer = StrWriter::new(Room::uninit(&mut buf));
+      assert!(writer.push("/"));
+      assert_eq!(writer.push_until::<Separator>(&input), before + whole);
+      assert_eq!(writer.spare(), extra - whole);
+      assert_eq!(writer.as_str(), want);
+      let (text, spare) = writer.into_parts();
       assert_eq!(text, want.as_str());
       assert_eq!(spare.len(), extra - whole);
 
       for tier in active_tiers() {
         buf.fill(MaybeUninit::uninit());
-        let mut room = StrRoom::new(Room::uninit(&mut buf));
-        assert!(room.push("/"));
+        let mut writer = StrWriter::new(Room::uninit(&mut buf));
+        assert!(writer.push("/"));
         assert_eq!(
           tier.dispatch(PushStrIn::<Separator> {
-            room: &mut room,
+            writer: &mut writer,
             text: &input,
             _class: std::marker::PhantomData,
           }),
           before + whole
         );
-        assert_eq!(room.as_str(), want);
-        assert_eq!(room.spare(), extra - whole);
+        assert_eq!(writer.as_str(), want);
+        assert_eq!(writer.spare(), extra - whole);
       }
     }
   }
@@ -209,15 +209,15 @@ fn first_delimiter_in_every_lane_and_in_the_tail() {
     input[136] = b',';
     let text = std::str::from_utf8(&input).unwrap();
     let mut buf = [MaybeUninit::uninit(); 138];
-    let mut room = StrRoom::new(Room::uninit(&mut buf));
-    assert!(room.push("!"));
-    assert_eq!(room.push_until::<Separator>(text), at);
-    assert_eq!(room.as_str(), format!("!{}", "x".repeat(at)));
-    assert!(room.push("y"));
-    assert_eq!(room.as_str(), format!("!{}y", "x".repeat(at)));
+    let mut writer = StrWriter::new(Room::uninit(&mut buf));
+    assert!(writer.push("!"));
+    assert_eq!(writer.push_until::<Separator>(text), at);
+    assert_eq!(writer.as_str(), format!("!{}", "x".repeat(at)));
+    assert!(writer.push("y"));
+    assert_eq!(writer.as_str(), format!("!{}y", "x".repeat(at)));
 
     input[at] = 0x80;
-    let mut bytes = ByteRoom::new(Room::uninit(&mut buf));
+    let mut bytes = ByteWriter::new(Room::uninit(&mut buf));
     assert_eq!(bytes.push_until::<High>(&input), at);
     assert_eq!(bytes.as_bytes(), &input[..at]);
   }
@@ -241,7 +241,7 @@ fn short_tails_stop_at_the_first_match_or_capacity() {
         input[at] = 0xff;
         input[len] = 0xff;
         let mut buf = [MaybeUninit::uninit(); 67];
-        let mut bytes = ByteRoom::new(Room::uninit(&mut buf[..capacity + 1]));
+        let mut bytes = ByteWriter::new(Room::uninit(&mut buf[..capacity + 1]));
         assert!(bytes.push(b"!"));
         assert_eq!(
           bytes.push_until::<High>(&input),
@@ -255,15 +255,15 @@ fn short_tails_stop_at_the_first_match_or_capacity() {
         input[len] = b',';
         let text = std::str::from_utf8(&input).unwrap();
         let mut text_buf = [MaybeUninit::uninit(); 67];
-        let mut text_room = StrRoom::new(Room::uninit(&mut text_buf[..capacity + 1]));
-        assert!(text_room.push("!"));
+        let mut text_writer = StrWriter::new(Room::uninit(&mut text_buf[..capacity + 1]));
+        assert!(text_writer.push("!"));
         assert_eq!(
-          text_room.push_until::<Separator>(text),
+          text_writer.push_until::<Separator>(text),
           want,
           "text: len {len}, at {at}, capacity {capacity}"
         );
-        assert_eq!(&text_room.as_str().as_bytes()[1..], &input[..want]);
-        assert_eq!(text_room.spare(), capacity - want);
+        assert_eq!(&text_writer.as_str().as_bytes()[1..], &input[..want]);
+        assert_eq!(text_writer.spare(), capacity - want);
       }
     }
   }
@@ -323,14 +323,14 @@ fn every_length_up_to_130_with_match_everywhere_and_none() {
     };
 
     for at in positions {
-      // Single-octet class (`Backslash`) on both rooms, exact and padded capacity.
+      // Single-octet class (`Backslash`) on both writers, exact and padded capacity.
       if at < len {
         input[at] = b'\\';
       }
       let text = std::str::from_utf8(&input).unwrap();
 
       exact.fill(MaybeUninit::uninit());
-      let mut bytes = ByteRoom::new(Room::uninit(&mut exact));
+      let mut bytes = ByteWriter::new(Room::uninit(&mut exact));
       assert_eq!(
         bytes.push_until::<Backslash>(&input),
         at,
@@ -340,20 +340,20 @@ fn every_length_up_to_130_with_match_everywhere_and_none() {
       assert_eq!(bytes.spare(), len - at);
 
       exact.fill(MaybeUninit::uninit());
-      let mut str_room = StrRoom::new(Room::uninit(&mut exact));
+      let mut str_writer = StrWriter::new(Room::uninit(&mut exact));
       assert_eq!(
-        str_room.push_until::<Backslash>(text),
+        str_writer.push_until::<Backslash>(text),
         at,
         "str push_until Backslash: len {len}, at {at}"
       );
-      assert_eq!(str_room.as_str(), &text[..at]);
-      assert_eq!(str_room.spare(), len - at);
+      assert_eq!(str_writer.as_str(), &text[..at]);
+      assert_eq!(str_writer.spare(), len - at);
 
       for &tier in &tiers {
         exact.fill(MaybeUninit::uninit());
-        let mut bytes = ByteRoom::new(Room::uninit(&mut exact));
+        let mut bytes = ByteWriter::new(Room::uninit(&mut exact));
         let got = tier.dispatch(PushBytesIn::<Backslash> {
-          room: &mut bytes,
+          writer: &mut bytes,
           bytes: &input,
           _class: std::marker::PhantomData,
         });
@@ -365,10 +365,10 @@ fn every_length_up_to_130_with_match_everywhere_and_none() {
         assert_eq!(bytes.spare(), len - at);
 
         padded.fill(MaybeUninit::uninit());
-        let mut str_room = StrRoom::new(Room::uninit(&mut padded));
-        assert!(str_room.push("!"));
+        let mut str_writer = StrWriter::new(Room::uninit(&mut padded));
+        assert!(str_writer.push("!"));
         let got = tier.dispatch(PushStrIn::<Backslash> {
-          room: &mut str_room,
+          writer: &mut str_writer,
           text,
           _class: std::marker::PhantomData,
         });
@@ -376,14 +376,14 @@ fn every_length_up_to_130_with_match_everywhere_and_none() {
           got, at,
           "str push_until_in Backslash: tier {tier:?}, len {len}, at {at}"
         );
-        assert_eq!(&str_room.as_str()[1..], &text[..at]);
-        assert_eq!(str_room.spare(), len - at);
+        assert_eq!(&str_writer.as_str()[1..], &text[..at]);
+        assert_eq!(str_writer.spare(), len - at);
 
         shorter.fill(MaybeUninit::uninit());
         let want = at.min(shorter_cap);
-        let mut bytes = ByteRoom::new(Room::uninit(&mut shorter));
+        let mut bytes = ByteWriter::new(Room::uninit(&mut shorter));
         let got = tier.dispatch(PushBytesIn::<Backslash> {
-          room: &mut bytes,
+          writer: &mut bytes,
           bytes: &input,
           _class: std::marker::PhantomData,
         });
@@ -399,9 +399,9 @@ fn every_length_up_to_130_with_match_everywhere_and_none() {
         input[len - 1] = b'\\';
         for &tier in &tiers {
           exact.fill(MaybeUninit::uninit());
-          let mut bytes = ByteRoom::new(Room::uninit(&mut exact));
+          let mut bytes = ByteWriter::new(Room::uninit(&mut exact));
           let got = tier.dispatch(PushBytesIn::<Backslash> {
-            room: &mut bytes,
+            writer: &mut bytes,
             bytes: &input,
             _class: std::marker::PhantomData,
           });
@@ -414,16 +414,16 @@ fn every_length_up_to_130_with_match_everywhere_and_none() {
         input[len - 1] = b'x';
       }
 
-      // Multi-term ASCII class (`Separator`) on `StrRoom::push_until_in`.
+      // Multi-term ASCII class (`Separator`) on `StrWriter::push_until_in`.
       if at < len {
         input[at] = [b',', 0, 31, 127][at % 4];
       }
       let text = std::str::from_utf8(&input).unwrap();
       for &tier in &tiers {
         exact.fill(MaybeUninit::uninit());
-        let mut str_room = StrRoom::new(Room::uninit(&mut exact));
+        let mut str_writer = StrWriter::new(Room::uninit(&mut exact));
         let got = tier.dispatch(PushStrIn::<Separator> {
-          room: &mut str_room,
+          writer: &mut str_writer,
           text,
           _class: std::marker::PhantomData,
         });
@@ -431,18 +431,18 @@ fn every_length_up_to_130_with_match_everywhere_and_none() {
           got, at,
           "str push_until_in Separator: tier {tier:?}, len {len}, at {at}"
         );
-        assert_eq!(str_room.as_str(), &text[..at]);
+        assert_eq!(str_writer.as_str(), &text[..at]);
       }
 
-      // Non-ASCII class (`High`) on `ByteRoom::push_until_in`.
+      // Non-ASCII class (`High`) on `ByteWriter::push_until_in`.
       if at < len {
         input[at] = [0x80, 0xbf, 0xff][at % 3];
       }
       for &tier in &tiers {
         exact.fill(MaybeUninit::uninit());
-        let mut bytes = ByteRoom::new(Room::uninit(&mut exact));
+        let mut bytes = ByteWriter::new(Room::uninit(&mut exact));
         let got = tier.dispatch(PushBytesIn::<High> {
-          room: &mut bytes,
+          writer: &mut bytes,
           bytes: &input,
           _class: std::marker::PhantomData,
         });
@@ -465,8 +465,8 @@ const _: () = {
   let mut plain = [0u8; 2];
   let mut blank = [MaybeUninit::uninit(); 2];
   assert!(Room::new(&mut plain).len() == 2 && !Room::uninit(&mut blank).is_empty());
-  assert!(ByteRoom::new(Room::new(&mut plain)).spare() == 2);
-  assert!(StrRoom::new(Room::uninit(&mut blank)).spare() == 2);
+  assert!(ByteWriter::new(Room::new(&mut plain)).spare() == 2);
+  assert!(StrWriter::new(Room::uninit(&mut blank)).spare() == 2);
 };
 
 #[test]
@@ -490,18 +490,18 @@ const OLD: u8 = 0xf8;
 
 /// The four ways to copy a text up to a class.
 const COPIES: [fn(Tier, &str, &mut Room) -> usize; 4] = [
-  |_, text, room| ByteRoom::new(room).push_until::<Separator>(text.as_bytes()),
-  |_, text, room| StrRoom::new(room).push_until::<Separator>(text),
+  |_, text, room| ByteWriter::new(room).push_until::<Separator>(text.as_bytes()),
+  |_, text, room| StrWriter::new(room).push_until::<Separator>(text),
   |tier, text, room| {
     tier.dispatch(PushBytesIn::<Separator> {
-      room: &mut ByteRoom::new(room),
+      writer: &mut ByteWriter::new(room),
       bytes: text.as_bytes(),
       _class: std::marker::PhantomData,
     })
   },
   |tier, text, room| {
     tier.dispatch(PushStrIn::<Separator> {
-      room: &mut StrRoom::new(room),
+      writer: &mut StrWriter::new(room),
       text,
       _class: std::marker::PhantomData,
     })
@@ -584,12 +584,12 @@ fn plain_bytes_stay_readable_where_the_capacity_cuts_a_character() {
 #[test]
 fn plain_bytes_stay_readable_behind_two_writers() {
   let mut plain = [OLD; 24];
-  let mut bytes = ByteRoom::new(Room::new(&mut plain));
+  let mut bytes = ByteWriter::new(Room::new(&mut plain));
   assert!(bytes.push(b"\0\xffmore, to be cut off"));
   assert!(!bytes.push(b"long"));
   assert!(bytes.truncate(2));
   let (bytes, spare) = bytes.into_parts();
-  let mut text = StrRoom::new(spare);
+  let mut text = StrWriter::new(spare);
   assert_eq!(text.push_until::<Separator>("café, then tea"), 5);
   assert!(text.truncate(3));
   let (text, spare) = text.into_parts();
@@ -612,5 +612,5 @@ fn a_non_ascii_class_must_fail_to_compile() {
     const CLASS: Class = Class::new(&[], &[(0x7f, 0x80)]).unwrap();
   }
   let mut buf = [MaybeUninit::uninit(); 2];
-  StrRoom::new(Room::uninit(&mut buf)).push_until::<NonAscii>("Ā");
+  StrWriter::new(Room::uninit(&mut buf)).push_until::<NonAscii>("Ā");
 }

@@ -2,15 +2,17 @@
 
 BREAKING
 
-1. `ByteRoom::new` and `StrRoom::new` take a `&mut Room`, and `into_parts` gives the spare part as
+1. Rename `ByteRoom` to `ByteWriter` and `StrRoom` to `StrWriter`: a `Room` is now the memory, and
+   these two write into it
+2. `ByteWriter::new` and `StrWriter::new` take a `&mut Room`, and `into_parts` gives the spare part as
    one, where both were a `&mut [MaybeUninit<u8>]`
-   - Write `ByteRoom::new(Room::uninit(&mut buf))` for `ByteRoom::new(&mut buf)`.
+   - Write `ByteWriter::new(Room::uninit(&mut buf))` for `ByteRoom::new(&mut buf)`.
    - Through the slice that `into_parts` gave, safe code could store `MaybeUninit::uninit()`. So
      initialized bytes could be lent only by an `unsafe` cast, and only to code that never did so.
 
 FEATURES
 
-1. Add `Room`: memory of a caller for `ByteRoom` and `StrRoom` to fill
+1. Add `Room`: memory of a caller for `ByteWriter` and `StrWriter` to fill
    - `Room::new` lends a `&mut [u8]` and `Room::uninit` a `&mut [MaybeUninit<u8>]`, both safe and
      `const`.
    - Nothing uninitialized can be stored in it, so the owner of a `&mut [u8]` can read all of it

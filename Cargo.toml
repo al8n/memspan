@@ -107,11 +107,11 @@ unexpected_cfgs = { level = "warn", check-cfg = [
   # Test-only defect: a one-byte read past the end of `skip_until`'s input,
   # which CI's memory gates must each report. Unset in every shipped build.
   'cfg(memspan_canary_overread)',
-  # MemorySanitizer must catch both an unwritten haystack byte and a room
+  # MemorySanitizer must catch both an unwritten haystack byte and a writer
   # whose length counts an unwritten byte. It and Miri must catch a copy that
   # takes the value from a plain byte behind the text.
   'cfg(memspan_canary_uninit)',
-  # Each class must fail to compile when passed to StrRoom::push_until.
+  # Each class must fail to compile when passed to StrWriter::push_until.
   'cfg(memspan_room_non_ascii, values("byte", "range"))',
   # Measurement hooks for sweeps: override probe widths and table cost bars.
   # Unset in every shipped build (`ci/check_probe_override.py` enforces this).
