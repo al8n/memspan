@@ -2,7 +2,7 @@
 
 use std::mem::MaybeUninit;
 
-use memspan::{ByteRoom, Class, ClassSpec, Scanner, StrRoom, Tier, WithTier};
+use memspan::{ByteRoom, Class, ClassSpec, Scanner, StrRoom, Tier, TierKind, WithTier};
 
 struct Separator;
 
@@ -454,6 +454,279 @@ fn every_length_up_to_130_with_match_everywhere_and_none() {
 
       if at < len {
         input[at] = b'x';
+      }
+    }
+  }
+}
+
+fn all_available_tiers() -> Vec<Tier> {
+  let current = Tier::current();
+  let mut tiers = vec![Tier::scalar()];
+  for kind in [
+    TierKind::Sse2,
+    TierKind::Avx2,
+    TierKind::Avx512,
+    TierKind::Neon,
+    TierKind::Simd128,
+  ] {
+    let tier = current.at_most(kind);
+    if !tiers.contains(&tier) {
+      tiers.push(tier);
+    }
+  }
+  tiers
+}
+
+fn lend_ordinary_bytes(bytes: &mut [u8]) -> &mut [MaybeUninit<u8>] {
+  // SAFETY: `MaybeUninit<u8>` has the same size and alignment as `u8`, the exclusive borrow covers
+  // the full lifetime of the returned slice, and `StrRoom` promises to write only copies of bytes
+  // from pushed `&str`s (never uninitialized bytes).
+  unsafe {
+    std::slice::from_raw_parts_mut(bytes.as_mut_ptr().cast::<MaybeUninit<u8>>(), bytes.len())
+  }
+}
+
+fn assert_all_bytes_initialized_and_from(buf: &[u8], fill: u8, allowed: &[u8], ctx: &str) {
+  for (idx, &raw) in buf.iter().enumerate() {
+    let byte = std::hint::black_box(raw);
+    assert!(
+      byte == fill || allowed.contains(&byte),
+      "{ctx}: byte at {idx} was {byte:#04x}, neither fill {fill:#04x} nor a byte of pushed text"
+    );
+  }
+}
+
+#[test]
+fn str_room_stores_only_pushed_text_into_ordinary_bytes() {
+  const FILL: u8 = 0xA5;
+  let tiers = all_available_tiers();
+
+  // 1. Every `StrRoom` method (`new`, `push` hit/miss, `push_until`, `push_until_in` at every
+  // tier, `truncate` valid/invalid, `as_str`, `len`, `is_empty`, `spare`, `into_parts`, and a
+  // chained `StrRoom::new(spare)`) on ordinary bytes of block-boundary sizes.
+  let lifecycle_allowed = b"!abrestxy,\n\x7f\xc3\xa9\xe2\x82\xac\xf0\x9f\xa6\x80";
+  for cap in [0, 1, 3, 4, 7, 8, 15, 16, 31, 32, 63, 64, 96, 132] {
+    let mut buf = vec![FILL; cap].into_boxed_slice();
+    {
+      let mut room = StrRoom::new(lend_ordinary_bytes(&mut buf));
+      assert!(room.is_empty());
+      assert_eq!(room.len(), 0);
+      assert_eq!(room.spare(), cap);
+      assert_eq!(room.as_str(), "");
+      assert!(!room.push(&"x".repeat(cap + 1)));
+      if cap >= 1 {
+        assert!(room.push("!"));
+      }
+      let _ = room.push_until::<Separator>("aé,y");
+      assert!(!room.truncate(room.len() + 1));
+      if room.len() >= 1 {
+        assert!(room.truncate(1));
+      }
+      let (written, spare) = room.into_parts();
+      assert_eq!(written.len(), usize::from(cap >= 1));
+      let mut next = StrRoom::new(spare);
+      let _ = next.push("b");
+      let _ = next.push_until::<Separator>("€🦀\nrest");
+      let _ = next.into_parts();
+    }
+    assert_all_bytes_initialized_and_from(&buf, FILL, lifecycle_allowed, "lifecycle push_until");
+
+    for &tier in &tiers {
+      buf.fill(FILL);
+      {
+        let mut room = StrRoom::new(lend_ordinary_bytes(&mut buf));
+        if cap >= 1 {
+          assert!(room.push("!"));
+        }
+        let _ = tier.dispatch(PushStrIn::<Separator> {
+          room: &mut room,
+          text: "aé€🦀,y",
+          _class: std::marker::PhantomData,
+        });
+        if room.len() >= 1 {
+          assert!(room.truncate(1));
+        }
+        let (_, spare) = room.into_parts();
+        let mut next = StrRoom::new(spare);
+        let _ = tier.dispatch(PushStrIn::<Separator> {
+          room: &mut next,
+          text: "xy\x7fb",
+          _class: std::marker::PhantomData,
+        });
+        let _ = next.into_parts();
+      }
+      assert_all_bytes_initialized_and_from(
+        &buf,
+        FILL,
+        lifecycle_allowed,
+        &format!("lifecycle push_until_in tier={tier:?} cap={cap}"),
+      );
+    }
+  }
+
+  // 2. Texts ending at every place of a block (`0..=132` natively, every chunk/tail boundary
+  // under Miri), across exact, shorter, and spare-bearing ordinary buffers, and every tier.
+  let lengths: Vec<usize> = if cfg!(miri) {
+    vec![
+      0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 47, 48, 63, 64, 65, 95, 96, 97, 127, 128,
+      130,
+    ]
+  } else {
+    (0..=132).collect()
+  };
+  let block_allowed = b"!x,\x00\x1f\x7f";
+
+  for len in lengths {
+    let mut input = vec![b'x'; len];
+    let mut positions: Vec<usize> = if cfg!(miri) {
+      vec![0, 1, len / 2, len.saturating_sub(1), len]
+    } else if len <= 68 {
+      (0..=len).collect()
+    } else {
+      vec![
+        0,
+        1,
+        7,
+        8,
+        15,
+        16,
+        31,
+        32,
+        33,
+        63,
+        64,
+        65,
+        95,
+        96,
+        len.saturating_sub(1),
+        len,
+      ]
+    };
+    positions.retain(|&p| p <= len);
+    positions.sort_unstable();
+    positions.dedup();
+
+    let mut caps = vec![len, len + 17];
+    if len > 0 {
+      caps.push(len - 1);
+    }
+
+    for &at in &positions {
+      if at < len {
+        input[at] = [b',', 0x00, 0x1F, 0x7F][at % 4];
+      }
+      let text = std::str::from_utf8(&input).unwrap();
+
+      for &cap in &caps {
+        let want = at.min(cap);
+
+        let mut buf = vec![FILL; cap].into_boxed_slice();
+        {
+          let mut room = StrRoom::new(lend_ordinary_bytes(&mut buf));
+          assert_eq!(room.push_until::<Separator>(text), want);
+          assert_eq!(room.as_str(), &text[..want]);
+        }
+        assert_all_bytes_initialized_and_from(
+          &buf,
+          FILL,
+          block_allowed,
+          &format!("push_until len={len} at={at} cap={cap}"),
+        );
+
+        for &tier in &tiers {
+          buf.fill(FILL);
+          {
+            let mut room = StrRoom::new(lend_ordinary_bytes(&mut buf));
+            let got = tier.dispatch(PushStrIn::<Separator> {
+              room: &mut room,
+              text,
+              _class: std::marker::PhantomData,
+            });
+            assert_eq!(got, want);
+            assert_eq!(room.as_str(), &text[..want]);
+          }
+          assert_all_bytes_initialized_and_from(
+            &buf,
+            FILL,
+            block_allowed,
+            &format!("push_until_in tier={tier:?} len={len} at={at} cap={cap}"),
+          );
+        }
+
+        // Also test at offset 1 (unaligned destination behind a 1-byte `push`).
+        let mut padded = vec![FILL; cap + 1].into_boxed_slice();
+        for &tier in &tiers {
+          padded.fill(FILL);
+          {
+            let mut room = StrRoom::new(lend_ordinary_bytes(&mut padded));
+            assert!(room.push("!"));
+            let got = tier.dispatch(PushStrIn::<Separator> {
+              room: &mut room,
+              text,
+              _class: std::marker::PhantomData,
+            });
+            assert_eq!(got, want);
+            assert_eq!(&room.as_str()[1..], &text[..want]);
+          }
+          assert_all_bytes_initialized_and_from(
+            &padded,
+            FILL,
+            block_allowed,
+            &format!("padded push_until_in tier={tier:?} len={len} at={at} cap={cap}"),
+          );
+        }
+      }
+
+      if at < len {
+        input[at] = b'x';
+      }
+    }
+  }
+
+  // 3. Capacity cuts inside multi-byte UTF-8 characters (`é`, `€`, `🦀`): `CopyUntil` may write
+  // leading UTF-8 bytes into spare room before `floor_char_boundary` trims the count, and every
+  // byte must remain an initialized byte from the input.
+  let utf8_allowed = b"!a\xc3\xa9\xe2\x82\xac\xf0\x9f\xa6\x80,more";
+  let utf8_prefixes: &[usize] = if cfg!(miri) {
+    &[0, 15, 31, 63, 64, 127]
+  } else {
+    &[0, 1, 3, 7, 15, 30, 31, 32, 62, 63, 64, 95, 126, 127, 128]
+  };
+  for &before in utf8_prefixes {
+    let start = "a".repeat(before);
+    let input = format!("{start}é€🦀,more");
+    for (extra, whole) in [0, 0, 2, 2, 2, 5, 5, 5, 5, 9, 9].into_iter().enumerate() {
+      let mut buf = vec![FILL; before + extra + 1].into_boxed_slice();
+      {
+        let mut room = StrRoom::new(lend_ordinary_bytes(&mut buf));
+        assert!(room.push("!"));
+        assert_eq!(room.push_until::<Separator>(&input), before + whole);
+      }
+      assert_all_bytes_initialized_and_from(
+        &buf,
+        FILL,
+        utf8_allowed,
+        &format!("utf8 push_until before={before} extra={extra}"),
+      );
+
+      for &tier in &tiers {
+        buf.fill(FILL);
+        {
+          let mut room = StrRoom::new(lend_ordinary_bytes(&mut buf));
+          assert!(room.push("!"));
+          let got = tier.dispatch(PushStrIn::<Separator> {
+            room: &mut room,
+            text: &input,
+            _class: std::marker::PhantomData,
+          });
+          assert_eq!(got, before + whole);
+        }
+        assert_all_bytes_initialized_and_from(
+          &buf,
+          FILL,
+          utf8_allowed,
+          &format!("utf8 push_until_in tier={tier:?} before={before} extra={extra}"),
+        );
       }
     }
   }
