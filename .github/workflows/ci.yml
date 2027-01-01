@@ -1048,7 +1048,7 @@ jobs:
           - group: riscv
             specs: 'riscv64gc-unknown-linux-gnu:scalar'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo build and registry
@@ -1066,7 +1066,7 @@ jobs:
         run: bash ci/miri.sh targets sb ${{ matrix.specs }}
 
   # Tree Borrows Miri over all 6 Linux targets (parallelized across all runner
-  # cores so every leg finishes in ~20-38 minutes, well under 60 minutes).
+  # cores). A leg takes 30 to 60 minutes.
   # `aarch64-apple-darwin` runs in `macos-miri-tb`.
   miri-tb:
     name: miri-tb-${{ matrix.group }}
@@ -1087,7 +1087,7 @@ jobs:
           - group: s390x
             specs: 's390x-unknown-linux-gnu:scalar'
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
       - name: Cache cargo build and registry
