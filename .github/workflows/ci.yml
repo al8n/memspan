@@ -1011,22 +1011,26 @@ jobs:
           overwrite: true
           if-no-files-found: error
 
-  # Packed Stacked Borrows Miri over all 6 Linux targets (parallelized across
-  # all runner cores via `ci/miri.sh`). `aarch64-apple-darwin` runs in `macos`.
+  # Stacked Borrows Miri over all 6 Linux targets (parallelized across all
+  # runner cores via `ci/miri.sh`). `aarch64-apple-darwin` runs in `macos`.
   miri-sb:
     name: miri-sb-${{ matrix.group }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - group: x86
-            specs: 'x86_64-unknown-linux-gnu:sse2 i686-unknown-linux-gnu:sse2'
+          - group: x86_64
+            specs: 'x86_64-unknown-linux-gnu:sse2'
+          - group: i686
+            specs: 'i686-unknown-linux-gnu:sse2'
           - group: aarch64
             specs: 'aarch64-unknown-linux-gnu:neon'
           - group: powerpc64
             specs: 'powerpc64-unknown-linux-gnu:scalar'
-          - group: s390x-riscv
-            specs: 's390x-unknown-linux-gnu:scalar riscv64gc-unknown-linux-gnu:scalar'
+          - group: s390x
+            specs: 's390x-unknown-linux-gnu:scalar'
+          - group: riscv
+            specs: 'riscv64gc-unknown-linux-gnu:scalar'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -1085,7 +1089,7 @@ jobs:
         run: bash ci/miri.sh targets tb ${{ matrix.specs }}
 
   # x86_64 SIMD-tier Miri legs (SSE2, AVX2, AVX-512 under Stacked and Tree
-  # Borrows, plus the two must-not-rise controls), packed into 4 jobs.
+  # Borrows, plus the two must-not-rise controls), packed into 5 jobs.
   miri-tier:
     name: miri-tier-${{ matrix.group }}
     strategy:
@@ -1098,9 +1102,12 @@ jobs:
           - group: sb-avx512
             model: sb
             specs: 'avx512 control-avx2-alone control-old-ice-lake'
-          - group: tb-sse2-avx2
+          - group: tb-sse2
             model: tb
-            specs: 'sse2 avx2'
+            specs: 'sse2'
+          - group: tb-avx2
+            model: tb
+            specs: 'avx2'
           - group: tb-avx512
             model: tb
             specs: 'avx512'
