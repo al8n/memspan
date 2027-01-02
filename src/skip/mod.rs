@@ -1752,6 +1752,9 @@ fn skip_whitespace_from<const PLAIN: bool, T: FnOnce() -> Proven>(tier: T, input
 /// Runs at [`Tier::current`]; [`skip_alpha_with`] takes the tier.
 #[inline(always)]
 pub fn skip_alpha(input: &[u8]) -> usize {
+  for i in 0..8usize {
+    let _ = core::hint::black_box(i);
+  }
   skip_alpha_from::<true, _>(Proven::current, input)
 }
 
