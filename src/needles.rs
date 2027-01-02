@@ -37,6 +37,14 @@ mod sealed {
 
     /// `Needles::tail_find`'s answer, for a kernel's probe.
     fn probe_find(&self, tail: &[u8], seal: Seal) -> Option<usize>;
+
+    /// Inline 8-byte head probe run by the x86 dispatcher before SIMD tier
+    /// dispatch (`None` for sets that do not probe inline).
+    #[cfg(all(
+      any(target_arch = "x86", target_arch = "x86_64"),
+      target_feature = "sse2"
+    ))]
+    fn inline_head_probe(&self, input: &[u8], seal: Seal) -> Option<usize>;
   }
 
   impl<T> Sealed for &T
@@ -67,6 +75,15 @@ mod sealed {
     fn probe_find(&self, tail: &[u8], seal: Seal) -> Option<usize> {
       (**self).probe_find(tail, seal)
     }
+
+    #[cfg(all(
+      any(target_arch = "x86", target_arch = "x86_64"),
+      target_feature = "sse2"
+    ))]
+    #[inline(always)]
+    fn inline_head_probe(&self, input: &[u8], seal: Seal) -> Option<usize> {
+      (**self).inline_head_probe(input, seal)
+    }
   }
 
   impl Sealed for u8 {
@@ -93,6 +110,15 @@ mod sealed {
     #[inline(always)]
     fn probe_find(&self, tail: &[u8], _: Seal) -> Option<usize> {
       super::probe_find1(tail, *self)
+    }
+
+    #[cfg(all(
+      any(target_arch = "x86", target_arch = "x86_64"),
+      target_feature = "sse2"
+    ))]
+    #[inline(always)]
+    fn inline_head_probe(&self, _: &[u8], _: Seal) -> Option<usize> {
+      None
     }
   }
 
@@ -140,6 +166,21 @@ mod sealed {
         }
       }
     }
+
+    #[cfg(all(
+      any(target_arch = "x86", target_arch = "x86_64"),
+      target_feature = "sse2"
+    ))]
+    #[inline(always)]
+    fn inline_head_probe(&self, input: &[u8], _: Seal) -> Option<usize> {
+      if self.len() <= 8
+        && let Some(head) = input.first_chunk::<8>()
+      {
+        super::Needles::tail_find(self, head)
+      } else {
+        None
+      }
+    }
   }
 
   impl<const N: usize> Sealed for [u8; N] {
@@ -184,6 +225,22 @@ mod sealed {
           }
           None
         }
+      }
+    }
+
+    #[cfg(all(
+      any(target_arch = "x86", target_arch = "x86_64"),
+      target_feature = "sse2"
+    ))]
+    #[inline(always)]
+    fn inline_head_probe(&self, input: &[u8], _: Seal) -> Option<usize> {
+      if (2..=8).contains(&N)
+        && input.len() > 64
+        && let Some(head) = input.first_chunk::<8>()
+      {
+        crate::skip::swar::probe8_until(head, self)
+      } else {
+        None
       }
     }
   }
@@ -249,6 +306,16 @@ pub(crate) fn fixed_count<Nd: Needles + ?Sized>(needles: &Nd) -> bool {
 #[inline(always)]
 pub(crate) fn head_probed<Nd: Needles + ?Sized>(needles: &Nd) -> bool {
   needles.head_probed(sealed::SEAL)
+}
+
+/// Inline 8-byte head probe run by the x86 `skip_until` dispatcher.
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn inline_head_probe<Nd: Needles + ?Sized>(needles: &Nd, input: &[u8]) -> Option<usize> {
+  needles.inline_head_probe(input, sealed::SEAL)
 }
 
 /// `needles.tail_find(tail)`, for a kernel's scalar probe: the same answer,
@@ -561,6 +628,22 @@ impl<Nd: Needles> sealed::Sealed for OrNonAscii<Nd> {
     let end = crate::skip::prefix_len_ascii(tail.get(..limit).unwrap_or(tail));
     if end < limit { Some(end) } else { hit }
   }
+
+  #[cfg(all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ))]
+  #[inline(always)]
+  fn inline_head_probe(&self, input: &[u8], seal: sealed::Seal) -> Option<usize> {
+    if !self.0.fixed_count(seal)
+      && self.0.bytes(seal).len() <= 8
+      && let Some(head) = input.first_chunk::<8>()
+    {
+      self.tail_find(head)
+    } else {
+      None
+    }
+  }
 }
 
 impl<Nd: Needles> Needles for OrNonAscii<Nd> {
@@ -657,6 +740,11 @@ impl<Nd: Needles> sealed::Sealed for ColdNeedles<Nd> {
   fn probe_find(&self, tail: &[u8], seal: sealed::Seal) -> Option<usize> {
     self.0.probe_find(tail, seal)
   }
+
+  #[inline(always)]
+  fn inline_head_probe(&self, _: &[u8], _: sealed::Seal) -> Option<usize> {
+    None
+  }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -713,6 +801,11 @@ impl<Nd: Needles> sealed::Sealed for UnprobedNeedles<Nd> {
   #[inline(always)]
   fn probe_find(&self, tail: &[u8], seal: sealed::Seal) -> Option<usize> {
     self.0.probe_find(tail, seal)
+  }
+
+  #[inline(always)]
+  fn inline_head_probe(&self, _: &[u8], _: sealed::Seal) -> Option<usize> {
+    None
   }
 }
 
@@ -809,6 +902,14 @@ mod tests {
 
     fn probe_find(&self, tail: &[u8], _: sealed::Seal) -> Option<usize> {
       self.tail_find(tail)
+    }
+
+    #[cfg(all(
+      any(target_arch = "x86", target_arch = "x86_64"),
+      target_feature = "sse2"
+    ))]
+    fn inline_head_probe(&self, _: &[u8], _: sealed::Seal) -> Option<usize> {
+      None
     }
   }
 
