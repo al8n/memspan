@@ -541,10 +541,6 @@ mod driver {
     build_short_runs(b"abcdefgh", &[b'"', b'\\', 0x80])
   }
 
-  fn build_short_until_line_break() -> Fixture {
-    build_short_runs(b"abcdefgh", b"\n\r")
-  }
-
   fn build_short_while_space() -> Fixture {
     build_short_runs(b" ", b"x")
   }
@@ -1337,7 +1333,7 @@ mod driver {
     },
     Case {
       name: "skip_until_newline_short",
-      build: build_short_until_line_break,
+      build: build_short_until_newline,
       run: run_skip_until_newline,
     },
     Case {
