@@ -239,3 +239,44 @@ fn nine_rows_universal_byte_table_and_boundaries() {
     }
   }
 }
+
+#[test]
+fn trailing_commas_and_half_range_boundaries() {
+  memspan::skip_class! {
+    fn skip_bytes_trailing(bytes = [b'a', b'b',],);
+  }
+  memspan::skip_class! {
+    fn skip_low_half(ranges = [0x00u8..=0x7Fu8,],);
+  }
+  memspan::skip_class! {
+    fn skip_high_half(ranges = [0x80u8..=0xFFu8,],);
+  }
+  memspan::skip_class! {
+    fn skip_mixed_trailing(
+      bytes = [b'a', b'z',],
+      ranges = [0x80u8..=0xFFu8,],
+    );
+  }
+
+  assert_byte_table(
+    skip_bytes_trailing,
+    |b| matches!(b, b'a' | b'b'),
+    "skip_bytes_trailing",
+  );
+  assert_byte_table(skip_low_half, |b| b <= 0x7F, "skip_low_half");
+  assert_byte_table(skip_high_half, |b| b >= 0x80, "skip_high_half");
+  assert_byte_table(
+    skip_mixed_trailing,
+    |b| b == b'a' || b == b'z' || b >= 0x80,
+    "skip_mixed_trailing",
+  );
+
+  for len in [0usize, 16, 64, 129] {
+    let low = vec![0x7Fu8; len];
+    assert_eq!(skip_low_half(&low), len);
+    let high = vec![0x80u8; len];
+    assert_eq!(skip_high_half(&high), len);
+    let mixed = vec![0xFFu8; len];
+    assert_eq!(skip_mixed_trailing(&mixed), len);
+  }
+}

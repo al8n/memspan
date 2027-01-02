@@ -3,7 +3,16 @@
 
 use std::mem::MaybeUninit;
 
-use memspan::{ByteWriter, Class, ClassSpec, Room, Scanner, StrWriter, Tier, WithTier};
+use memspan::{ByteWriter, Class, ClassSpec, Room, Scanner, StrWriter, Tier, TierKind, WithTier};
+
+const KINDS: [TierKind; 6] = [
+  TierKind::Scalar,
+  TierKind::Sse2,
+  TierKind::Avx2,
+  TierKind::Avx512,
+  TierKind::Neon,
+  TierKind::Simd128,
+];
 
 struct Separator;
 
@@ -21,6 +30,18 @@ struct Backslash;
 
 impl ClassSpec for Backslash {
   const CLASS: Class = Class::new(b"\\", &[]).unwrap();
+}
+
+struct AsciiEightRows;
+
+impl ClassSpec for AsciiEightRows {
+  const CLASS: Class = Class::new(b"\x00\x11\x22\x33\x44\x55\x66\x77", &[]).unwrap();
+}
+
+struct NineRows;
+
+impl ClassSpec for NineRows {
+  const CLASS: Class = Class::new(b"\x00\x11\x22\x33\x44\x55\x66\x77\x88", &[]).unwrap();
 }
 
 struct PushBytesIn<'a, 'b, C> {
@@ -53,11 +74,94 @@ impl<C: ClassSpec> WithTier for PushStrIn<'_, '_, C> {
   }
 }
 
+#[cfg(feature = "std")]
+fn detected() -> Option<Tier> {
+  Some(Tier::detect())
+}
+
+#[cfg(not(feature = "std"))]
+fn detected() -> Option<Tier> {
+  None
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+macro_rules! all_detected {
+  ($($feature:tt),+ $(,)?) => {
+    true $(&& std::arch::is_x86_feature_detected!($feature))+
+  };
+}
+
+#[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+fn assumed() -> Vec<Tier> {
+  let mut out = Vec::new();
+  let has_v3 = all_detected!(
+    "avx",
+    "avx2",
+    "bmi1",
+    "bmi2",
+    "cmpxchg16b",
+    "f16c",
+    "fma",
+    "fxsr",
+    "lzcnt",
+    "movbe",
+    "popcnt",
+    "sse",
+    "sse2",
+    "sse3",
+    "sse4.1",
+    "sse4.2",
+    "ssse3",
+    "xsave",
+  );
+  if has_v3 {
+    // SAFETY: all 18 features of `x86-64-v3` were just confirmed via
+    // `is_x86_feature_detected!` on the CPU running this test.
+    out.push(unsafe { Tier::assume_x86_64_v3() });
+  }
+  let has_ice_lake = has_v3
+    && all_detected!(
+      "aes",
+      "avx512bitalg",
+      "avx512bw",
+      "avx512cd",
+      "avx512dq",
+      "avx512f",
+      "avx512ifma",
+      "avx512vbmi",
+      "avx512vbmi2",
+      "avx512vl",
+      "avx512vnni",
+      "avx512vpopcntdq",
+      "gfni",
+      "pclmulqdq",
+      "vaes",
+      "vpclmulqdq",
+    );
+  if has_ice_lake {
+    // SAFETY: all 34 features of the Ice Lake set were just confirmed via
+    // `is_x86_feature_detected!` on the CPU running this test.
+    out.push(unsafe { Tier::assume_ice_lake() });
+  }
+  out
+}
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "sse2")))]
+fn assumed() -> Vec<Tier> {
+  Vec::new()
+}
+
 fn active_tiers() -> Vec<Tier> {
-  let mut tiers = vec![Tier::scalar()];
-  for tier in [Tier::baseline(), Tier::current()] {
-    if !tiers.contains(&tier) {
-      tiers.push(tier);
+  let roots = [Tier::scalar(), Tier::baseline(), Tier::current()]
+    .into_iter()
+    .chain(detected())
+    .chain(assumed());
+  let mut tiers = Vec::new();
+  for root in roots {
+    for tier in std::iter::once(root).chain(KINDS.map(|kind| root.at_most(kind))) {
+      if !tiers.contains(&tier) {
+        tiers.push(tier);
+      }
     }
   }
   tiers
@@ -455,6 +559,287 @@ fn every_length_up_to_130_with_match_everywhere_and_none() {
 
       if at < len {
         input[at] = b'x';
+      }
+    }
+  }
+}
+
+#[test]
+fn failed_push_leaves_spare_bytes_untouched() {
+  const SENTINEL: u8 = 0xA5;
+
+  let mut buf = [SENTINEL; 6];
+  let mut writer = ByteWriter::new(Room::new(&mut buf));
+  assert!(!writer.push(b"1234567"));
+  assert!(writer.push(b"ab"));
+  assert!(!writer.push(b"12345"));
+  assert!(!writer.push(b"1234567890"));
+  let (written, spare) = writer.into_parts();
+  assert_eq!(written, b"ab");
+  assert_eq!(spare.len(), 4);
+  assert_eq!(&buf[..2], b"ab");
+  assert_eq!(&buf[2..], &[SENTINEL; 4]);
+
+  let mut str_buf = [SENTINEL; 6];
+  let mut str_writer = StrWriter::new(Room::new(&mut str_buf));
+  assert!(!str_writer.push("1234567"));
+  assert!(str_writer.push("aé"));
+  assert!(!str_writer.push("🦀"));
+  assert!(!str_writer.push("abcd"));
+  let (written, spare) = str_writer.into_parts();
+  assert_eq!(written, "aé");
+  assert_eq!(spare.len(), 3);
+  assert_eq!(&str_buf[..3], "aé".as_bytes());
+  assert_eq!(&str_buf[3..], &[SENTINEL; 3]);
+}
+
+#[test]
+fn multi_block_64_byte_loop_mid_and_overlap_tail_with_into_parts() {
+  // Lengths >= 160 force >= 2 iterations of the 64-byte `blocks` loop,
+  // `mid_src` (192, 256), and overlapping `last_chunk::<32>` (161..191,
+  // 193..223, 225..255, 257..265).
+  let lengths: &[usize] = if cfg!(miri) {
+    &[160, 161, 192, 193, 225, 256, 257, 265]
+  } else {
+    &[160, 161, 191, 192, 193, 223, 224, 225, 255, 256, 257, 265]
+  };
+  let tiers = active_tiers();
+
+  for &len in lengths {
+    let mut spots = vec![
+      0usize,
+      31,
+      32,
+      95,
+      96,
+      159,
+      160,
+      191,
+      192,
+      223,
+      224,
+      255,
+      len - 1,
+      len,
+    ];
+    spots.retain(|&p| p <= len);
+    spots.sort_unstable();
+    spots.dedup();
+
+    let mut input = vec![b'x'; len].into_boxed_slice();
+    let mut dst = Box::<[u8]>::new_uninit_slice(len);
+
+    for at in spots {
+      // `Backslash` on `ByteWriter` & `StrWriter` (both `push_until` and `push_until_in`)
+      if at < len {
+        input[at] = b'\\';
+      }
+      let text = std::str::from_utf8(&input).unwrap();
+
+      dst.fill(MaybeUninit::uninit());
+      let mut bytes = ByteWriter::new(Room::uninit(&mut dst));
+      assert_eq!(bytes.push_until::<Backslash>(&input), at);
+      let (written, spare) = bytes.into_parts();
+      assert_eq!(written, &input[..at]);
+      assert_eq!(spare.len(), len - at);
+      if let Some(last) = written.last_mut() {
+        *last = b'Z';
+      }
+
+      dst.fill(MaybeUninit::uninit());
+      let mut str_writer = StrWriter::new(Room::uninit(&mut dst));
+      assert_eq!(str_writer.push_until::<Backslash>(text), at);
+      let (written, spare) = str_writer.into_parts();
+      assert_eq!(written, &text[..at]);
+      assert_eq!(spare.len(), len - at);
+      written.make_ascii_uppercase();
+
+      for &tier in &tiers {
+        dst.fill(MaybeUninit::uninit());
+        let mut bytes = ByteWriter::new(Room::uninit(&mut dst));
+        let got = tier.dispatch(PushBytesIn::<Backslash> {
+          writer: &mut bytes,
+          bytes: &input,
+          _class: std::marker::PhantomData,
+        });
+        assert_eq!(got, at, "bytes Backslash len={len} at={at} tier={tier:?}");
+        let (written, spare) = bytes.into_parts();
+        assert_eq!(written, &input[..at]);
+        assert_eq!(spare.len(), len - at);
+
+        dst.fill(MaybeUninit::uninit());
+        let mut str_writer = StrWriter::new(Room::uninit(&mut dst));
+        let got = tier.dispatch(PushStrIn::<Backslash> {
+          writer: &mut str_writer,
+          text,
+          _class: std::marker::PhantomData,
+        });
+        assert_eq!(got, at, "str Backslash len={len} at={at} tier={tier:?}");
+        let (written, spare) = str_writer.into_parts();
+        assert_eq!(written, &text[..at]);
+        assert_eq!(spare.len(), len - at);
+      }
+
+      // `AsciiEightRows` (8-row nibble-table ASCII class) on `StrWriter`.
+      if at < len {
+        input[at] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77][at % 8];
+      }
+      let text = std::str::from_utf8(&input).unwrap();
+      for &tier in &tiers {
+        dst.fill(MaybeUninit::uninit());
+        let mut str_writer = StrWriter::new(Room::uninit(&mut dst));
+        let got = tier.dispatch(PushStrIn::<AsciiEightRows> {
+          writer: &mut str_writer,
+          text,
+          _class: std::marker::PhantomData,
+        });
+        assert_eq!(
+          got, at,
+          "str AsciiEightRows len={len} at={at} tier={tier:?}"
+        );
+        let (written, spare) = str_writer.into_parts();
+        assert_eq!(written, &text[..at]);
+        assert_eq!(spare.len(), len - at);
+      }
+
+      // `NineRows` (9-row `Universal` nibble-table class) on `ByteWriter`.
+      if at < len {
+        input[at] = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88][at % 9];
+      }
+      for &tier in &tiers {
+        dst.fill(MaybeUninit::uninit());
+        let mut bytes = ByteWriter::new(Room::uninit(&mut dst));
+        let got = tier.dispatch(PushBytesIn::<NineRows> {
+          writer: &mut bytes,
+          bytes: &input,
+          _class: std::marker::PhantomData,
+        });
+        assert_eq!(got, at, "bytes NineRows len={len} at={at} tier={tier:?}");
+        let (written, spare) = bytes.into_parts();
+        assert_eq!(written, &input[..at]);
+        assert_eq!(spare.len(), len - at);
+      }
+
+      if at < len {
+        input[at] = b'x';
+      }
+    }
+  }
+}
+
+#[test]
+fn into_parts_across_all_copy_until_regimes_unaligned_and_truncate_regrow() {
+  // Covers every `CopyUntil` size regime: 0, 1..=3, 4..=7, 8..=15, 16..=31,
+  // 32..=63, 64..=159, and >= 160, at unaligned destination offsets.
+  const LENS: &[usize] = &[
+    0, 1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 96, 128, 160, 192, 193, 255, 260,
+  ];
+  let offsets: &[usize] = if cfg!(miri) {
+    &[0, 1, 15, 31]
+  } else {
+    &[0, 1, 3, 7, 15, 31, 63]
+  };
+  let tiers = active_tiers();
+
+  for &offset in offsets {
+    for &len in LENS {
+      let mut input = vec![b'a'; len];
+      if len > 0 {
+        input[len - 1] = b',';
+      }
+      let want_stop = len.saturating_sub(1);
+      let text = std::str::from_utf8(&input).unwrap();
+
+      let mut backing = Box::<[u8]>::new_uninit_slice(offset + len + 4);
+      let mut writer = StrWriter::new(Room::uninit(&mut backing[offset..]));
+      assert_eq!(writer.push_until::<Separator>(text), want_stop);
+      // Truncate partway and regrow with `push_until_in` past the old watermark.
+      let cut = want_stop / 2;
+      assert!(writer.truncate(cut));
+      let mut no_delim = vec![b'b'; len];
+      if len > 2 {
+        no_delim[len - 1] = 0x7F;
+      }
+      let regrow_text = std::str::from_utf8(&no_delim).unwrap();
+      let tier = tiers[len % tiers.len()];
+      let added = tier.dispatch(PushStrIn::<Separator> {
+        writer: &mut writer,
+        text: regrow_text,
+        _class: std::marker::PhantomData,
+      });
+      let expected_added = if len > 2 { len - 1 } else { len }.min(len + 4 - cut);
+      assert_eq!(added, expected_added, "offset={offset} len={len}");
+      let (written, spare) = writer.into_parts();
+      assert_eq!(written.len(), cut + expected_added);
+      assert_eq!(&written.as_bytes()[..cut], &input[..cut]);
+      assert_eq!(&written.as_bytes()[cut..], &no_delim[..expected_added]);
+      assert_eq!(spare.len(), len + 4 - (cut + expected_added));
+      written.make_ascii_uppercase();
+
+      // Same regime sweep on `ByteWriter` with `NineRows` (Universal table).
+      let mut byte_in = vec![b'm'; len];
+      if len > 0 {
+        byte_in[len - 1] = 0x88;
+      }
+      backing.fill(MaybeUninit::uninit());
+      let mut bwriter = ByteWriter::new(Room::uninit(&mut backing[offset..]));
+      let got = tier.dispatch(PushBytesIn::<NineRows> {
+        writer: &mut bwriter,
+        bytes: &byte_in,
+        _class: std::marker::PhantomData,
+      });
+      assert_eq!(got, want_stop, "NineRows offset={offset} len={len}");
+      assert!(bwriter.truncate(cut));
+      let regrow = vec![b'n'; len];
+      let added = bwriter.push_until::<NineRows>(&regrow);
+      let expected_b = len.min(len + 4 - cut);
+      assert_eq!(added, expected_b);
+      let (written, spare) = bwriter.into_parts();
+      assert_eq!(written.len(), cut + expected_b);
+      assert_eq!(&written[..cut], &byte_in[..cut]);
+      assert_eq!(&written[cut..], &regrow[..expected_b]);
+      assert_eq!(spare.len(), len + 4 - (cut + expected_b));
+    }
+  }
+}
+
+#[test]
+fn capacity_cut_inside_utf8_character_across_multi_block_lengths() {
+  let befores: &[usize] = if cfg!(miri) {
+    &[159, 160, 191, 192, 224, 255, 256]
+  } else {
+    &[158, 159, 160, 190, 191, 192, 222, 223, 224, 254, 255, 256]
+  };
+  let tiers = active_tiers();
+
+  for &before in befores {
+    let start = "a".repeat(before);
+    let input = format!("{start}é€🦀,more");
+    for (extra, whole) in [0, 0, 2, 2, 2, 5, 5, 5, 5, 9, 9].into_iter().enumerate() {
+      let want = format!("/{}", &input[..before + whole]);
+      let mut buf = Box::<[u8]>::new_uninit_slice(before + extra + 1);
+      let mut writer = StrWriter::new(Room::uninit(&mut buf));
+      assert!(writer.push("/"));
+      assert_eq!(writer.push_until::<Separator>(&input), before + whole);
+      let (text, spare) = writer.into_parts();
+      assert_eq!(text, want.as_str());
+      assert_eq!(spare.len(), extra - whole);
+
+      for &tier in &tiers {
+        buf.fill(MaybeUninit::uninit());
+        let mut writer = StrWriter::new(Room::uninit(&mut buf));
+        assert!(writer.push("/"));
+        assert_eq!(
+          tier.dispatch(PushStrIn::<Separator> {
+            writer: &mut writer,
+            text: &input,
+            _class: std::marker::PhantomData,
+          }),
+          before + whole
+        );
+        let (text, spare) = writer.into_parts();
+        assert_eq!(text, want.as_str());
+        assert_eq!(spare.len(), extra - whole);
       }
     }
   }

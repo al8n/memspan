@@ -4,10 +4,15 @@
 
 mod common;
 
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::{
+  mem::MaybeUninit,
+  sync::{Mutex, MutexGuard, PoisonError},
+};
 
 use common::end_aligned;
-use memspan::{Class, ClassSpec, Needles, Scanner, Tier, TierKind, WithTier};
+use memspan::{
+  ByteWriter, Class, ClassSpec, Needles, Room, Scanner, StrWriter, Tier, TierKind, WithTier,
+};
 
 const KINDS: [TierKind; 6] = [
   TierKind::Scalar,
@@ -178,6 +183,24 @@ impl ClassSpec for EmptyClass {
   const CLASS: Class = match Class::new(b"", &[]) {
     Some(c) => c,
     None => panic!("invalid EmptyClass"),
+  };
+}
+
+/// Exactly `COST == 24` (the upper inline edge for SSE2 `Scanner` class scans).
+struct Cost24Class;
+impl ClassSpec for Cost24Class {
+  const CLASS: Class = match Class::new(b"abcdefghijklmnopqrstuvwx", &[]) {
+    Some(c) => c,
+    None => panic!("invalid Cost24Class"),
+  };
+}
+
+/// `COST == 25 > 24` (triggers SSE2 cold fallback on `Scanner::skip_{while,until}_class`).
+struct Cost25Class;
+impl ClassSpec for Cost25Class {
+  const CLASS: Class = match Class::new(b"abcdefghijklmnopqrstuvwxy", &[]) {
+    Some(c) => c,
+    None => panic!("invalid Cost25Class"),
   };
 }
 
@@ -716,6 +739,449 @@ fn multi_call_header_block_parse_matches_across_all_tiers() {
   assert_eq!(memspan::dispatch(ParseHeaders(&block)), want);
 }
 
+// ── High-cost (`C::COST == 24` vs `25`) SSE2 inline/cold boundary ────────────
+
+#[derive(Debug, PartialEq, Eq)]
+struct HighCostOut {
+  while_24: usize,
+  until_24: Option<usize>,
+  while_25: usize,
+  until_25: Option<usize>,
+  mask64_25: u64,
+  mask32_25: u32,
+}
+
+struct RunHighCost<'a>(&'a [u8], &'a [u8; 64], &'a [u8; 32]);
+
+impl WithTier for RunHighCost<'_> {
+  type Output = HighCostOut;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> HighCostOut {
+    HighCostOut {
+      while_24: scan.skip_while_class::<Cost24Class>(self.0),
+      until_24: scan.skip_until_class::<Cost24Class>(self.0),
+      while_25: scan.skip_while_class::<Cost25Class>(self.0),
+      until_25: scan.skip_until_class::<Cost25Class>(self.0),
+      mask64_25: scan.class_mask::<Cost25Class>(self.1),
+      mask32_25: scan.class_mask_32::<Cost25Class>(self.2),
+    }
+  }
+}
+
+#[test]
+fn dispatch_high_cost_class_boundary_cost_24_and_25() {
+  let _guard = lock();
+  let all_tiers = tiers();
+  let lens: &[usize] = if cfg!(miri) {
+    &[0, 1, 15, 16, 17, 32, 64, 129, 513, 1089]
+  } else {
+    &[
+      0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 129, 256, 512, 513, 1024, 1089,
+    ]
+  };
+  let block64: [u8; 64] = std::array::from_fn(|i| b'a'.wrapping_add((i % 28) as u8));
+  let block32: [u8; 32] = std::array::from_fn(|i| b'a'.wrapping_add((i % 28) as u8));
+
+  for &len in lens {
+    // `b'y'` is in `Cost25Class` but NOT in `Cost24Class`; `b'z'` is in neither.
+    for (fill, stop) in [(b'a', b'y'), (b'a', b'z'), (b'z', b'y'), (b'z', b'a')] {
+      for at in positions(len) {
+        let mut raw = vec![fill; len];
+        if let Some(i) = at {
+          raw[i] = stop;
+        }
+        let buf = end_aligned(&raw, 0);
+        let want = Tier::scalar().dispatch(RunHighCost(&buf, &block64, &block32));
+        for &tier in &all_tiers {
+          let got = tier.dispatch(RunHighCost(&buf, &block64, &block32));
+          assert_eq!(
+            got, want,
+            "high-cost len={len} fill={fill:#x} stop={stop:#x} at={at:?} tier={tier:?}"
+          );
+        }
+      }
+    }
+  }
+}
+
+// ── Escaped Scanner covering all 33 Scanner methods + rooms + Copy + Sync ────
+
+#[derive(Debug, PartialEq, Eq)]
+struct EscapedAllScan {
+  skip_until_u8: Option<usize>,
+  skip_until_slice: Option<usize>,
+  skip_until_arr9: Option<usize>,
+  skip_until_dyn: Option<usize>,
+  skip_until_pair: Option<usize>,
+  skip_until_or_non_ascii: Option<usize>,
+  skip_until_or_non_ascii_empty: Option<usize>,
+  skip_until_or_non_ascii_dyn: Option<usize>,
+  skip_while: usize,
+  skip_binary: usize,
+  skip_digits: usize,
+  skip_hex_digits: usize,
+  skip_octal_digits: usize,
+  skip_whitespace: usize,
+  skip_alpha: usize,
+  skip_alphanumeric: usize,
+  skip_ident_start: usize,
+  skip_ident: usize,
+  skip_lower: usize,
+  skip_upper: usize,
+  skip_ascii: usize,
+  ascii_str_len: Option<usize>,
+  skip_non_ascii: usize,
+  skip_ascii_graphic: usize,
+  skip_ascii_control: usize,
+  skip_while_small: usize,
+  skip_until_small: Option<usize>,
+  skip_while_cost25: usize,
+  skip_until_cost25: Option<usize>,
+  class_mask: u64,
+  class_mask_32: u32,
+  positions_count: usize,
+  positions_head: [u16; 8],
+  skip_tchar: usize,
+  skip_field_content: usize,
+  count_matches: usize,
+  find_last: Option<usize>,
+  skip_until_newline: usize,
+  contains_any: bool,
+  byte_room_pushed: usize,
+  str_room_pushed: usize,
+}
+
+struct EscapedAllOut {
+  tier: Tier,
+  kind: TierKind,
+  scan: EscapedAllScan,
+}
+
+type EscapedAllFn = Box<dyn Fn(&[u8], &[u8; 64], &[u8; 32]) -> EscapedAllOut + Send + Sync>;
+
+struct EscapeAllScanner;
+
+impl WithTier for EscapeAllScanner {
+  type Output = EscapedAllFn;
+
+  fn call<S: Scanner>(self, scan: S) -> Self::Output {
+    let scan_copy = scan;
+    Box::new(move |buf: &[u8], block64: &[u8; 64], block32: &[u8; 32]| {
+      let slice: &[u8] = b":;\r\n";
+      let dyn_needles: &dyn Needles = &slice;
+      let arr9 = *b":;\r\n{}[]!";
+      let mask = scan.class_mask::<MixedClass>(block64);
+      let mask32 = scan_copy.class_mask_32::<MixedClass>(block32);
+      let mut pos_out = [0u16; 64];
+      let positions_count = scan.positions(mask, 10, &mut pos_out);
+      let mut positions_head = [0u16; 8];
+      for (dst, &src) in positions_head
+        .iter_mut()
+        .zip(pos_out.iter().take(positions_count))
+      {
+        *dst = src;
+      }
+
+      let mut b_buf = [MaybeUninit::uninit(); 192];
+      let mut broom = ByteWriter::new(Room::uninit(&mut b_buf));
+      let byte_room_pushed = broom.push_until_in::<MixedClass, _>(scan, buf);
+      let (bw, _) = broom.into_parts();
+      assert_eq!(bw, &buf[..byte_room_pushed]);
+
+      let str_src = std::str::from_utf8(buf).unwrap_or("0123456789abcdef_hello:world");
+      let mut s_buf = [MaybeUninit::uninit(); 192];
+      let mut sroom = StrWriter::new(Room::uninit(&mut s_buf));
+      let str_room_pushed = sroom.push_until_in::<SmallClass, _>(scan_copy, str_src);
+      let (sw, _) = sroom.into_parts();
+      assert_eq!(sw, &str_src[..str_room_pushed]);
+
+      let ascii_str_len = scan.ascii_str(buf).map(|s| {
+        assert_eq!(s.as_bytes().as_ptr_range(), buf.as_ptr_range());
+        s.len()
+      });
+
+      EscapedAllOut {
+        tier: scan.tier(),
+        kind: scan_copy.kind(),
+        scan: EscapedAllScan {
+          skip_until_u8: scan.skip_until(buf, b':'),
+          skip_until_slice: scan.skip_until(buf, slice),
+          skip_until_arr9: scan.skip_until(buf, arr9),
+          skip_until_dyn: scan.skip_until(buf, dyn_needles),
+          skip_until_pair: scan.skip_until_pair(buf, b'\r', b'\n'),
+          skip_until_or_non_ascii: scan.skip_until_or_non_ascii(buf, b':'),
+          skip_until_or_non_ascii_empty: scan.skip_until_or_non_ascii(buf, []),
+          skip_until_or_non_ascii_dyn: scan.skip_until_or_non_ascii(buf, dyn_needles),
+          skip_while: scan.skip_while(buf, *b"0123456789aA \t"),
+          skip_binary: scan.skip_binary(buf),
+          skip_digits: scan.skip_digits(buf),
+          skip_hex_digits: scan.skip_hex_digits(buf),
+          skip_octal_digits: scan.skip_octal_digits(buf),
+          skip_whitespace: scan.skip_whitespace(buf),
+          skip_alpha: scan.skip_alpha(buf),
+          skip_alphanumeric: scan.skip_alphanumeric(buf),
+          skip_ident_start: scan.skip_ident_start(buf),
+          skip_ident: scan.skip_ident(buf),
+          skip_lower: scan.skip_lower(buf),
+          skip_upper: scan.skip_upper(buf),
+          skip_ascii: scan.skip_ascii(buf),
+          ascii_str_len,
+          skip_non_ascii: scan.skip_non_ascii(buf),
+          skip_ascii_graphic: scan.skip_ascii_graphic(buf),
+          skip_ascii_control: scan.skip_ascii_control(buf),
+          skip_while_small: scan.skip_while_class::<SmallClass>(buf),
+          skip_until_small: scan.skip_until_class::<SmallClass>(buf),
+          skip_while_cost25: scan.skip_while_class::<Cost25Class>(buf),
+          skip_until_cost25: scan.skip_until_class::<Cost25Class>(buf),
+          class_mask: mask,
+          class_mask_32: mask32,
+          positions_count,
+          positions_head,
+          skip_tchar: scan.skip_tchar(buf),
+          skip_field_content: scan.skip_field_content(buf),
+          count_matches: scan.count_matches(buf, slice),
+          find_last: scan.find_last(buf, slice),
+          skip_until_newline: scan.skip_until_newline(buf),
+          contains_any: scan.contains_any(buf, dyn_needles),
+          byte_room_pushed,
+          str_room_pushed,
+        },
+      }
+    })
+  }
+}
+
+#[test]
+fn escaped_scanner_all_33_methods_long_inputs_copy_and_sync() {
+  let _guard = lock();
+  let short = end_aligned(b"01aA :;\r\n", 0);
+  let mut long_ascii = vec![b'0'; 1120];
+  long_ascii[1080] = b':';
+  long_ascii[1118] = b'\r';
+  long_ascii[1119] = b'\n';
+  let long_ascii = end_aligned(&long_ascii, 0);
+  let mut long_non_ascii = vec![b'a'; 1120];
+  long_non_ascii[1060] = 0xE9;
+  let long_non_ascii = end_aligned(&long_non_ascii, 0);
+
+  let block64: [u8; 64] = std::array::from_fn(|i| b'0'.wrapping_add((i % 75) as u8));
+  let block32: [u8; 32] = std::array::from_fn(|i| b'0'.wrapping_add((i % 75) as u8));
+
+  let scalar_fn = Tier::scalar().dispatch(EscapeAllScanner);
+  let inputs: [&[u8]; 3] = [&short, &long_ascii, &long_non_ascii];
+  let wants: Vec<EscapedAllScan> = inputs
+    .iter()
+    .map(|inp| scalar_fn(inp, &block64, &block32).scan)
+    .collect();
+
+  for tier in tiers() {
+    let escaped = tier.dispatch(EscapeAllScanner);
+    for (idx, (&inp, want)) in inputs.iter().zip(&wants).enumerate() {
+      let got = escaped(inp, &block64, &block32);
+      assert_eq!(got.tier, tier);
+      assert_eq!(got.kind, tier.kind());
+      assert_eq!(&got.scan, want, "escaped all-33 input#{idx} at {tier:?}");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    std::thread::scope(|scope| {
+      let escaped_ref = &escaped;
+      let b64 = &block64;
+      let b32 = &block32;
+      let wants_ref = &wants;
+      let inputs_ref = &inputs;
+      for worker in 0..4usize {
+        scope.spawn(move || {
+          let idx = worker % inputs_ref.len();
+          let got = escaped_ref(inputs_ref[idx], b64, b32);
+          assert_eq!(got.tier, tier);
+          assert_eq!(got.kind, tier.kind());
+          assert_eq!(&got.scan, &wants_ref[idx]);
+        });
+      }
+    });
+  }
+}
+
+// ── Non-multiple-of-16 cutoffs, AVX-512 compare-path quads & `&dyn Needles` ──
+
+#[derive(Debug, PartialEq, Eq)]
+struct ExtendedCutoffOut {
+  or_non_ascii_u8: Option<usize>,
+  or_non_ascii_empty: Option<usize>,
+  or_non_ascii_dyn: Option<usize>,
+  until_slice: Option<usize>,
+  until_arr9: Option<usize>,
+  until_dyn_empty: Option<usize>,
+  until_dyn_arr9: Option<usize>,
+  while_slice: usize,
+  while_dyn_arr9: usize,
+  count_dyn_arr9: usize,
+  find_last_dyn_arr9: Option<usize>,
+  contains_dyn_arr9: bool,
+  while_small: usize,
+  until_small: Option<usize>,
+}
+
+struct RunExtendedCutoff<'a> {
+  input: &'a [u8],
+  slice: &'a [u8],
+  arr9: [u8; 9],
+  dyn_empty: &'a dyn Needles,
+  dyn_arr9: &'a dyn Needles,
+}
+
+impl WithTier for RunExtendedCutoff<'_> {
+  type Output = ExtendedCutoffOut;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> ExtendedCutoffOut {
+    let i = self.input;
+    ExtendedCutoffOut {
+      or_non_ascii_u8: scan.skip_until_or_non_ascii(i, b':'),
+      or_non_ascii_empty: scan.skip_until_or_non_ascii(i, []),
+      or_non_ascii_dyn: scan.skip_until_or_non_ascii(i, self.dyn_arr9),
+      until_slice: scan.skip_until(i, self.slice),
+      until_arr9: scan.skip_until(i, self.arr9),
+      until_dyn_empty: scan.skip_until(i, self.dyn_empty),
+      until_dyn_arr9: scan.skip_until(i, self.dyn_arr9),
+      while_slice: scan.skip_while(i, self.slice),
+      while_dyn_arr9: scan.skip_while(i, self.dyn_arr9),
+      count_dyn_arr9: scan.count_matches(i, self.dyn_arr9),
+      find_last_dyn_arr9: scan.find_last(i, self.dyn_arr9),
+      contains_dyn_arr9: scan.contains_any(i, self.dyn_arr9),
+      while_small: scan.skip_while_class::<SmallClass>(i),
+      until_small: scan.skip_until_class::<SmallClass>(i),
+    }
+  }
+}
+
+#[test]
+fn dispatch_non_multiple_of_16_cutoffs_avx512_quads_and_dyn_needles() {
+  let _guard = lock();
+  let all_tiers = tiers();
+  let lens: &[usize] = if cfg!(miri) {
+    &[450, 513, 1025, 1089]
+  } else {
+    &[385, 450, 513, 529, 545, 577, 1025, 1041, 1057, 1089]
+  };
+  let slice: &[u8] = b":;!?@#$%^";
+  let arr9 = *b":;!?@#$%^";
+  let empty: [u8; 0] = [];
+  let dyn_empty: &dyn Needles = &empty;
+  let dyn_arr9: &dyn Needles = &arr9;
+
+  for &len in lens {
+    let base_candidates: &[usize] = if cfg!(miri) {
+      &[128, 256, 384, 512, 1024]
+    } else {
+      &[0, 63, 64, 128, 192, 256, 320, 384, 511, 512, 1023, 1024]
+    };
+    let mut spots = Vec::new();
+    for p in base_candidates.iter().copied().chain([len - 1, len]) {
+      if p <= len && !spots.contains(&p) {
+        spots.push(p);
+      }
+    }
+
+    for (fill, stop) in [(b'a', b':'), (b'a', 0xE9), (b':', b'a')] {
+      for &at in &spots {
+        let mut raw = vec![fill; len];
+        if at < len {
+          raw[at] = stop;
+        }
+        let buf = end_aligned(&raw, 0);
+        let make = || RunExtendedCutoff {
+          input: &buf,
+          slice,
+          arr9,
+          dyn_empty,
+          dyn_arr9,
+        };
+        let want = Tier::scalar().dispatch(make());
+        for &tier in &all_tiers {
+          let got = tier.dispatch(make());
+          assert_eq!(
+            got, want,
+            "extended cutoff len={len} fill={fill:#x} stop={stop:#x} at={at} tier={tier:?}"
+          );
+        }
+      }
+    }
+  }
+}
+
+// ── `Scanner::skip_ascii` `len > 256` 16-byte SWAR early-exit seams ──────────
+
+struct SkipAsciiOnly<'a>(&'a [u8]);
+
+impl WithTier for SkipAsciiOnly<'_> {
+  type Output = usize;
+
+  #[inline(always)]
+  fn call<S: Scanner>(self, scan: S) -> usize {
+    scan.skip_ascii(self.0)
+  }
+}
+
+#[test]
+fn dispatch_skip_ascii_long_swar_head_every_offset_0_to_15() {
+  let _guard = lock();
+  let all_tiers = tiers();
+
+  for len in [256usize, 257, 300] {
+    let mut raw = vec![b'a'; len];
+    let buf = end_aligned(&raw, 0);
+    for &tier in &all_tiers {
+      assert_eq!(tier.dispatch(SkipAsciiOnly(&buf)), len);
+    }
+
+    for at in (0..16).chain([16, 17, len - 1]) {
+      raw[at] = if at % 2 == 0 { 0x80 } else { 0xFF };
+      let buf = end_aligned(&raw, 0);
+      for &tier in &all_tiers {
+        assert_eq!(
+          tier.dispatch(SkipAsciiOnly(&buf)),
+          at,
+          "skip_ascii len={len} at={at} tier={tier:?}"
+        );
+      }
+      raw[at] = b'a';
+    }
+
+    // Two non-ASCII bytes in `0..16` must return the lowest index.
+    let pairs: &[(usize, usize)] = if cfg!(miri) {
+      &[(0, 1), (0, 15), (3, 12), (7, 8), (14, 15)]
+    } else {
+      &[
+        (0, 1),
+        (0, 7),
+        (0, 15),
+        (1, 2),
+        (3, 12),
+        (7, 8),
+        (8, 15),
+        (14, 15),
+      ]
+    };
+    for &(first, second) in pairs {
+      raw[first] = 0x80;
+      raw[second] = 0xFF;
+      let buf = end_aligned(&raw, 0);
+      for &tier in &all_tiers {
+        assert_eq!(
+          tier.dispatch(SkipAsciiOnly(&buf)),
+          first,
+          "skip_ascii pair ({first},{second}) len={len} tier={tier:?}"
+        );
+      }
+      raw[first] = b'a';
+      raw[second] = b'a';
+    }
+  }
+}
+
 // ── Tier probe parity tests ──────────────────────────────────────────────────
 
 #[cfg(memspan_tier_probe)]
@@ -727,7 +1193,7 @@ mod probe {
     Scanner, Tier, TierKind, WithTier,
   };
 
-  use super::{FILLER, MixedClass, end_aligned, lock, tiers};
+  use super::{Cost25Class, FILLER, MixedClass, end_aligned, lock, tiers};
 
   const LEN: usize = 4096;
 
@@ -989,6 +1455,53 @@ mod probe {
           "the mask step at {tier:?} entered {}",
           counter.name()
         );
+      }
+    }
+  }
+
+  #[test]
+  fn cost25_and_disable_sse2_probe_invariants() {
+    struct RunCost25<'a>(&'a [u8], &'a [u8]);
+
+    impl WithTier for RunCost25<'_> {
+      type Output = (usize, Option<usize>, usize, Option<usize>);
+
+      #[inline(always)]
+      fn call<S: Scanner>(self, scan: S) -> Self::Output {
+        (
+          scan.skip_while_class::<Cost25Class>(self.0),
+          scan.skip_until_class::<Cost25Class>(self.1),
+          scan.skip_ascii(self.0),
+          scan.ascii_str(self.0).map(str::len),
+        )
+      }
+    }
+
+    for len in [0usize, 8, 16, 24, 32, 48, 63, 64, 65, 200] {
+      let run = end_aligned(&vec![b'a'; len], 0);
+      let fill = end_aligned(&vec![b'z'; len], 0);
+      for tier in tiers() {
+        let mut got_ans = (0, None, 0, None);
+        let mut want_ans = (0, None, 0, None);
+        let got_hits =
+          kernels_entered(|| got_ans = black_box(tier.dispatch(RunCost25(&run, &fill))));
+        let want_hits = kernels_entered(|| {
+          want_ans = black_box((
+            memspan::skip_while_class_with::<Cost25Class>(tier, &run),
+            memspan::skip_until_class_with::<Cost25Class>(tier, &fill),
+            memspan::skip_ascii_with(tier, &run),
+            memspan::ascii_str_with(tier, &run).map(str::len),
+          ));
+        });
+        assert_eq!(got_ans, want_ans, "cost25 answer len={len} tier={tier:?}");
+        assert_eq!(got_hits, want_hits, "cost25 hits len={len} tier={tier:?}");
+        if cfg!(memspan_disable_sse2) {
+          assert_eq!(
+            got_hits[Counter::Sse2 as usize],
+            0,
+            "memspan_disable_sse2 entered SSE2 at len={len} tier={tier:?}"
+          );
+        }
       }
     }
   }

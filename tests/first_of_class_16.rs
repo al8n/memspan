@@ -80,7 +80,56 @@ macro_rules! classes {
     fn every_byte_and_lane_matches_a_plain_search() {
       $(check::<$name>(stringify!($name));)+
     }
+
+    #[test]
+    fn unaligned_offsets_and_poisoned_prefix_match_a_plain_search() {
+      $(check_unaligned::<$name>(stringify!($name));)+
+    }
   };
+}
+
+fn check_unaligned<C: ClassSpec>(name: &str) {
+  let other = (0..=u8::MAX).find(|&byte| !contains::<C>(byte));
+  let member = (0..=u8::MAX).find(|&byte| contains::<C>(byte));
+  let offsets: Vec<usize> = if cfg!(miri) {
+    vec![0, 1, 2, 3, 7, 8, 15, 16, 31]
+  } else {
+    (0..32).collect()
+  };
+
+  for offset in offsets {
+    // Prefix before `offset` holds a matching byte (when the class has one) so
+    // any under-read before `block[0]` would falsely match, while the allocation
+    // ends flush with the 16-byte block.
+    let mut backing = vec![member.unwrap_or(0xFF); offset + 16].into_boxed_slice();
+    backing[offset..].fill(other.unwrap_or(0));
+
+    if other.is_some() {
+      let block = backing[offset..].first_chunk::<16>().unwrap();
+      assert_eq!(
+        first_of_class_16::<C>(block),
+        16,
+        "{name}: no match at offset={offset}"
+      );
+    }
+
+    if let Some(m) = member {
+      for lane in 0..16 {
+        backing[offset..].fill(other.unwrap_or(0));
+        backing[offset + lane] = m;
+        let block = backing[offset..].first_chunk::<16>().unwrap();
+        let want = block
+          .iter()
+          .position(|&byte| contains::<C>(byte))
+          .unwrap_or(16);
+        assert_eq!(
+          first_of_class_16::<C>(block),
+          want,
+          "{name}: offset={offset} lane={lane}"
+        );
+      }
+    }
+  }
 }
 
 classes! {
