@@ -25,7 +25,7 @@ pub(crate) mod avx512;
 #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
 pub(crate) mod simd128;
 
-mod swar;
+pub(crate) mod swar;
 
 // ── scalar predicates ────────────────────────────────────────────────────────
 
