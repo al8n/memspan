@@ -11,3 +11,21 @@
 # processor = "ubuntu-x86_64"
 # percent = 2.5
 # reason = "One sentence explaining why this deliberate rise is accepted."
+
+[[allow]]
+row = "skip_until_pair"
+processor = "ubuntu-x86_64"
+percent = 4.5
+reason = "4x unrolled first-byte pair scan trades +4.35% Ir on 17..32B CRLF lines (+4.48% on 0..7B short runs) for -10.6%..-58.1% wall-clock on 256B..64KiB inputs."
+
+[[allow]]
+row = "skip_until_pair_short"
+processor = "ubuntu-x86_64"
+percent = 4.6
+reason = "4x unrolled first-byte pair scan trades +4.48% Ir on 0..7B short runs (+4.35% on 17..32B CRLF lines) for -10.6%..-58.1% wall-clock on 256B..64KiB inputs."
+
+[[allow]]
+row = "skip_until_pair_short"
+processor = "ubuntu-aarch64"
+percent = 4.8
+reason = "4x unrolled first-byte pair scan trades +4.66% Ir on 0..7B short runs for -10.47% Ir on 17..32B CRLF lines and -37.7%..-48.4% wall-clock on 4KiB..64KiB inputs."
