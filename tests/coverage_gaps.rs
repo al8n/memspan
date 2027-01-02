@@ -1093,19 +1093,26 @@ fn tier_public_contracts_and_concurrent_current_reads() {
 
     let payload = end_aligned(&[b'a'; 192], 0);
     std::thread::scope(|scope| {
-      for _ in 0..4 {
-        let data = &payload;
-        scope.spawn(move || {
-          for _ in 0..16 {
-            let cur = Tier::current();
-            #[cfg(feature = "std")]
-            assert_eq!(cur, Tier::detect());
-            assert_eq!(memspan::skip_until(data, b':'), None);
-            assert_eq!(memspan::ascii_str(data).map(str::len), Some(192));
-            assert_eq!(memspan::dispatch(ConcurrentScan(data)), None);
-            assert_eq!(cur.dispatch(ConcurrentScan(data)), None);
-          }
-        });
+      // Join every scoped thread explicitly; dropping handles detaches musl threads,
+      // whose self-unmapping stack teardown crashes Intel SDE.
+      let handles: Vec<_> = (0..4)
+        .map(|_| {
+          let data = &payload;
+          scope.spawn(move || {
+            for _ in 0..16 {
+              let cur = Tier::current();
+              #[cfg(feature = "std")]
+              assert_eq!(cur, Tier::detect());
+              assert_eq!(memspan::skip_until(data, b':'), None);
+              assert_eq!(memspan::ascii_str(data).map(str::len), Some(192));
+              assert_eq!(memspan::dispatch(ConcurrentScan(data)), None);
+              assert_eq!(cur.dispatch(ConcurrentScan(data)), None);
+            }
+          })
+        })
+        .collect();
+      for handle in handles {
+        handle.join().unwrap();
       }
     });
   }

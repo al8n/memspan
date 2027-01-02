@@ -35,46 +35,63 @@ jobs:
           sdeVersion: 10.13.1
       - name: Build coverage_gaps test binary (musl)
         run: cargo test --all-features --target x86_64-unknown-linux-musl --test coverage_gaps --no-run
-      - name: Run each suspect test alone on p4p and nhm (bounded)
+      - name: Verify joined handles pass tier_public_contracts and full coverage_gaps on p4p and nhm
         shell: bash
         run: |
+          set +e
           set -uo pipefail
           failed=()
           summary=()
 
-          for test_name in \
-            dyn_needles_full_api_and_tiers \
-            tier_public_contracts_and_concurrent_current_reads; do
-            for chip in p4p nhm; do
-              echo "::group::sde -${chip} ${test_name}"
-              rc=0
-              for iter in 1 2 3; do
-                echo "--- chip=${chip} test=${test_name} iter=${iter} ---"
-                MEMSPAN_EXPECT_TIER="sse2" \
-                CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER="timeout -k 5s 45s ${SDE_PATH}/sde64 -${chip} --" \
-                  cargo test --all-features --target x86_64-unknown-linux-musl \
-                    --test coverage_gaps -- --exact "${test_name}" --nocapture
-                iter_rc=$?
-                if [ "$iter_rc" -ne 0 ]; then
-                  rc=$iter_rc
-                  echo "FAILED on iter=${iter} with exit=${iter_rc}"
-                  break
-                fi
-              done
-              echo "::endgroup::"
-              if [ "$rc" -eq 0 ]; then
-                line="[ok]   sde-${chip} ${test_name} (3/3 passed)"
-              else
-                line="[FAIL] sde-${chip} ${test_name} (exit ${rc})"
-                failed+=("${chip}:${test_name}")
+          for chip in p4p nhm; do
+            echo "::group::sde -${chip} tier_public_contracts (5x)"
+            rc=0
+            for iter in 1 2 3 4 5; do
+              echo "--- chip=${chip} single iter=${iter} ---"
+              MEMSPAN_EXPECT_TIER="sse2" \
+              CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER="timeout -k 5s 45s ${SDE_PATH}/sde64 -${chip} --" \
+                cargo test --all-features --target x86_64-unknown-linux-musl \
+                  --test coverage_gaps -- --exact tier_public_contracts_and_concurrent_current_reads --nocapture
+              iter_rc=$?
+              if [ "$iter_rc" -ne 0 ]; then
+                rc=$iter_rc
+                echo "FAILED single on iter=${iter} with exit=${iter_rc}"
+                break
               fi
-              echo "$line"
-              summary+=("$line")
             done
+            echo "::endgroup::"
+            if [ "$rc" -eq 0 ]; then
+              summary+=("[ok]   sde-${chip} tier_public_contracts (5/5)")
+            else
+              summary+=("[FAIL] sde-${chip} tier_public_contracts (exit ${rc})")
+              failed+=("${chip}:single")
+            fi
+
+            echo "::group::sde -${chip} full coverage_gaps (2x)"
+            frc=0
+            for iter in 1 2; do
+              echo "--- chip=${chip} full iter=${iter} ---"
+              MEMSPAN_EXPECT_TIER="sse2" \
+              CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER="timeout -k 5s 60s ${SDE_PATH}/sde64 -${chip} --" \
+                cargo test --all-features --target x86_64-unknown-linux-musl --test coverage_gaps
+              iter_rc=$?
+              if [ "$iter_rc" -ne 0 ]; then
+                frc=$iter_rc
+                echo "FAILED full on iter=${iter} with exit=${iter_rc}"
+                break
+              fi
+            done
+            echo "::endgroup::"
+            if [ "$frc" -eq 0 ]; then
+              summary+=("[ok]   sde-${chip} full coverage_gaps (2/2)")
+            else
+              summary+=("[FAIL] sde-${chip} full coverage_gaps (exit ${frc})")
+              failed+=("${chip}:full")
+            fi
           done
 
           echo ""
-          echo "=== try/sde-which summary ==="
+          echo "=== try/sde-which join verification summary ==="
           for line in "${summary[@]}"; do
             echo "  $line"
           done
