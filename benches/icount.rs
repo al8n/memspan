@@ -181,6 +181,45 @@ mod driver {
     out
   }
 
+  /// Shared 0..=7 octet run lengths (each length appears twice) for all `*_short` rows.
+  const SHORT_RUN_LENS: [usize; 16] = [3, 0, 6, 1, 5, 2, 7, 4, 1, 6, 0, 4, 7, 2, 5, 3];
+
+  fn build_short_runs(fill: &[u8], delim: &[u8]) -> Fixture {
+    let mut out = Vec::with_capacity(INPUT_LEN + 16);
+    let mut fill_idx = 0usize;
+    let mut delim_idx = 0usize;
+    let mut run_idx = 0usize;
+    while out.len() < INPUT_LEN {
+      let run_len = SHORT_RUN_LENS[run_idx % SHORT_RUN_LENS.len()];
+      for _ in 0..run_len {
+        out.push(fill[fill_idx % fill.len()]);
+        fill_idx += 1;
+      }
+      out.push(delim[delim_idx % delim.len()]);
+      delim_idx += 1;
+      run_idx += 1;
+    }
+    out.truncate(INPUT_LEN);
+    Fixture::Bytes(out)
+  }
+
+  fn build_short_runs_seq(fill: &[u8], delim_seq: &[u8]) -> Fixture {
+    let mut out = Vec::with_capacity(INPUT_LEN + 16);
+    let mut fill_idx = 0usize;
+    let mut run_idx = 0usize;
+    while out.len() < INPUT_LEN {
+      let run_len = SHORT_RUN_LENS[run_idx % SHORT_RUN_LENS.len()];
+      for _ in 0..run_len {
+        out.push(fill[fill_idx % fill.len()]);
+        fill_idx += 1;
+      }
+      out.extend_from_slice(delim_seq);
+      run_idx += 1;
+    }
+    out.truncate(INPUT_LEN);
+    Fixture::Bytes(out)
+  }
+
   #[inline(always)]
   fn scan_all_until<Nd: Needles + Copy>(input: &[u8], needles: Nd) -> u64 {
     let mut pos = 0usize;
@@ -484,6 +523,102 @@ mod driver {
       blocks.push(blk);
     }
     Fixture::Blocks(blocks)
+  }
+
+  fn build_short_until_newline() -> Fixture {
+    build_short_runs(b"abcdefgh", b"\n")
+  }
+
+  fn build_short_until_delim() -> Fixture {
+    build_short_runs(b"abcdefgh", b" \t\r\n,")
+  }
+
+  fn build_short_until_crlf() -> Fixture {
+    build_short_runs_seq(b"abcdefgh", b"\r\n")
+  }
+
+  fn build_short_until_quote_or_non_ascii() -> Fixture {
+    build_short_runs(b"abcdefgh", &[b'"', b'\\', 0x80])
+  }
+
+  fn build_short_until_line_break() -> Fixture {
+    build_short_runs(b"abcdefgh", b"\n\r")
+  }
+
+  fn build_short_while_space() -> Fixture {
+    build_short_runs(b" ", b"x")
+  }
+
+  fn build_short_while_ws() -> Fixture {
+    build_short_runs(b" \t\r\n", b"x")
+  }
+
+  fn build_short_binary() -> Fixture {
+    build_short_runs(b"0110", b"x")
+  }
+
+  fn build_short_octal() -> Fixture {
+    build_short_runs(b"01234567", b"8")
+  }
+
+  fn build_short_digits() -> Fixture {
+    build_short_runs(b"0123456789", b"x")
+  }
+
+  fn build_short_hex() -> Fixture {
+    build_short_runs(b"09afAF", b"g")
+  }
+
+  fn build_short_alpha() -> Fixture {
+    build_short_runs(b"aZbY", b"0")
+  }
+
+  fn build_short_alnum() -> Fixture {
+    build_short_runs(b"aZ09", b"_")
+  }
+
+  fn build_short_ident_start() -> Fixture {
+    build_short_runs(b"_aZb", b"0")
+  }
+
+  fn build_short_ident() -> Fixture {
+    build_short_runs(b"_aZ0", b"-")
+  }
+
+  fn build_short_lower() -> Fixture {
+    build_short_runs(b"abcd", b"A")
+  }
+
+  fn build_short_upper() -> Fixture {
+    build_short_runs(b"ABCD", b"a")
+  }
+
+  fn build_short_ascii() -> Fixture {
+    build_short_runs(b"abcdefgh", &[0x80])
+  }
+
+  fn build_short_non_ascii() -> Fixture {
+    build_short_runs(b"\xc3\xa9\xc3\xbc\xc3\xb6\xc3\xa4", b"a")
+  }
+
+  fn build_short_graphic() -> Fixture {
+    build_short_runs(b"a!0~", b" ")
+  }
+
+  fn build_short_control() -> Fixture {
+    build_short_runs(b"\x00\x09\x0a\x1f\x7f", b"A")
+  }
+
+  fn build_short_tchar() -> Fixture {
+    build_short_runs(b"aZ09!#$%&'*+-.^_`|~", b":")
+  }
+
+  fn build_short_field_content() -> Fixture {
+    build_short_runs(b"aB0 \t;=", b"\r")
+  }
+
+  fn build_short_custom_ident() -> Fixture {
+    build_short_runs(b"aB_9-z", b":,")
   }
 
   #[inline(never)]
@@ -1174,6 +1309,146 @@ mod driver {
       name: "first_of_class_16",
       build: build_blocks,
       run: run_first_of_class_16,
+    },
+    Case {
+      name: "skip_until_u8_short",
+      build: build_short_until_newline,
+      run: run_skip_until_u8,
+    },
+    Case {
+      name: "skip_until_array_short",
+      build: build_short_until_delim,
+      run: run_skip_until_array,
+    },
+    Case {
+      name: "skip_until_slice_short",
+      build: build_short_until_delim,
+      run: run_skip_until_slice,
+    },
+    Case {
+      name: "skip_until_pair_short",
+      build: build_short_until_crlf,
+      run: run_skip_until_pair,
+    },
+    Case {
+      name: "skip_until_or_non_ascii_short",
+      build: build_short_until_quote_or_non_ascii,
+      run: run_skip_until_or_non_ascii,
+    },
+    Case {
+      name: "skip_until_newline_short",
+      build: build_short_until_line_break,
+      run: run_skip_until_newline,
+    },
+    Case {
+      name: "skip_while_u8_short",
+      build: build_short_while_space,
+      run: run_skip_while_u8,
+    },
+    Case {
+      name: "skip_while_array_short",
+      build: build_short_while_ws,
+      run: run_skip_while_array,
+    },
+    Case {
+      name: "skip_binary_short",
+      build: build_short_binary,
+      run: run_skip_binary,
+    },
+    Case {
+      name: "skip_octal_digits_short",
+      build: build_short_octal,
+      run: run_skip_octal_digits,
+    },
+    Case {
+      name: "skip_digits_short",
+      build: build_short_digits,
+      run: run_skip_digits,
+    },
+    Case {
+      name: "skip_hex_digits_short",
+      build: build_short_hex,
+      run: run_skip_hex_digits,
+    },
+    Case {
+      name: "skip_whitespace_short",
+      build: build_short_while_ws,
+      run: run_skip_whitespace,
+    },
+    Case {
+      name: "skip_alpha_short",
+      build: build_short_alpha,
+      run: run_skip_alpha,
+    },
+    Case {
+      name: "skip_alphanumeric_short",
+      build: build_short_alnum,
+      run: run_skip_alphanumeric,
+    },
+    Case {
+      name: "skip_ident_start_short",
+      build: build_short_ident_start,
+      run: run_skip_ident_start,
+    },
+    Case {
+      name: "skip_ident_short",
+      build: build_short_ident,
+      run: run_skip_ident,
+    },
+    Case {
+      name: "skip_lower_short",
+      build: build_short_lower,
+      run: run_skip_lower,
+    },
+    Case {
+      name: "skip_upper_short",
+      build: build_short_upper,
+      run: run_skip_upper,
+    },
+    Case {
+      name: "skip_ascii_short",
+      build: build_short_ascii,
+      run: run_skip_ascii,
+    },
+    Case {
+      name: "skip_non_ascii_short",
+      build: build_short_non_ascii,
+      run: run_skip_non_ascii,
+    },
+    Case {
+      name: "skip_ascii_graphic_short",
+      build: build_short_graphic,
+      run: run_skip_ascii_graphic,
+    },
+    Case {
+      name: "skip_ascii_control_short",
+      build: build_short_control,
+      run: run_skip_ascii_control,
+    },
+    Case {
+      name: "skip_tchar_short",
+      build: build_short_tchar,
+      run: run_skip_tchar,
+    },
+    Case {
+      name: "skip_field_content_short",
+      build: build_short_field_content,
+      run: run_skip_field_content,
+    },
+    Case {
+      name: "skip_while_class_short",
+      build: build_short_custom_ident,
+      run: run_skip_while_class,
+    },
+    Case {
+      name: "skip_until_class_short",
+      build: build_short_custom_ident,
+      run: run_skip_until_class,
+    },
+    Case {
+      name: "skip_class_macro_short",
+      build: build_short_custom_ident,
+      run: run_skip_class_macro,
     },
   ];
 
