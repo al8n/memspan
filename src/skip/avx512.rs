@@ -1081,6 +1081,8 @@ where
     LARGE_NEEDLE_PROBE
   } else if crate::needles::fixed_count(&needles) {
     NEEDLE_PROBE
+  } else if crate::needles::head_probed(&needles) && super::NEEDLE_PROBE_OVERRIDE.is_none() {
+    0
   } else {
     SHORT_NEEDLE_PROBE
   };
