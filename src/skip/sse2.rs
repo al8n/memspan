@@ -494,8 +494,8 @@ macro_rules! skip_ascii_class {
   ($name:ident, $prefix_len:ident, $mask:ident, $feature:literal) => {
     #[inline]
     #[target_feature(enable = $feature)]
-    pub(crate) fn $name(input: &[u8]) -> usize {
-      skip_ascii_class!(@while input, super::$prefix_len, $mask; true)
+    pub(crate) fn $name<const PROBED: usize>(input: &[u8]) -> usize {
+      skip_ascii_class!(@while input, super::$prefix_len, $mask; true; PROBED)
     }
   };
   (generic_while $name:ident) => {
@@ -512,19 +512,23 @@ macro_rules! skip_ascii_class {
       skip_ascii_class!(@until input, super::find_class::<C>, class_mask::<C>; C::COST <= 8)
     }
   };
-  (@while $input:ident, $prefix_len:expr, $mask:expr; $unroll:expr) => {{
+  (@while $input:ident, $prefix_len:expr, $mask:expr; $unroll:expr) => {
+    skip_ascii_class!(@while $input, $prefix_len, $mask; $unroll; 0usize)
+  };
+  (@while $input:ident, $prefix_len:expr, $mask:expr; $unroll:expr; $probed:expr) => {{
     let input = $input;
     let len = input.len();
     if len < CHUNK {
       return $prefix_len(input);
     }
-    if CLASS_PROBE > 0 {
-      let Some(head) = input.get(..CLASS_PROBE) else {
+    let probed: usize = $probed;
+    if CLASS_PROBE > probed {
+      let Some(head) = input.get(probed..CLASS_PROBE) else {
         return super::cold_prefix_len_with(input, $prefix_len);
       };
       let first = $prefix_len(head);
-      if first != CLASS_PROBE {
-        return first;
+      if first != CLASS_PROBE - probed {
+        return probed + first;
       }
     }
 
@@ -1107,6 +1111,8 @@ where
     LARGE_NEEDLE_PROBE
   } else if crate::needles::fixed_count(&needles) {
     NEEDLE_PROBE
+  } else if crate::needles::head_probed(&needles) && super::NEEDLE_PROBE_OVERRIDE.is_none() {
+    0
   } else {
     SHORT_NEEDLE_PROBE
   };
@@ -1236,13 +1242,19 @@ where
   } else {
     SHORT_NEEDLE_PROBE
   };
-  if probe != 0 {
-    let Some(head) = input.get(..probe) else {
+  let pre_probed =
+    if crate::needles::head_probed(&needles) && super::NEEDLE_PROBE_OVERRIDE.is_none() {
+      8usize
+    } else {
+      0usize
+    };
+  if probe > pre_probed {
+    let Some(head) = input.get(pre_probed..probe) else {
       return super::cold_prefix_len(input, &needles);
     };
     let first = needles.prefix_len(head);
-    if first != probe {
-      return first;
+    if first != probe - pre_probed {
+      return pre_probed + first;
     }
   }
 
@@ -1362,89 +1374,107 @@ pub(crate) fn skip_until_pair(input: &[u8], first: u8, second: u8) -> Option<usi
   if len <= CHUNK {
     return super::scalar_skip_until_pair(input, first, second);
   }
-  let n = len - 1;
-  let (Some(a), Some(b)) = (input.get(..n), input.get(1..)) else {
-    return super::cold_find_pair(input, first, second);
-  };
   let s0 = _mm_set1_epi8(first as i8);
   let s1 = _mm_set1_epi8(second as i8);
 
-  let (Some(a_first), Some(b_first)) = (a.first_chunk::<CHUNK>(), b.first_chunk::<CHUNK>()) else {
+  macro_rules! check_chunk {
+    ($v:expr, $m0:expr, $off:expr) => {{
+      let m0: u32 = $m0;
+      let off: usize = $off;
+      let m1 = movemask(_mm_cmpeq_epi8($v, s1));
+      let pair = m0 & (m1 >> 1);
+      if pair != 0 {
+        return Some(off.wrapping_add(pair.trailing_zeros() as usize));
+      }
+      if (m0 >> 15) != 0 && input.get(off.wrapping_add(CHUNK)) == Some(&second) {
+        return Some(off.wrapping_add(CHUNK - 1));
+      }
+    }};
+  }
+
+  let Some(first_c) = input.first_chunk::<CHUNK>() else {
     return super::cold_find_pair(input, first, second);
   };
-  let bits = movemask(_mm_and_si128(
-    _mm_cmpeq_epi8(load_chunk(a_first), s0),
-    _mm_cmpeq_epi8(load_chunk(b_first), s1),
-  ));
-  if bits != 0 {
-    return Some(bits.trailing_zeros() as usize);
+  let v = load_chunk(first_c);
+  let m0 = movemask(_mm_cmpeq_epi8(v, s0));
+  if m0 != 0 {
+    check_chunk!(v, m0, 0);
   }
-  if n == CHUNK {
+  if len == CHUNK + 1 {
     return None;
   }
-  if n <= 2 * CHUNK {
-    let (Some(a_last), Some(b_last)) = (a.last_chunk::<CHUNK>(), b.last_chunk::<CHUNK>()) else {
+  if len <= 2 * CHUNK {
+    let Some(last_c) = input.last_chunk::<CHUNK>() else {
       return super::cold_find_pair(input, first, second);
     };
-    let bits = movemask(_mm_and_si128(
-      _mm_cmpeq_epi8(load_chunk(a_last), s0),
-      _mm_cmpeq_epi8(load_chunk(b_last), s1),
-    ));
-    return if bits != 0 {
-      Some((n - CHUNK) + bits.trailing_zeros() as usize)
-    } else {
-      None
-    };
+    let v = load_chunk(last_c);
+    let m0 = movemask(_mm_cmpeq_epi8(v, s0));
+    if m0 != 0 {
+      let m1 = movemask(_mm_cmpeq_epi8(v, s1));
+      let pair = m0 & (m1 >> 1);
+      if pair != 0 {
+        return Some((len - CHUNK).wrapping_add(pair.trailing_zeros() as usize));
+      }
+    }
+    return None;
   }
 
   let base_addr = input.as_ptr().addr();
   let align_off = CHUNK - (base_addr & (CHUNK - 1));
-  let (Some(a_aligned), Some(b_aligned)) = (a.get(align_off..), b.get(align_off..)) else {
+  let Some(aligned) = input.get(align_off..) else {
     return super::cold_find_pair(input, first, second);
   };
-  let (a_chunks, a_tail) = a_aligned.as_chunks::<CHUNK>();
-  let (b_chunks, _) = b_aligned.as_chunks::<CHUNK>();
-  let (a_pairs, a_rem) = a_chunks.as_chunks::<2>();
-  let (b_pairs, b_rem) = b_chunks.as_chunks::<2>();
-  for ([a0, a1], [b0, b1]) in a_pairs.iter().zip(b_pairs.iter()) {
-    let m0 = _mm_and_si128(
-      _mm_cmpeq_epi8(load_chunk(a0), s0),
-      _mm_cmpeq_epi8(load_chunk(b0), s1),
-    );
-    let m1 = _mm_and_si128(
-      _mm_cmpeq_epi8(load_chunk(a1), s0),
-      _mm_cmpeq_epi8(load_chunk(b1), s1),
-    );
-    if movemask(_mm_or_si128(m0, m1)) != 0 {
-      let k0 = movemask(m0);
-      if k0 != 0 {
-        return Some(a0.as_ptr().addr().wrapping_sub(base_addr) + k0.trailing_zeros() as usize);
+  let (chunks, tail) = aligned.as_chunks::<CHUNK>();
+  let (quads, rem) = chunks.as_chunks::<4>();
+  for [c0, c1, c2, c3] in quads {
+    let v0 = load_chunk(c0);
+    let v1 = load_chunk(c1);
+    let v2 = load_chunk(c2);
+    let v3 = load_chunk(c3);
+    let eq0 = _mm_cmpeq_epi8(v0, s0);
+    let eq1 = _mm_cmpeq_epi8(v1, s0);
+    let eq2 = _mm_cmpeq_epi8(v2, s0);
+    let eq3 = _mm_cmpeq_epi8(v3, s0);
+    if movemask(_mm_or_si128(_mm_or_si128(eq0, eq1), _mm_or_si128(eq2, eq3))) != 0 {
+      let m0 = movemask(eq0);
+      if m0 != 0 {
+        check_chunk!(v0, m0, c0.as_ptr().addr().wrapping_sub(base_addr));
       }
-      let k1 = movemask(m1);
-      return Some(a1.as_ptr().addr().wrapping_sub(base_addr) + k1.trailing_zeros() as usize);
+      let m1 = movemask(eq1);
+      if m1 != 0 {
+        check_chunk!(v1, m1, c1.as_ptr().addr().wrapping_sub(base_addr));
+      }
+      let m2 = movemask(eq2);
+      if m2 != 0 {
+        check_chunk!(v2, m2, c2.as_ptr().addr().wrapping_sub(base_addr));
+      }
+      let m3 = movemask(eq3);
+      if m3 != 0 {
+        check_chunk!(v3, m3, c3.as_ptr().addr().wrapping_sub(base_addr));
+      }
     }
   }
 
-  for (ac, bc) in a_rem.iter().zip(b_rem.iter()) {
-    let bits = movemask(_mm_and_si128(
-      _mm_cmpeq_epi8(load_chunk(ac), s0),
-      _mm_cmpeq_epi8(load_chunk(bc), s1),
-    ));
-    if bits != 0 {
-      return Some(ac.as_ptr().addr().wrapping_sub(base_addr) + bits.trailing_zeros() as usize);
+  for c in rem {
+    let v = load_chunk(c);
+    let m0 = movemask(_mm_cmpeq_epi8(v, s0));
+    if m0 != 0 {
+      check_chunk!(v, m0, c.as_ptr().addr().wrapping_sub(base_addr));
     }
   }
 
-  if !a_tail.is_empty() {
-    let (Some(a_last), Some(b_last)) = (a.last_chunk::<CHUNK>(), b.last_chunk::<CHUNK>()) else {
+  if !tail.is_empty() {
+    let Some(last_c) = input.last_chunk::<CHUNK>() else {
       return super::cold_find_pair(input, first, second);
     };
-    let bits = movemask(_mm_and_si128(
-      _mm_cmpeq_epi8(load_chunk(a_last), s0),
-      _mm_cmpeq_epi8(load_chunk(b_last), s1),
-    ));
-    if bits != 0 {
-      return Some((n - CHUNK) + bits.trailing_zeros() as usize);
+    let v = load_chunk(last_c);
+    let m0 = movemask(_mm_cmpeq_epi8(v, s0));
+    if m0 != 0 {
+      let m1 = movemask(_mm_cmpeq_epi8(v, s1));
+      let pair = m0 & (m1 >> 1);
+      if pair != 0 {
+        return Some((len - CHUNK).wrapping_add(pair.trailing_zeros() as usize));
+      }
     }
   }
   None

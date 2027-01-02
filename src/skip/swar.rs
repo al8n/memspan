@@ -179,3 +179,434 @@ pub(crate) fn find_pair(input: &[u8], first: u8, second: u8) -> Option<usize> {
   }
   None
 }
+
+// ── 8-byte whole-word inline head probes ────────────────────────────────────
+
+/// `zero_flags` before masking with [`HI`], so multiple needle checks can OR
+/// before a single `& HI`.
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+const fn zero_raw(x: u64) -> u64 {
+  x.wrapping_sub(LO) & !x
+}
+
+/// First byte in `head` matching any of 2..=8 needles, tested across all eight
+/// bytes in one `u64` load without branches.
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_until(head: &[u8; 8], needles: &[u8]) -> Option<usize> {
+  let w = u64::from_le_bytes(*head);
+  let flags = match *needles {
+    [a, b] => (zero_raw(w ^ splat(a)) | zero_raw(w ^ splat(b))) & HI,
+    [a, b, c] => (zero_raw(w ^ splat(a)) | zero_raw(w ^ splat(b)) | zero_raw(w ^ splat(c))) & HI,
+    [a, b, c, d] => {
+      (zero_raw(w ^ splat(a))
+        | zero_raw(w ^ splat(b))
+        | zero_raw(w ^ splat(c))
+        | zero_raw(w ^ splat(d)))
+        & HI
+    }
+    [a, b, c, d, e] => {
+      (zero_raw(w ^ splat(a))
+        | zero_raw(w ^ splat(b))
+        | zero_raw(w ^ splat(c))
+        | zero_raw(w ^ splat(d))
+        | zero_raw(w ^ splat(e)))
+        & HI
+    }
+    [a, b, c, d, e, f] => {
+      (zero_raw(w ^ splat(a))
+        | zero_raw(w ^ splat(b))
+        | zero_raw(w ^ splat(c))
+        | zero_raw(w ^ splat(d))
+        | zero_raw(w ^ splat(e))
+        | zero_raw(w ^ splat(f)))
+        & HI
+    }
+    [a, b, c, d, e, f, g] => {
+      (zero_raw(w ^ splat(a))
+        | zero_raw(w ^ splat(b))
+        | zero_raw(w ^ splat(c))
+        | zero_raw(w ^ splat(d))
+        | zero_raw(w ^ splat(e))
+        | zero_raw(w ^ splat(f))
+        | zero_raw(w ^ splat(g)))
+        & HI
+    }
+    [a, b, c, d, e, f, g, h] => {
+      (zero_raw(w ^ splat(a))
+        | zero_raw(w ^ splat(b))
+        | zero_raw(w ^ splat(c))
+        | zero_raw(w ^ splat(d))
+        | zero_raw(w ^ splat(e))
+        | zero_raw(w ^ splat(f))
+        | zero_raw(w ^ splat(g))
+        | zero_raw(w ^ splat(h)))
+        & HI
+    }
+    _ => return None,
+  };
+  if flags != 0 {
+    Some((flags.trailing_zeros() / 8) as usize)
+  } else {
+    None
+  }
+}
+
+/// For 7-bit bytes `v` (`v & HI == 0`) and `1 <= lo <= hi <= 0x7F`, sets bit 7
+/// of each lane iff `v_i < lo || v_i > hi`, with no carry between lanes.
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+const fn not_in_range_7(v: u64, lo: u8, hi: u8) -> u64 {
+  v.wrapping_add(splat(0x7F - hi)) | !v.wrapping_add(splat(0x80 - lo))
+}
+
+/// For 7-bit bytes `v` (`v & HI == 0`) and `c <= 0x7F`, sets bit 7 of each lane
+/// iff `v_i != c`, with no carry between lanes.
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+const fn not_eq_7(v: u64, c: u8) -> u64 {
+  (v ^ splat(c)).wrapping_add(splat(0x7F))
+}
+
+/// For any bytes `w` and `1 <= lo <= hi <= 0x7F`, returns a mask with bit 7 set
+/// in every lane whose byte is outside `lo..=hi` (including non-ASCII bytes).
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+const fn not_in_range(w: u64, lo: u8, hi: u8) -> u64 {
+  let v = w & !HI;
+  (w | not_in_range_7(v, lo, hi)) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_binary(head: &[u8; 8]) -> u64 {
+  (u64::from_le_bytes(*head) ^ splat(b'0')) & splat(0xFE)
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_octal_digits(head: &[u8; 8]) -> u64 {
+  (u64::from_le_bytes(*head) ^ splat(b'0')) & splat(0xF8)
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_digits(head: &[u8; 8]) -> u64 {
+  not_in_range(u64::from_le_bytes(*head), b'0', b'9')
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_hex_digits(head: &[u8; 8]) -> u64 {
+  let w = u64::from_le_bytes(*head);
+  let v = w & !HI;
+  let not_digit = not_in_range_7(v, b'0', b'9');
+  let not_hex_alpha = not_in_range_7(v | splat(0x20), b'a', b'f');
+  (w | (not_digit & not_hex_alpha)) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_whitespace(head: &[u8; 8]) -> u64 {
+  let w = u64::from_le_bytes(*head);
+  let v = w & !HI;
+  let not_ws = not_eq_7(v, b' ') & not_eq_7(v, b'\t') & not_eq_7(v, b'\n') & not_eq_7(v, b'\r');
+  (w | not_ws) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_alpha(head: &[u8; 8]) -> u64 {
+  not_in_range(u64::from_le_bytes(*head) | splat(0x20), b'a', b'z')
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_alphanumeric(head: &[u8; 8]) -> u64 {
+  let w = u64::from_le_bytes(*head);
+  let v = w & !HI;
+  let not_alpha = not_in_range_7(v | splat(0x20), b'a', b'z');
+  let not_digit = not_in_range_7(v, b'0', b'9');
+  (w | (not_alpha & not_digit)) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_ident_start(head: &[u8; 8]) -> u64 {
+  let w = u64::from_le_bytes(*head);
+  let v = w & !HI;
+  let not_alpha = not_in_range_7(v | splat(0x20), b'a', b'z');
+  let not_us = not_eq_7(v, b'_');
+  (w | (not_alpha & not_us)) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_ident(head: &[u8; 8]) -> u64 {
+  let w = u64::from_le_bytes(*head);
+  let v = w & !HI;
+  let not_alpha = not_in_range_7(v | splat(0x20), b'a', b'z');
+  let not_digit = not_in_range_7(v, b'0', b'9');
+  let not_us = not_eq_7(v, b'_');
+  (w | (not_alpha & not_digit & not_us)) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_lower(head: &[u8; 8]) -> u64 {
+  not_in_range(u64::from_le_bytes(*head), b'a', b'z')
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_upper(head: &[u8; 8]) -> u64 {
+  not_in_range(u64::from_le_bytes(*head), b'A', b'Z')
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_non_ascii(head: &[u8; 8]) -> u64 {
+  (!u64::from_le_bytes(*head)) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_ascii_graphic(head: &[u8; 8]) -> u64 {
+  not_in_range(u64::from_le_bytes(*head), 0x21, 0x7E)
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_ascii_control(head: &[u8; 8]) -> u64 {
+  let w = u64::from_le_bytes(*head);
+  let v = w & !HI;
+  let ge20 = v.wrapping_add(splat(0x60));
+  let is7f = v.wrapping_add(splat(0x01));
+  (w | (ge20 & !is7f)) & HI
+}
+
+#[cfg(all(
+  test,
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+mod probe_tests {
+  use super::*;
+
+  fn check_class_probe(
+    name: &str,
+    match_byte: u8,
+    probe: fn(&[u8; 8]) -> u64,
+    scalar: fn(&[u8]) -> usize,
+  ) {
+    #[cfg(miri)]
+    let tails = [match_byte, 0x80u8];
+    #[cfg(not(miri))]
+    let tails = [match_byte, 0x00u8, 0x7Fu8, 0x80u8, 0xFFu8];
+
+    for lane in 0..8usize {
+      for byte in 0u8..=255 {
+        for tail in tails {
+          let mut buf = [tail; 8];
+          buf[..lane].fill(match_byte);
+          buf[lane] = byte;
+          let fail = probe(&buf);
+          let got = if fail == 0 {
+            8
+          } else {
+            (fail.trailing_zeros() / 8) as usize
+          };
+          let exp = scalar(&buf);
+          assert_eq!(
+            got, exp,
+            "{name} mismatch at lane {lane} byte {byte:#x} tail {tail:#x}: buf={buf:?}"
+          );
+        }
+      }
+    }
+  }
+
+  type ClassProbeCase = (&'static str, u8, fn(&[u8; 8]) -> u64, fn(&[u8]) -> usize);
+
+  #[test]
+  fn probe8_class_matches_scalar_all_bytes_and_lanes() {
+    let cases: [ClassProbeCase; 14] = [
+      (
+        "binary",
+        b'0',
+        probe8_fail_binary,
+        super::super::prefix_len_binary,
+      ),
+      (
+        "octal_digits",
+        b'7',
+        probe8_fail_octal_digits,
+        super::super::prefix_len_octal_digits,
+      ),
+      (
+        "digits",
+        b'9',
+        probe8_fail_digits,
+        super::super::prefix_len_digits,
+      ),
+      (
+        "hex_digits",
+        b'f',
+        probe8_fail_hex_digits,
+        super::super::prefix_len_hex_digits,
+      ),
+      (
+        "whitespace",
+        b'\t',
+        probe8_fail_whitespace,
+        super::super::prefix_len_whitespace,
+      ),
+      (
+        "alpha",
+        b'Z',
+        probe8_fail_alpha,
+        super::super::prefix_len_alpha,
+      ),
+      (
+        "alphanumeric",
+        b'a',
+        probe8_fail_alphanumeric,
+        super::super::prefix_len_alphanumeric,
+      ),
+      (
+        "ident_start",
+        b'_',
+        probe8_fail_ident_start,
+        super::super::prefix_len_ident_start,
+      ),
+      (
+        "ident",
+        b'_',
+        probe8_fail_ident,
+        super::super::prefix_len_ident,
+      ),
+      (
+        "lower",
+        b'z',
+        probe8_fail_lower,
+        super::super::prefix_len_lower,
+      ),
+      (
+        "upper",
+        b'A',
+        probe8_fail_upper,
+        super::super::prefix_len_upper,
+      ),
+      (
+        "non_ascii",
+        0xC3,
+        probe8_fail_non_ascii,
+        super::super::prefix_len_non_ascii,
+      ),
+      (
+        "ascii_graphic",
+        b'~',
+        probe8_fail_ascii_graphic,
+        super::super::prefix_len_ascii_graphic,
+      ),
+      (
+        "ascii_control",
+        0x7F,
+        probe8_fail_ascii_control,
+        super::super::prefix_len_ascii_control,
+      ),
+    ];
+
+    for (name, match_byte, probe, scalar) in cases {
+      check_class_probe(name, match_byte, probe, scalar);
+    }
+  }
+
+  #[test]
+  fn probe8_until_matches_scalar_for_two_to_eight_needles() {
+    let sets: [&[u8]; 7] = [
+      b"\"\\",
+      b"\r\n,",
+      b" \t\r\n",
+      b" \t\r\n,",
+      b" \t\r\n,;",
+      b"\x00\x01\x7F\x80\xFE\xFF,",
+      b"\x00\x02\x04\x06\x08\x0A\x0C\x0E",
+    ];
+    for needles in sets {
+      let fill = b'a';
+      assert!(!needles.contains(&fill));
+      for lane in 0..8usize {
+        for byte in 0u8..=255 {
+          let mut buf = [byte ^ 1; 8];
+          buf[..lane].fill(fill);
+          buf[lane] = byte;
+          let got = probe8_until(&buf, needles);
+          let exp = buf.iter().position(|b| needles.contains(b));
+          assert_eq!(
+            got, exp,
+            "probe8_until mismatch for needles={needles:?} lane={lane} byte={byte:#x} buf={buf:?}"
+          );
+        }
+      }
+    }
+  }
+}

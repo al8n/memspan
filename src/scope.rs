@@ -578,7 +578,11 @@ fn sse2_class_mask<C: ClassSpec>(chunk: __m128i) -> __m128i {
 #[inline]
 #[target_feature(enable = "sse2")]
 fn cold_sse2_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
-  sse2::skip_until(input, needles)
+  if crate::needles::fixed_count(&needles) {
+    sse2::skip_until(input, needles)
+  } else {
+    sse2::skip_until(input, crate::needles::UnprobedNeedles(needles))
+  }
 }
 
 #[cfg(all(
@@ -589,7 +593,7 @@ fn cold_sse2_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize>
 #[inline]
 #[target_feature(enable = "sse2")]
 fn cold_sse2_skip_while<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
-  sse2::skip_while(input, needles)
+  sse2::skip_while(input, crate::needles::UnprobedNeedles(needles))
 }
 
 #[cfg(all(
@@ -956,7 +960,11 @@ fn sse2_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn cold_avx2_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
-  avx2::skip_until(input, needles)
+  if crate::needles::fixed_count(&needles) {
+    avx2::skip_until(input, needles)
+  } else {
+    avx2::skip_until(input, crate::needles::UnprobedNeedles(needles))
+  }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -964,7 +972,7 @@ fn cold_avx2_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize>
 #[inline]
 #[target_feature(enable = "avx2,bmi1,bmi2,cmpxchg16b,f16c,fma,fxsr,lzcnt,movbe,popcnt,xsave")]
 fn cold_avx2_skip_while<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
-  avx2::skip_while(input, needles)
+  avx2::skip_while(input, crate::needles::UnprobedNeedles(needles))
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -1482,7 +1490,11 @@ fn avx2_skip_until_class_inline<C: ClassSpec>(input: &[u8]) -> Option<usize> {
   enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
 )]
 fn cold_avx512_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usize> {
-  avx512::skip_until(input, needles)
+  if crate::needles::fixed_count(&needles) {
+    avx512::skip_until(input, needles)
+  } else {
+    avx512::skip_until(input, crate::needles::UnprobedNeedles(needles))
+  }
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -1492,7 +1504,7 @@ fn cold_avx512_skip_until<Nd: Needles>(input: &[u8], needles: Nd) -> Option<usiz
   enable = "avx512bw,avx512cd,avx512dq,avx512vl,avx512vbmi,avx512vbmi2,avx512ifma,avx512vnni,avx512bitalg,avx512vpopcntdq,gfni,vaes,vpclmulqdq,bmi1,bmi2,cmpxchg16b,lzcnt,movbe,popcnt,xsave,fxsr"
 )]
 fn cold_avx512_skip_while<Nd: Needles>(input: &[u8], needles: Nd) -> usize {
-  avx512::skip_while(input, needles)
+  avx512::skip_while(input, crate::needles::UnprobedNeedles(needles))
 }
 
 #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
@@ -1891,7 +1903,7 @@ macro_rules! sse2_builtin_classes {
         // SAFETY: `Sse2Scanner` is only constructed inside `enter_sse2` after
         // `Tier::dispatch` proves `Kind::Sse2` (and `target_feature = "sse2"`
         // holds for the whole build); the callee carries `#[target_feature]`.
-        unsafe { sse2::$method(input) }
+        unsafe { sse2::$method::<0>(input) }
       }
     )+
   };
@@ -2160,7 +2172,7 @@ macro_rules! avx2_builtin_classes {
           // `Tier::dispatch` proves the x86-64-v3 set (`Tier`'s invariant);
           // those features hold for the process lifetime and the callee carries
           // `#[target_feature]` for them.
-          return unsafe { avx2::$method(input) };
+          return unsafe { avx2::$method::<0>(input) };
         }
         if cfg!(memspan_disable_sse2) {
           #[cfg(memspan_tier_probe)]
@@ -2171,7 +2183,7 @@ macro_rules! avx2_builtin_classes {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
         // SAFETY: `Avx2Scanner` proves the x86-64-v3 set, which includes SSE2,
         // and the callee carries `#[target_feature(enable = "sse2")]`.
-        unsafe { sse2::$method(input) }
+        unsafe { sse2::$method::<0>(input) }
       }
     )+
   };
@@ -2447,7 +2459,7 @@ macro_rules! avx512_builtin_classes {
           // after `Tier::dispatch` proves the Ice Lake set (`Tier`'s
           // invariant); those features hold for the process lifetime and the
           // callee carries `#[target_feature]` for them.
-          return unsafe { avx512::$method(input) };
+          return unsafe { avx512::$method::<0>(input) };
         }
         if input.len() >= 32 {
           #[cfg(memspan_tier_probe)]
@@ -2455,7 +2467,7 @@ macro_rules! avx512_builtin_classes {
           // SAFETY: `Avx512Scanner` proves the Ice Lake set, which is a
           // superset of x86-64-v3, and the callee carries `#[target_feature]`
           // for x86-64-v3.
-          return unsafe { avx2::$method(input) };
+          return unsafe { avx2::$method::<0>(input) };
         }
         if cfg!(memspan_disable_sse2) {
           #[cfg(memspan_tier_probe)]
@@ -2466,7 +2478,7 @@ macro_rules! avx512_builtin_classes {
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Sse2);
         // SAFETY: `Avx512Scanner` proves the Ice Lake set, which includes SSE2,
         // and the callee carries `#[target_feature(enable = "sse2")]`.
-        unsafe { sse2::$method(input) }
+        unsafe { sse2::$method::<0>(input) }
       }
     )+
   };
