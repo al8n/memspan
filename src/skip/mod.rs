@@ -1062,21 +1062,6 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.tail_find(input);
       }
-      if NEEDLE_PROBE_OVERRIDE.is_none()
-        && input.len() > 64
-        && crate::needles::fixed_count(&needles)
-        && (2..=8).contains(&needles.needle_count())
-      {
-        let set = NeedleSet::of(&needles);
-        if !set.non_ascii()
-          && let Some(head) = input.first_chunk::<8>()
-          && let Some(hit) = swar::probe8_until(head, set.bytes())
-        {
-          #[cfg(memspan_tier_probe)]
-          crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-          return Some(hit);
-        }
-      }
       if tier().neon() {
         #[cfg(memspan_tier_probe)]
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Neon);
@@ -1093,28 +1078,12 @@ where
         crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
         return needles.tail_find(input);
       }
-      if NEEDLE_PROBE_OVERRIDE.is_none() {
-        if !crate::needles::fixed_count(&needles) {
-          let set = NeedleSet::of(&needles);
-          if set.bytes().len() <= 8
-            && let Some(head) = input.first_chunk::<8>()
-            && let Some(hit) = needles.tail_find(head)
-          {
-            #[cfg(memspan_tier_probe)]
-            crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-            return Some(hit);
-          }
-        } else if input.len() > 64 && (2..=8).contains(&needles.needle_count()) {
-          let set = NeedleSet::of(&needles);
-          if !set.non_ascii()
-            && let Some(head) = input.first_chunk::<8>()
-            && let Some(hit) = swar::probe8_until(head, set.bytes())
-          {
-            #[cfg(memspan_tier_probe)]
-            crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
-            return Some(hit);
-          }
-        }
+      if NEEDLE_PROBE_OVERRIDE.is_none()
+        && let Some(hit) = crate::needles::inline_head_probe(&needles, input)
+      {
+        #[cfg(memspan_tier_probe)]
+        crate::__tier_probe::hit(crate::__tier_probe::Tier::Scalar);
+        return Some(hit);
       }
       #[cfg(target_arch = "x86_64")]
       if PLAIN

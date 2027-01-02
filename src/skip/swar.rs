@@ -184,12 +184,9 @@ pub(crate) fn find_pair(input: &[u8], first: u8, second: u8) -> Option<usize> {
 
 /// `zero_flags` before masking with [`HI`], so multiple needle checks can OR
 /// before a single `& HI`.
-#[cfg(any(
-  all(target_arch = "aarch64", target_feature = "neon"),
-  all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_feature = "sse2"
-  ),
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
 ))]
 #[inline(always)]
 const fn zero_raw(x: u64) -> u64 {
@@ -198,12 +195,9 @@ const fn zero_raw(x: u64) -> u64 {
 
 /// First byte in `head` matching any of 2..=8 needles, tested across all eight
 /// bytes in one `u64` load without branches.
-#[cfg(any(
-  all(target_arch = "aarch64", target_feature = "neon"),
-  all(
-    any(target_arch = "x86", target_arch = "x86_64"),
-    target_feature = "sse2"
-  ),
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
 ))]
 #[inline(always)]
 pub(crate) fn probe8_until(head: &[u8; 8], needles: &[u8]) -> Option<usize> {
