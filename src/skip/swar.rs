@@ -179,3 +179,272 @@ pub(crate) fn find_pair(input: &[u8], first: u8, second: u8) -> Option<usize> {
   }
   None
 }
+
+// ── 8-byte whole-word inline head probes ────────────────────────────────────
+
+/// `zero_flags` before masking with [`HI`], so multiple needle checks can OR
+/// before a single `& HI`.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+))]
+#[inline(always)]
+const fn zero_raw(x: u64) -> u64 {
+  x.wrapping_sub(LO) & !x
+}
+
+/// First byte in `head` matching any of 2..=8 needles, tested across all eight
+/// bytes in one `u64` load without branches.
+#[cfg(any(
+  all(target_arch = "aarch64", target_feature = "neon"),
+  all(
+    any(target_arch = "x86", target_arch = "x86_64"),
+    target_feature = "sse2"
+  ),
+))]
+#[inline(always)]
+pub(crate) fn probe8_until(head: &[u8; 8], needles: &[u8]) -> Option<usize> {
+  let w = u64::from_le_bytes(*head);
+  let flags = match *needles {
+    [a, b] => (zero_raw(w ^ splat(a)) | zero_raw(w ^ splat(b))) & HI,
+    [a, b, c] => (zero_raw(w ^ splat(a)) | zero_raw(w ^ splat(b)) | zero_raw(w ^ splat(c))) & HI,
+    [a, b, c, d] => {
+      (zero_raw(w ^ splat(a))
+        | zero_raw(w ^ splat(b))
+        | zero_raw(w ^ splat(c))
+        | zero_raw(w ^ splat(d)))
+        & HI
+    }
+    [a, b, c, d, e] => {
+      (zero_raw(w ^ splat(a))
+        | zero_raw(w ^ splat(b))
+        | zero_raw(w ^ splat(c))
+        | zero_raw(w ^ splat(d))
+        | zero_raw(w ^ splat(e)))
+        & HI
+    }
+    [a, b, c, d, e, f] => {
+      (zero_raw(w ^ splat(a))
+        | zero_raw(w ^ splat(b))
+        | zero_raw(w ^ splat(c))
+        | zero_raw(w ^ splat(d))
+        | zero_raw(w ^ splat(e))
+        | zero_raw(w ^ splat(f)))
+        & HI
+    }
+    [a, b, c, d, e, f, g] => {
+      (zero_raw(w ^ splat(a))
+        | zero_raw(w ^ splat(b))
+        | zero_raw(w ^ splat(c))
+        | zero_raw(w ^ splat(d))
+        | zero_raw(w ^ splat(e))
+        | zero_raw(w ^ splat(f))
+        | zero_raw(w ^ splat(g)))
+        & HI
+    }
+    [a, b, c, d, e, f, g, h] => {
+      (zero_raw(w ^ splat(a))
+        | zero_raw(w ^ splat(b))
+        | zero_raw(w ^ splat(c))
+        | zero_raw(w ^ splat(d))
+        | zero_raw(w ^ splat(e))
+        | zero_raw(w ^ splat(f))
+        | zero_raw(w ^ splat(g))
+        | zero_raw(w ^ splat(h)))
+        & HI
+    }
+    _ => return None,
+  };
+  if flags != 0 {
+    Some((flags.trailing_zeros() / 8) as usize)
+  } else {
+    None
+  }
+}
+
+/// For 7-bit bytes `v` (`v & HI == 0`) and `1 <= lo <= hi <= 0x7F`, sets bit 7
+/// of each lane iff `v_i < lo || v_i > hi`, with no carry between lanes.
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+const fn not_in_range_7(v: u64, lo: u8, hi: u8) -> u64 {
+  v.wrapping_add(splat(0x7F - hi)) | !v.wrapping_add(splat(0x80 - lo))
+}
+
+/// For 7-bit bytes `v` (`v & HI == 0`) and `c <= 0x7F`, sets bit 7 of each lane
+/// iff `v_i != c`, with no carry between lanes.
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+const fn not_eq_7(v: u64, c: u8) -> u64 {
+  (v ^ splat(c)).wrapping_add(splat(0x7F))
+}
+
+/// For any bytes `w` and `1 <= lo <= hi <= 0x7F`, returns a mask with bit 7 set
+/// in every lane whose byte is outside `lo..=hi` (including non-ASCII bytes).
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+const fn not_in_range(w: u64, lo: u8, hi: u8) -> u64 {
+  let v = w & !HI;
+  (w | not_in_range_7(v, lo, hi)) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_binary(head: &[u8; 8]) -> u64 {
+  (u64::from_le_bytes(*head) ^ splat(b'0')) & splat(0xFE)
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_octal_digits(head: &[u8; 8]) -> u64 {
+  (u64::from_le_bytes(*head) ^ splat(b'0')) & splat(0xF8)
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_digits(head: &[u8; 8]) -> u64 {
+  not_in_range(u64::from_le_bytes(*head), b'0', b'9')
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_hex_digits(head: &[u8; 8]) -> u64 {
+  let w = u64::from_le_bytes(*head);
+  let v = w & !HI;
+  let not_digit = not_in_range_7(v, b'0', b'9');
+  let not_hex_alpha = not_in_range_7(v | splat(0x20), b'a', b'f');
+  (w | (not_digit & not_hex_alpha)) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_whitespace(head: &[u8; 8]) -> u64 {
+  let w = u64::from_le_bytes(*head);
+  let v = w & !HI;
+  let not_ws = not_eq_7(v, b' ') & not_eq_7(v, b'\t') & not_eq_7(v, b'\n') & not_eq_7(v, b'\r');
+  (w | not_ws) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_alpha(head: &[u8; 8]) -> u64 {
+  not_in_range(u64::from_le_bytes(*head) | splat(0x20), b'a', b'z')
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_alphanumeric(head: &[u8; 8]) -> u64 {
+  let w = u64::from_le_bytes(*head);
+  let v = w & !HI;
+  let not_alpha = not_in_range_7(v | splat(0x20), b'a', b'z');
+  let not_digit = not_in_range_7(v, b'0', b'9');
+  (w | (not_alpha & not_digit)) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_ident_start(head: &[u8; 8]) -> u64 {
+  let w = u64::from_le_bytes(*head);
+  let v = w & !HI;
+  let not_alpha = not_in_range_7(v | splat(0x20), b'a', b'z');
+  let not_us = not_eq_7(v, b'_');
+  (w | (not_alpha & not_us)) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_ident(head: &[u8; 8]) -> u64 {
+  let w = u64::from_le_bytes(*head);
+  let v = w & !HI;
+  let not_alpha = not_in_range_7(v | splat(0x20), b'a', b'z');
+  let not_digit = not_in_range_7(v, b'0', b'9');
+  let not_us = not_eq_7(v, b'_');
+  (w | (not_alpha & not_digit & not_us)) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_lower(head: &[u8; 8]) -> u64 {
+  not_in_range(u64::from_le_bytes(*head), b'a', b'z')
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_upper(head: &[u8; 8]) -> u64 {
+  not_in_range(u64::from_le_bytes(*head), b'A', b'Z')
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_non_ascii(head: &[u8; 8]) -> u64 {
+  (!u64::from_le_bytes(*head)) & HI
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_ascii_graphic(head: &[u8; 8]) -> u64 {
+  not_in_range(u64::from_le_bytes(*head), 0x21, 0x7E)
+}
+
+#[cfg(all(
+  any(target_arch = "x86", target_arch = "x86_64"),
+  target_feature = "sse2"
+))]
+#[inline(always)]
+pub(crate) fn probe8_fail_ascii_control(head: &[u8; 8]) -> u64 {
+  let w = u64::from_le_bytes(*head);
+  let v = w & !HI;
+  let ge20 = v.wrapping_add(splat(0x60));
+  let is7f = v.wrapping_add(splat(0x01));
+  (w | (ge20 & !is7f)) & HI
+}
