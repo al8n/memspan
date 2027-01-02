@@ -12,6 +12,7 @@ jobs:
   test-sde-musl:
     name: test-sde-musl
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
       - name: Install Rust
@@ -34,23 +35,23 @@ jobs:
           sdeVersion: 10.13.1
       - name: Build coverage_gaps test binary (musl)
         run: cargo test --all-features --target x86_64-unknown-linux-musl --test coverage_gaps --no-run
-      - name: Run each suspect test alone on p4p and nhm
+      - name: Run each suspect test alone on p4p and nhm (bounded)
         shell: bash
         run: |
           set -uo pipefail
           failed=()
           summary=()
 
-          for chip in p4p nhm; do
-            for test_name in \
-              tier_public_contracts_and_concurrent_current_reads \
-              dyn_needles_full_api_and_tiers; do
+          for test_name in \
+            dyn_needles_full_api_and_tiers \
+            tier_public_contracts_and_concurrent_current_reads; do
+            for chip in p4p nhm; do
               echo "::group::sde -${chip} ${test_name}"
               rc=0
               for iter in 1 2 3; do
                 echo "--- chip=${chip} test=${test_name} iter=${iter} ---"
                 MEMSPAN_EXPECT_TIER="sse2" \
-                CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER="${SDE_PATH}/sde64 -${chip} --" \
+                CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUNNER="timeout -k 5s 45s ${SDE_PATH}/sde64 -${chip} --" \
                   cargo test --all-features --target x86_64-unknown-linux-musl \
                     --test coverage_gaps -- --exact "${test_name}" --nocapture
                 iter_rc=$?
